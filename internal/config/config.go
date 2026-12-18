@@ -399,10 +399,6 @@ func specKeys() map[string]bool {
 func (f *File) collectWarnings() {
 	for _, name := range f.sortedVMNames() {
 		vm := f.VMs[name]
-		if vm.Base == "" && vm.Image == "" {
-			f.Warnings = append(f.Warnings,
-				fmt.Sprintf("VM %q: no base/image set, using default %q", name, DefaultBase))
-		}
 		switch vm.VPN {
 		case nil:
 		default:
