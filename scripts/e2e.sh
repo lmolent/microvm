@@ -15,7 +15,7 @@ ssh-keygen -t ed25519 -N '' -f "$WORK/testkey" -q
 cat > "$WORK/microvm.yaml" <<EOF
 version: 1
 defaults:
-  base: alpine:3.22
+  base: debian:trixie-slim
   cpus: 2
   mem: 512M
   max_mem: 2G
@@ -36,7 +36,7 @@ echo "== kernel"
 "$BIN" kernel build --version latest
 
 echo "== image"
-"$BIN" image build --from alpine:3.22 --key "$WORK/testkey.pub"
+"$BIN" image build --from debian:trixie-slim --key "$WORK/testkey.pub"
 
 echo "== start"
 "$BIN" start e2e --time
@@ -53,7 +53,7 @@ echo "OK: guest booted"
 echo "== shared dir RW (host -> guest -> host)"
 echo "hello-from-host" > "$WORK/work/probe.txt"
 PORT=$(python3 -c "import json;print(json.load(open('$STATE/state.json'))['ssh_port'])")
-ssh -i "$WORK/testkey" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+ssh -i "$WORK/testkey" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=15 \
     -p "$PORT" guest@127.0.0.1 'cat /workspace/probe.txt && echo guest-write > /workspace/from-guest.txt'
 grep -q guest-write "$WORK/work/from-guest.txt" || { echo "FAIL: guest write not visible on host"; exit 1; }
 echo "OK: shared dir RW both ways"
