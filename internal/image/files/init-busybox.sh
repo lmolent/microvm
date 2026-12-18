@@ -49,6 +49,20 @@ if busybox mount -t 9p -o trans=virtio,version=9p2000.L,ro hostbootstrap /bootst
   fi
 fi
 
+# --- fix guest .ssh ownership (rootless mkfs strips ownership; sshd
+# StrictModes requires authorized_keys owned by the user or root) ---
+if [ -n "$GUEST" ] && [ -d "/home/$GUEST/.ssh" ]; then
+  GUEST_UID=$(id -u "$GUEST" 2>/dev/null)
+  GUEST_GID=$(id -g "$GUEST" 2>/dev/null)
+  if [ -n "$GUEST_UID" ]; then
+    chown -R "$GUEST_UID:$GUEST_GID" "/home/$GUEST/.ssh" 2>/dev/null
+    chmod 700 "/home/$GUEST/.ssh" 2>/dev/null
+    [ -f "/home/$GUEST/.ssh/authorized_keys" ] && \
+      chmod 600 "/home/$GUEST/.ssh/authorized_keys" 2>/dev/null
+    echo "[init] fixed .ssh ownership for $GUEST (uid $GUEST_UID)"
+  fi
+fi
+
 # --- sshd ---
 # rootless-built images lose root ownership (mkfs.ext4 -d runs as the user);
 # sshd's privsep dir must be root-owned, so fix it here (init runs as root).
