@@ -15,7 +15,7 @@
 set -eu
 
 REPO_ROOT=$(cd "$(dirname "$0")/.." && pwd)
-FRAGMENT_FILE="$REPO_ROOT/kernel.fragment"
+FRAGMENT_FILE="$REPO_ROOT/internal/kernel/kernel.fragment"
 CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/microvm"
 
 VERSION="${1:-latest}"
@@ -27,9 +27,19 @@ fail() { echo "[build-kernel] ERROR: $*" >&2; exit 1; }
 [ -f "$FRAGMENT_FILE" ] || fail "missing $FRAGMENT_FILE"
 mkdir -p "$CACHE"
 
-# --- resolve "latest" from kernel.org releases.json (cached 12h) ------------
+# --- kernel version: LTS pin first, else newest longterm from kernel.org -----
+# We deliberately track an LTS (longterm maintenance) kernel, not "whatever is
+# newest". The pin in kernel.version is the single source of truth and is kept
+# current by Renovate (see renovate.json); it takes precedence so builds are
+# reproducible. Only when no pin exists do we fall back to resolving the newest
+# non-EOL longterm release from kernel.org releases.json (cached 12h).
+PIN_FILE="$REPO_ROOT/kernel.version"
+if { [ "$VERSION" = "latest" ] || [ -z "$VERSION" ]; } && [ -f "$PIN_FILE" ]; then
+    VERSION=$(tr -d '[:space:]' < "$PIN_FILE")
+    log "using LTS pin from kernel.version: $VERSION"
+fi
 if [ "$VERSION" = "latest" ] || [ -z "$VERSION" ]; then
-    log "resolving latest stable version..."
+    log "resolving newest longterm (LTS) version from kernel.org..."
     REL="$CACHE/releases.json"
     if [ ! -f "$REL" ] || [ -z "$(find "$REL" -mmin -720 2>/dev/null)" ]; then
         curl -fsSL --max-time 60 https://www.kernel.org/releases.json -o "$REL.tmp" \
@@ -37,26 +47,27 @@ if [ "$VERSION" = "latest" ] || [ -z "$VERSION" ]; then
     fi
     if [ -f "$REL" ]; then
         VERSION=$(python3 - "$REL" <<'PYEOF'
-import json, re, sys
+import json, sys
 try:
     doc = json.load(open(sys.argv[1]))
 except Exception:
-    print("6.18.9"); sys.exit(0)
+    print(""); sys.exit(0)
 best = None
-for inst in doc.get("installments", []):
-    for k in inst.get("releases", {}):
-        m = re.match(r"^v(\d+)\.(\d+)(?:\.(\d+))?$", k)
-        if not m:
-            continue
-        v = tuple(int(x) if x else 0 for x in m.groups())
-        if best is None or v > best[0]:
-            best = (v, k[1:])
-print(best[1] if best else "6.18.9")
+for r in doc.get("releases", []):
+    if r.get("moniker") != "longterm" or r.get("iseol"):
+        continue
+    try:
+        key = tuple(int(x) for x in r["version"].split("."))
+    except (KeyError, ValueError):
+        continue
+    if best is None or key > best[0]:
+        best = (key, r["version"])
+print(best[1] if best else "")
 PYEOF
         )
     fi
-    [ -n "$VERSION" ] || VERSION="6.18.9"
 fi
+[ -n "$VERSION" ] || VERSION="6.18.68"
 log "kernel version: $VERSION"
 
 # --- extra fragment content --------------------------------------------------

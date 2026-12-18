@@ -93,15 +93,9 @@ commands:
   template [list]       list guest image templates
   template show NAME    print a template's Containerfile
   check [--project DIR] load configs (global + project), show merged VMs
-  kernel build [--version V] [--fragment PATH]
-                        build & cache the guest kernel (auto when missing)
-  kernel status         show kernel cache + build dependency status
-  image build [--template NAME] [--vpn none|wg|tailscale]
-              [--user NAME] [--key PUBFILE]... [--pull]
-                        build & cache the guest rootfs image
-  image show            list cached images
-  start <vm> [--time] [--pull] [--rebuild-image] [--autobuild POLICY]
-                        boot a configured VM (builds kernel/image on demand)
+  kernel status         show the cached guest kernel(s) and latest available
+  image show            list cached guest rootfs images
+  start <vm> [--time]   boot a configured VM (downloads kernel/image if missing)
   stop <vm>             graceful shutdown (QMP → SIGTERM → SIGKILL)
   list                  list configured VMs and their state
   status <vm>           VM state, QMP info, ssh/console access info
@@ -114,6 +108,11 @@ commands:
   ssh <vm> [-- cmd..]   ssh into a running VM (or pass a command after --)
   run [flags]           ad-hoc VM without config (see: microvm run --help)
   version               print version
+
+The guest kernel and rootfs images are prebuilt artifacts: microvm finds them in
+its cache or downloads them, and never builds them itself. To produce your own,
+use the Makefile from a source checkout: "make kernel" / "make image" (see the
+README). The kernel tracks an LTS (longterm) release pinned in kernel.version.
 `)
 }
 
@@ -246,124 +245,59 @@ func cmdCheck(args []string) error {
 	return nil
 }
 
+// cmdKernel shows kernel cache status. Building the kernel is done outside the
+// binary (`make kernel`), so there is no `kernel build` subcommand.
 func cmdKernel(args []string) error {
-	if len(args) == 0 {
-		return fmt.Errorf("usage: microvm kernel build|status")
+	if len(args) == 0 || args[0] != "status" {
+		return fmt.Errorf("usage: microvm kernel status")
 	}
-	logf := func(format string, a ...any) { fmt.Printf(format+"\n", a...) }
-	switch args[0] {
-	case "build":
-		fs := flag.NewFlagSet("kernel build", flag.ContinueOnError)
-		version := fs.String("version", "latest", "kernel version (latest|6.18.9|...)")
-		fragment := fs.String("fragment", "", "extra config fragment file")
-		if err := fs.Parse(args[1:]); err != nil {
-			return err
-		}
-		path, err := kernel.Build(*version, "", *fragment, logf)
-		if err != nil {
-			return err
-		}
-		fmt.Println("bzImage:", path)
-		return nil
-	case "status":
-		deps, err := kernel.CheckDeps()
-		if err != nil {
-			return err
-		}
-		if len(deps.Missing) == 0 {
-			fmt.Println("build deps: OK")
-		} else {
-			fmt.Println(kernel.MissingHint(deps.Missing))
-		}
-		latest, lerr := kernel.LatestStable(nil)
-		if lerr != nil {
-			fmt.Println("latest stable: unknown (offline?)")
-		} else {
-			fmt.Println("latest stable: ", latest)
-		}
-		cached, err := kernel.CachedKernels()
-		if err != nil {
-			return err
-		}
-		if len(cached) == 0 {
-			fmt.Println("cached kernels: (none) — build with `microvm kernel build`")
-			return nil
-		}
-		fmt.Println("cached kernels:")
-		for _, c := range cached {
-			fmt.Printf("  %s built %s\n    %s\n", c.Meta.Version, c.Meta.Built.Format(time.RFC3339), c.Meta.BzImage)
-		}
-		return nil
-	default:
-		return fmt.Errorf("usage: microvm kernel build|status")
+	latest, lerr := kernel.LatestStable(nil)
+	if lerr != nil {
+		fmt.Println("latest stable: unknown (offline?)")
+	} else {
+		fmt.Println("latest stable: ", latest)
 	}
+	cached, err := kernel.CachedKernels()
+	if err != nil {
+		return err
+	}
+	if len(cached) == 0 {
+		fmt.Println("cached kernels: (none) — build with `make kernel`")
+		return nil
+	}
+	fmt.Println("cached kernels:")
+	for _, c := range cached {
+		fmt.Printf("  %s built %s\n    %s\n", c.Meta.Version, c.Meta.Built.Format(time.RFC3339), c.Meta.BzImage)
+	}
+	return nil
 }
 
+// cmdImage lists cached guest images. Building the image is done outside the
+// binary (`make image`), so there is no `image build` subcommand.
 func cmdImage(args []string) error {
-	if len(args) == 0 {
-		return fmt.Errorf("usage: microvm image build|show")
+	if len(args) == 0 || args[0] != "show" {
+		return fmt.Errorf("usage: microvm image show")
 	}
-	logf := func(format string, a ...any) { fmt.Printf(format+"\n", a...) }
-	switch args[0] {
-	case "build":
-		fs := flag.NewFlagSet("image build", flag.ContinueOnError)
-		tmpl := fs.String("template", config.DefaultTemplate, "guest image template (debian|ubuntu|alpine)")
-		vpn := fs.String("vpn", "none", "none|wg|tailscale")
-		user := fs.String("user", "guest", "guest user name")
-		pull := fs.Bool("pull", false, "re-pull the base image")
-		var keyFiles keyList
-		fs.Var(&keyFiles, "key", "public key file to inject (repeatable)")
-		if err := fs.Parse(args[1:]); err != nil {
-			return err
-		}
-		var keys []string
-		for _, kf := range keyFiles {
-			data, err := os.ReadFile(kf)
-			if err != nil {
-				return fmt.Errorf("reading key %s: %w", kf, err)
-			}
-			keys = append(keys, strings.TrimSpace(string(data)))
-		}
-		built, err := image.Ensure(image.Spec{
-			Template: *tmpl, VPN: *vpn, SSHUser: *user, SSHKeys: keys,
-			HostUID: os.Getuid(), HostGID: os.Getgid(),
-			Pull: *pull, Logf: logf,
-		})
+	root := filepath.Join(paths.CacheDir(), "images")
+	entries, err := os.ReadDir(root)
+	if err != nil || len(entries) == 0 {
+		fmt.Println("cached images: (none) — build with `make image`")
+		return nil
+	}
+	for _, e := range entries {
+		metaPath := filepath.Join(root, e.Name(), "meta.json")
+		b, err := os.ReadFile(metaPath)
 		if err != nil {
-			return err
+			continue
 		}
-		fmt.Printf("image ready:\n  rootfs tar: %s\n  disk:       %s\n  init mode:  %s\n",
-			built.RootfsTar, built.DiskImg, built.InitMode)
-		return nil
-	case "show":
-		root := filepath.Join(paths.CacheDir(), "images")
-		entries, err := os.ReadDir(root)
-		if err != nil || len(entries) == 0 {
-			fmt.Println("cached images: (none) — build with `microvm image build`")
-			return nil
+		var built image.Built
+		if json.Unmarshal(b, &built) != nil {
+			continue
 		}
-		for _, e := range entries {
-			metaPath := filepath.Join(root, e.Name(), "meta.json")
-			b, err := os.ReadFile(metaPath)
-			if err != nil {
-				continue
-			}
-			var built image.Built
-			if json.Unmarshal(b, &built) != nil {
-				continue
-			}
-			fmt.Printf("  %s init=%s\n    tar:  %s\n    disk: %s\n", e.Name(), built.InitMode, built.RootfsTar, built.DiskImg)
-		}
-		return nil
-	default:
-		return fmt.Errorf("usage: microvm image build|show")
+		fmt.Printf("  %s init=%s\n    disk: %s\n", e.Name(), built.InitMode, built.DiskImg)
 	}
+	return nil
 }
-
-type keyList []string
-
-func (k *keyList) String() string     { return strings.Join(*k, ",") }
-func (k *keyList) Set(v string) error { *k = append(*k, v); return nil }
 
 type forwardList []string
 
@@ -447,9 +381,6 @@ func requireVM(args []string) (string, error) {
 func cmdStart(args []string) error {
 	fs := flag.NewFlagSet("start", flag.ContinueOnError)
 	timeFlag := fs.Bool("time", false, "print boot timing")
-	pull := fs.Bool("pull", false, "re-pull the base image")
-	rebuild := fs.Bool("rebuild-image", false, "force rootfs image rebuild")
-	policy := fs.String("autobuild", "", "kernel autobuild policy: prompt|always|never")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -461,9 +392,7 @@ func cmdStart(args []string) error {
 	if err != nil {
 		return err
 	}
-	st, err := e.Start(name, vm.StartOptions{
-		Pull: *pull, RebuildImage: *rebuild, Time: *timeFlag, KernelPolicy: *policy,
-	})
+	st, err := e.Start(name, vm.StartOptions{Time: *timeFlag})
 	if err != nil {
 		return err
 	}
@@ -862,8 +791,6 @@ func cmdRun(args []string) error {
 	fs.Var(&fwdFlags, "forward", "host:guest[/proto] port forward (repeatable)")
 	console := fs.Bool("console", false, "attach the serial console after boot (foreground)")
 	timeFlag := fs.Bool("time", false, "print boot timing")
-	pull := fs.Bool("pull", false, "re-pull base image")
-	rebuild := fs.Bool("rebuild-image", false, "force image rebuild")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -904,9 +831,7 @@ func cmdRun(args []string) error {
 		e.Loaded.Project = &config.File{Path: "(ad-hoc run)", VMs: map[string]config.Spec{}}
 	}
 	e.Loaded.Project.VMs[*name] = spec
-	st, err := e.Start(*name, vm.StartOptions{
-		Pull: *pull, RebuildImage: *rebuild, Time: *timeFlag,
-	})
+	st, err := e.Start(*name, vm.StartOptions{Time: *timeFlag})
 	if err != nil {
 		return err
 	}

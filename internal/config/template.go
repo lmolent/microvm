@@ -42,8 +42,9 @@ vms:
     # max_mem: 8G
     # init: busybox              # force init mode
     # kernel:
-    #   version: "6.18.9"        # pinned kernel version ("latest" = newest stable)
-    #   config: kernel.fragment  # extra config fragment file (relative to this file)
+    #   version: "6.18.68"        # LTS kernel version (default: newest LTS; pinned by kernel.version)
+    #   config: kernel.fragment   # extra config fragment file (relative to this file)
+    #   url: https://example/bzImage  # optional: fetch a prebuilt kernel instead of building
     # restart: on-failure        # restart guest process if it exits unexpectedly (not yet)
     forwards:
       - 8080:80                  # host 8080 -> guest 80 (tcp)

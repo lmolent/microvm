@@ -1,0 +1,29 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "customManagers": [
+    {
+      "customType": "regex",
+      "managerFilePatterns": ["/^kernel\\.version$/"],
+      "matchStrings": ["(?<currentValue>\\d+\\.\\d+\\.\\d+)"],
+      "depNameTemplate": "linux-kernel-lts",
+      "datasourceTemplate": "custom.kernel-lts",
+      "versioningTemplate": "loose"
+    }
+  ],
+  "customDatasources": {
+    "kernel-lts": {
+      "defaultRegistryUrlTemplate": "https://www.kernel.org/releases.json",
+      "format": "json",
+      "transformTemplates": [
+        "{\"releases\": $.releases[moniker=\"longterm\" and iseol=false].{\"version\": version, \"sourceUrl\": \"https://www.kernel.org/\"}}"
+      ]
+    }
+  },
+  "packageRules": [
+    {
+      "description": "Track only patch releases within the pinned LTS line (6.18.y). Moving to a new LTS line is a deliberate, human-initiated change: bump `allowedVersions` and `kernel.version` together after testing.",
+      "matchPackageNames": ["linux-kernel-lts"],
+      "allowedVersions": "/^6\\.18\\.\\d+$/"
+    }
+  ]
+}

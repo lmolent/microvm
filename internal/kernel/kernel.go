@@ -1,65 +1,41 @@
-// Package kernel builds and caches the monolithic guest kernel used by
-// microvm VMs. No modules: everything the guest needs (virtio, 9p, tun,
-// wireguard, ...) is compiled in, giving fast boots and a tiny surface.
+// Package kernel locates and downloads the monolithic guest kernel used by
+// microvm VMs. It does NOT build the kernel — that lives in
+// scripts/build-kernel.sh (run via `make kernel`). The binary only finds a
+// cached build or fetches a prebuilt one from a configured URL.
+//
+// The guest kernel is monolithic: virtio (blk/net/9p/balloon/mem/rng), 9P,
+// TUN, WireGuard, ext4 — all built-in (=y), no modules.
 package kernel
 
 import (
 	"crypto/sha256"
+	_ "embed"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"regexp"
-	"runtime"
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"microvm/internal/paths"
 )
 
-// DefaultFragment is compiled into every guest kernel build.
-const DefaultFragment = `CONFIG_VIRTIO=y
-CONFIG_VIRTIO_PCI=y
-CONFIG_VIRTIO_MMIO=y
-CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
-CONFIG_VIRTIO_BLK=y
-CONFIG_VIRTIO_NET=y
-CONFIG_VIRTIO_CONSOLE=y
-CONFIG_VIRTIO_BALLOON=y
-CONFIG_VIRTIO_MEM=y
-CONFIG_MEMORY_HOTPLUG=y
-CONFIG_MEMORY_HOTREMOVE=y
-CONFIG_HW_RANDOM_VIRTIO=y
-CONFIG_9P_FS=y
-CONFIG_NET_9P=y
-CONFIG_NET_9P_VIRTIO=y
-CONFIG_TUN=y
-CONFIG_WIREGUARD=y
-CONFIG_IPV6=y
-CONFIG_SERIAL_8250=y
-CONFIG_SERIAL_8250_CONSOLE=y
-CONFIG_EXT4_FS=y
-CONFIG_DEVTMPFS=y
-CONFIG_DEVTMPFS_MOUNT=y
-CONFIG_TMPFS=y
-CONFIG_BLOCK=y
-# keep the build lean & fast (no modules / BTF / debug info; objtool still runs
-# for mitigations support — requires libelf-dev on the host)
-CONFIG_STACK_VALIDATION=n
-CONFIG_DEBUG_INFO_NONE=y
-CONFIG_DEBUG_INFO_BTF=n
-CONFIG_MODULES=n
-`
+// defaultFragment is the guest kernel config fragment. scripts/build-kernel.sh
+// builds with this same file; the binary embeds it only to hash the cache path
+// (it never builds).
+//
+//go:embed kernel.fragment
+var defaultFragment []byte
 
-// pinnedFallbackVersion is used when releases.json cannot be fetched.
-const pinnedFallbackVersion = "6.18.9"
+// pinnedFallbackVersion is used when releases.json cannot be fetched. It is a
+// current LTS (longterm) release; keep it in the LTS line tracked by
+// kernel.version.
+const pinnedFallbackVersion = "6.18.68"
 
 var releasesCacheTTL = 12 * time.Hour
 
@@ -69,85 +45,83 @@ type Meta struct {
 	Hash     string    `json:"hash"`
 	Fragment string    `json:"fragment"`
 	Built    time.Time `json:"built"`
-	BzImage  string    `json:"bzimage"`
+	BzImage  string    `json:"bzImage"`
 }
 
-// Dep is a build dependency.
-type Dep struct {
-	Cmd      string // binary to look up ("" = header/lib check only)
-	Path     string // header path when Cmd == ""
-	PkgHint  string // apt package that provides it
-	Required bool
+// Cached is a built kernel found in the cache.
+type Cached struct {
+	Meta Meta
+	Dir  string
 }
 
-// Deps lists kernel build dependencies, marking missing ones.
-type DepsResult struct {
-	Missing []Dep
-	Soft    []Dep
+// cachePath returns the cache directory for a kernel of this version+hash.
+// Must match scripts/build-kernel.sh.
+func cachePath(version, hash string) string {
+	return filepath.Join(paths.CacheDir(), fmt.Sprintf("kernel-%s-%s", version, hash[:12]))
 }
 
-func deps() []Dep {
-	return []Dep{
-		{Cmd: "gcc", PkgHint: "build-essential", Required: true},
-		{Cmd: "make", PkgHint: "build-essential", Required: true},
-		{Cmd: "flex", PkgHint: "flex", Required: true},
-		{Cmd: "bison", PkgHint: "bison", Required: true},
-		{Cmd: "bc", PkgHint: "bc", Required: true},
-		{Path: "/usr/include/openssl/ssl.h", PkgHint: "libssl-dev", Required: true},
-		{Path: "/usr/include/gelf.h", PkgHint: "libelf-dev", Required: true},
-		{Cmd: "xz", PkgHint: "xz-utils", Required: true},
+// hashOf hashes the kernel identity. Must match scripts/build-kernel.sh:
+// sha256(version + "\n" + kernel.fragment + extraFragment).
+func hashOf(version, content string) string {
+	h := sha256.New()
+	h.Write([]byte(version + "\n"))
+	h.Write(defaultFragment)
+	h.Write([]byte(content))
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// Ensure returns the path to the guest bzImage for version (+ optional extra
+// fragment file), finding it in the cache or downloading it from url. It never
+// builds; when neither is available it points the user at `make kernel`.
+//
+// url may contain a {version} placeholder. An empty url disables downloading.
+func Ensure(version, extraFragment, url string, logf func(string, ...any)) (string, error) {
+	if logf == nil {
+		logf = func(string, ...any) {}
 	}
-}
-
-// CheckDeps verifies build dependencies. Returns missing required ones.
-func CheckDeps() (*DepsResult, error) {
-	res := &DepsResult{}
-	for _, d := range deps() {
-		missing := false
-		switch {
-		case d.Cmd != "":
-			_, err := exec.LookPath(d.Cmd)
-			missing = err != nil
-		case d.Path != "":
-			_, err := os.Stat(d.Path)
-			missing = err != nil
+	if version == "" || version == "latest" {
+		v, err := LatestStable(logf)
+		if err != nil {
+			return "", err
 		}
-		if missing {
-			if d.Required {
-				res.Missing = append(res.Missing, d)
-			} else {
-				res.Soft = append(res.Soft, d)
-			}
+		version = v
+	}
+	content := ""
+	if extraFragment != "" {
+		b, err := os.ReadFile(extraFragment)
+		if err != nil {
+			return "", fmt.Errorf("extra fragment %s: %w", extraFragment, err)
 		}
+		content = string(b)
 	}
-	return res, nil
-}
+	hash := hashOf(version, content)
+	dir := cachePath(version, hash)
+	bz := filepath.Join(dir, "bzImage")
 
-// MissingHint formats the missing-deps error with an install suggestion.
-func MissingHint(missing []Dep) string {
-	pkgs := make([]string, 0, len(missing))
-	for _, d := range missing {
-		pkgs = append(pkgs, d.PkgHint)
+	if fileExists(bz) {
+		logf("kernel cache hit: %s %s", version, dir)
+		return bz, nil
 	}
-	return "missing build dependencies: " + strings.Join(missingDeps(missing), ", ") +
-		"\nhint: sudo apt install " + strings.Join(pkgs, " ")
-}
-
-func missingDeps(m []Dep) []string {
-	var out []string
-	for _, d := range m {
-		if d.Cmd != "" {
-			out = append(out, d.Cmd)
-		} else {
-			out = append(out, d.Path)
+	if url != "" {
+		dl := strings.ReplaceAll(url, "{version}", version)
+		logf("downloading guest kernel %s ...", dl)
+		if err := fetchFile(dl, bz, logf); err != nil {
+			return "", fmt.Errorf("download kernel: %w", err)
 		}
+		writeMeta(dir, Meta{Version: version, Hash: hash, Fragment: hash[:12], Built: time.Now(), BzImage: bz})
+		logf("kernel ready: %s", bz)
+		return bz, nil
 	}
-	return out
+	return "", fmt.Errorf("guest kernel %s not cached (%s).\n"+
+		"Build it with `make kernel` (or `make kernel VERSION=%s`), or set kernel.url to a prebuilt bzImage.",
+		version, dir, version)
 }
 
-// LatestStable resolves the newest stable kernel version from
-// kernel.org/releases.json (cached for 12h). Falls back to a pinned version
-// when offline.
+// LatestStable resolves the newest LTS (longterm maintenance) kernel version
+// from kernel.org/releases.json (cached for 12h). Only non-EOL longterm
+// releases are considered, so the result is always an LTS kernel — matching the
+// LTS line the project tracks (see kernel.version). Falls back to a pinned
+// version when offline.
 func LatestStable(logf func(string, ...any)) (string, error) {
 	cache := filepath.Join(paths.CacheDir(), "releases.json")
 	data, err := os.ReadFile(cache)
@@ -167,9 +141,11 @@ func LatestStable(logf func(string, ...any)) (string, error) {
 		}
 	}
 	var doc struct {
-		Installments []struct {
-			Releases map[string]json.RawMessage `json:"releases"`
-		} `json:"installments"`
+		Releases []struct {
+			Moniker string `json:"moniker"`
+			Version string `json:"version"`
+			Iseol   bool   `json:"iseol"`
+		} `json:"releases"`
 	}
 	if err := json.Unmarshal(data, &doc); err != nil {
 		if logf != nil {
@@ -177,37 +153,53 @@ func LatestStable(logf func(string, ...any)) (string, error) {
 		}
 		return pinnedFallbackVersion, nil
 	}
-	type ver struct {
-		maj, min, patch int
-		s               string
-	}
-	var best *ver
-	verRe := regexp.MustCompile(`^v(\d+)\.(\d+)(?:\.(\d+))?$`)
-	for _, in := range doc.Installments {
-		for k := range in.Releases {
-			m := verRe.FindStringSubmatch(k)
-			if m == nil {
-				continue // rc versions have suffixes like -rc1 and are skipped
-			}
-			v := ver{s: strings.TrimPrefix(k, "v")}
-			v.maj, _ = strconv.Atoi(m[1])
-			v.min, _ = strconv.Atoi(m[2])
-			if m[3] != "" {
-				v.patch, _ = strconv.Atoi(m[3])
-			}
-			if best == nil ||
-				v.maj > best.maj ||
-				(v.maj == best.maj && v.min > best.min) ||
-				(v.maj == best.maj && v.min == best.min && v.patch > best.patch) {
-				bb := v
-				best = &bb
-			}
+	var best string
+	var bestKey []int
+	for _, r := range doc.Releases {
+		if r.Moniker != "longterm" || r.Iseol {
+			continue
+		}
+		key, ok := versionKey(r.Version)
+		if !ok {
+			continue
+		}
+		if best == "" || compareKeys(key, bestKey) > 0 {
+			best, bestKey = r.Version, key
 		}
 	}
-	if best == nil {
+	if best == "" {
 		return pinnedFallbackVersion, nil
 	}
-	return best.s, nil
+	return best, nil
+}
+
+// versionKey parses a plain "6.18.68" version into [6 18 68]. It returns
+// ok=false for pre-release or non-numeric versions (e.g. "6.19-rc1"), which are
+// never LTS releases.
+func versionKey(v string) ([]int, bool) {
+	parts := strings.Split(v, ".")
+	if len(parts) == 0 || len(parts) > 3 {
+		return nil, false
+	}
+	key := make([]int, 0, len(parts))
+	for _, p := range parts {
+		n, err := strconv.Atoi(p)
+		if err != nil {
+			return nil, false
+		}
+		key = append(key, n)
+	}
+	return key, true
+}
+
+// compareKeys orders two version keys; returns >0 if a is newer than b.
+func compareKeys(a, b []int) int {
+	for i := 0; i < len(a) && i < len(b); i++ {
+		if a[i] != b[i] {
+			return a[i] - b[i]
+		}
+	}
+	return len(a) - len(b)
 }
 
 func stale(path string, ttl time.Duration) bool {
@@ -248,362 +240,18 @@ func fetchFile(url, path string, logf func(string, ...any)) error {
 	return os.Rename(tmp, path)
 }
 
-// Spec describes which kernel to build.
-type Spec struct {
-	Version string // "" or "latest" or "6.18.9"
-	// FragmentFiles are extra config fragments (contents already concatenated
-	// into FragmentContent by the caller when known, or resolved here).
-	FragmentContent string
-}
-
-// Path returns the cache directory for the built kernel of this spec.
-func cachePath(version, hash string) string {
-	return filepath.Join(paths.CacheDir(), fmt.Sprintf("kernel-%s-%s", version, hash[:12]))
-}
-
-func hashOf(version, content string) string {
-	h := sha256.Sum256([]byte(version + "\n" + DefaultFragment + "\n" + content))
-	return hex.EncodeToString(h[:])
-}
-
-// Build returns the path to bzImage for the spec, building (and caching) if
-// necessary. logf receives progress lines.
-func Build(version, fragmentFile, extraFragment string, logf func(string, ...any)) (string, error) {
-	if version == "" || version == "latest" {
-		v, err := LatestStable(logf)
-		if err != nil {
-			return "", err
-		}
-		version = v
-	}
-	if logf == nil {
-		logf = func(string, ...any) {}
-	}
-	content := ""
-	if extraFragment != "" {
-		b, err := os.ReadFile(extraFragment)
-		if err != nil {
-			return "", fmt.Errorf("extra fragment %s: %w", extraFragment, err)
-		}
-		content = string(b)
-	}
-	hash := hashOf(version, content)
-	dir := cachePath(version, hash)
-	meta := filepath.Join(dir, "meta.json")
-	if _, err := os.Stat(meta); err == nil {
-		var m Meta
-		if json.Unmarshal(mustRead(meta), &m) == nil && m.BzImage != "" {
-			if _, err := os.Stat(m.BzImage); err == nil {
-				logf("kernel cache hit: %s %s", version, dir)
-				return m.BzImage, nil
-			}
-		}
-	}
-
-	deps, err := CheckDeps()
-	if err != nil {
-		return "", err
-	}
-	if len(deps.Missing) > 0 {
-		return "", fmt.Errorf("%s", MissingHint(deps.Missing))
-	}
-
-	// simple lock to avoid concurrent builds of the same kernel
-	lockDir := dir + ".lock"
-	if err := acquireLock(lockDir, 90*time.Minute); err != nil {
-		return "", err
-	}
-	defer os.RemoveAll(lockDir)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return "", err
-	}
-
-	srcDir := filepath.Join(paths.CacheDir(), "src", "linux-"+version)
-	if err := ensureSource(version, srcDir, logf); err != nil {
-		return "", err
-	}
-
-	if err := configure(srcDir, content, logf); err != nil {
-		return "", err
-	}
-
-	logf("building kernel %s (this takes a few minutes)...", version)
-	cmd := exec.Command("make", "-j"+strconv.Itoa(numCPU()), "bzImage")
-	cmd.Dir = srcDir
-	cmd.Stdout = logWriter{logf}
-	cmd.Stderr = logWriter{logf}
-	if err := cmd.Run(); err != nil {
-		return "", fmt.Errorf("kernel build failed: %w", err)
-	}
-	bz := filepath.Join(srcDir, "arch/x86/boot/bzImage")
-	dst := filepath.Join(dir, "bzImage")
-	if err := copyFile(bz, dst); err != nil {
-		return "", err
-	}
-	m := Meta{
-		Version:  version,
-		Hash:     hash,
-		Fragment: hashOf("", content),
-		Built:    time.Now(),
-		BzImage:  dst,
-	}
+func writeMeta(dir string, m Meta) {
+	os.MkdirAll(dir, 0o755) //nolint:errcheck
 	b, _ := json.MarshalIndent(m, "", "  ")
-	os.WriteFile(meta, b, 0o644) //nolint:errcheck
-	logf("kernel ready: %s", dst)
-	return dst, nil
+	os.WriteFile(filepath.Join(dir, "meta.json"), b, 0o644) //nolint:errcheck
 }
 
-func ensureSource(version, srcDir string, logf func(string, ...any)) error {
-	marker := filepath.Join(srcDir, ".microvm-src-ok")
-	if _, err := os.Stat(marker); err == nil {
-		return nil
-	}
-	tarball := filepath.Join(paths.CacheDir(), "downloads", "linux-"+version+".tar.xz")
-	url := fmt.Sprintf("https://cdn.kernel.org/pub/linux/kernel/v%s.x/linux-%s.tar.xz",
-		majorOf(version), version)
-	if _, err := os.Stat(tarball); err != nil {
-		if err := fetchFile(url, tarball, logf); err != nil {
-			return fmt.Errorf("download %s: %w\n(you can also place the tarball manually at %s)", url, err, tarball)
-		}
-	}
-	if err := os.MkdirAll(filepath.Dir(srcDir), 0o755); err != nil {
-		return err
-	}
-	logf("extracting kernel source...")
-	cmd := exec.Command("tar", "-xJf", tarball, "-C", filepath.Dir(srcDir))
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("extract %s: %w\n%s", tarball, err, out)
-	}
-	os.WriteFile(marker, []byte(version), 0o644) //nolint:errcheck
-	return nil
+func fileExists(p string) bool {
+	_, err := os.Stat(p)
+	return err == nil
 }
 
-func majorOf(version string) string {
-	parts := strings.SplitN(version, ".", 2)
-	return parts[0]
-}
-
-func configure(srcDir, content string, logf func(string, ...any)) error {
-	cfg := filepath.Join(srcDir, ".config")
-	frag := filepath.Join(srcDir, ".microvm-fragment")
-	if err := os.WriteFile(frag, []byte(DefaultFragment+"\n"+content), 0o644); err != nil {
-		return err
-	}
-	// fresh configure unless we already configured with the same fragment
-	sum, _ := os.ReadFile(frag)
-	sumHash := sha256.Sum256(sum)
-	stamp := filepath.Join(srcDir, ".microvm-fragment-hash")
-	old, _ := os.ReadFile(stamp)
-	if _, err := os.Stat(cfg); err != nil || string(old) != hex.EncodeToString(sumHash[:]) {
-		logf("configuring kernel (defconfig + fragment)...")
-		for _, args := range [][]string{
-			{"defconfig"},
-		} {
-			if out, err := runIn(srcDir, args...); err != nil {
-				return fmt.Errorf("make %s: %w\n%s", args, err, out)
-			}
-		}
-		// apply fragment symbols: =y -> enable, =n -> disable; olddefconfig resolves deps
-		var syms []string
-		for _, line := range strings.Split(DefaultFragment+"\n"+content, "\n") {
-			line = strings.TrimSpace(line)
-			if strings.HasPrefix(line, "CONFIG_") &&
-				(strings.HasSuffix(line, "=y") || strings.HasSuffix(line, "=n")) {
-				syms = append(syms, line)
-			}
-		}
-		sort.Strings(syms)
-		for _, line := range syms {
-			parts := strings.SplitN(line, "=", 2)
-			name := strings.TrimPrefix(parts[0], "CONFIG_")
-			flag := "--enable"
-			if len(parts) == 2 && parts[1] == "n" {
-				flag = "--disable"
-			}
-			cmd := exec.Command(filepath.Join(srcDir, "scripts/config"), "--file", ".config", flag, name)
-			cmd.Dir = srcDir
-			out, err := cmd.CombinedOutput()
-			if err != nil {
-				return fmt.Errorf("scripts/config %s %s: %v\n%s", flag, name, err, out)
-			}
-		}
-		if out, err := runIn(srcDir, "olddefconfig"); err != nil {
-			return fmt.Errorf("make olddefconfig: %v\n%s", err, out)
-		}
-		// verify =y symbols actually landed in .config (deps may downgrade)
-		if b, rerr := os.ReadFile(cfg); rerr == nil {
-			var missing []string
-			for _, line := range syms {
-				if strings.HasSuffix(line, "=y") && !strings.Contains(string(b), line+"\n") {
-					missing = append(missing, line)
-				}
-			}
-			if len(missing) > 0 {
-				logf("warning: %d fragment symbol(s) not applied (unmet deps?): %s",
-					len(missing), strings.Join(missing, " "))
-			}
-		}
-		os.WriteFile(stamp, sumHash[:], 0o644) //nolint:errcheck
-	}
-	return nil
-}
-
-func runIn(dir string, args ...string) (string, error) {
-	cmd := exec.Command("make", args...)
-	cmd.Dir = dir
-	out, err := cmd.CombinedOutput()
-	return string(out), err
-}
-
-func numCPU() int {
-	if n := os.Getenv("MICROVM_BUILD_JOBS"); n != "" {
-		if i, err := strconv.Atoi(n); err == nil && i > 0 {
-			return i
-		}
-	}
-	return numCPUDefault()
-}
-
-var once sync.Once
-var cpus int
-
-func numCPUDefault() int {
-	once.Do(func() {
-		cpus = runtime.NumCPU()
-		if cpus < 2 {
-			cpus = 2
-		}
-		if cpus > 64 {
-			cpus = 64
-		}
-	})
-	return cpus
-}
-
-func acquireLock(dir string, staleTime time.Duration) error {
-	if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
-		return err
-	}
-	deadline := time.Now().Add(2 * time.Minute)
-	for {
-		err := os.Mkdir(dir, 0o755)
-		if err == nil {
-			return nil
-		}
-		if !os.IsExist(err) {
-			return err
-		}
-		if st, err := os.Stat(dir); err == nil && time.Since(st.ModTime()) > staleTime {
-			os.RemoveAll(dir)
-			continue
-		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("another build seems to be running (lock %s); remove it if stale", dir)
-		}
-		time.Sleep(2 * time.Second)
-	}
-}
-
-func copyFile(src, dst string) error {
-	in, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-		return err
-	}
-	out, err := os.Create(dst)
-	if err != nil {
-		return err
-	}
-	defer out.Close()
-	_, err = io.Copy(out, in)
-	return err
-}
-
-func mustRead(p string) []byte {
-	b, _ := os.ReadFile(p)
-	return b
-}
-
-// logWriter adapts a logf to io.Writer.
-type logWriter struct{ f func(string, ...any) }
-
-func (w logWriter) Write(p []byte) (int, error) {
-	w.f("%s", strings.TrimRight(string(p), "\n"))
-	return len(p), nil
-}
-
-// Ensure returns the bzImage path for version/extraFragment, applying the
-// autobuild policy when the cache misses. policy: prompt|always|never.
-// interactive indicates a TTY is attached (governs prompting).
-func Ensure(version, extraFragment, policy string, interactive bool, logf func(string, ...any)) (string, error) {
-	if policy == "" {
-		policy = "prompt"
-	}
-	cached, need := cacheHit(version, extraFragment)
-	if need {
-		switch policy {
-		case "never":
-			return "", fmt.Errorf("kernel not cached (version %q): run `microvm kernel build` first, or set kernel.autobuild", version)
-		case "prompt":
-			if interactive {
-				fmt.Fprintf(os.Stderr, "microvm: guest kernel not built yet (version %q). Build now? this downloads ~%s and takes several minutes. [Y/n] ",
-					version, "~150MB")
-				var ans string
-				fmt.Fscanln(os.Stdin, &ans)
-				if ans != "" && ans != "y" && ans != "Y" && ans != "yes" {
-					return "", fmt.Errorf("kernel build cancelled; run `microvm kernel build` when ready")
-				}
-			} else {
-				logf("warning: guest kernel not cached (version %q) — autobuilding (prompt policy, non-interactive)", version)
-			}
-		case "always":
-			// build quietly below
-		}
-	}
-	_ = cached
-	return Build(version, "", extraFragment, logf)
-}
-
-func cacheHit(version, extraFragment string) (bool, bool) {
-	// cheap probe: resolve latest only when needed
-	if version == "" || version == "latest" {
-		v, err := LatestStable(nil)
-		if err != nil {
-			return false, true
-		}
-		version = v
-	}
-	content := ""
-	if extraFragment != "" {
-		if b, err := os.ReadFile(extraFragment); err == nil {
-			content = string(b)
-		}
-	}
-	hash := hashOf(version, content)
-	metaPath := filepath.Join(cachePath(version, hash), "meta.json")
-	b, err := os.ReadFile(metaPath)
-	if err != nil {
-		return false, true
-	}
-	var m Meta
-	if json.Unmarshal(b, &m) != nil || m.BzImage == "" {
-		return false, true
-	}
-	if _, err := os.Stat(m.BzImage); err != nil {
-		return false, true
-	}
-	return true, false
-}
-
-// Cached lists built kernels (for `microvm kernel status`).
-type Cached struct {
-	Meta Meta
-	Dir  string
-}
-
+// CachedKernels lists built kernels (for `microvm kernel status`).
 func CachedKernels() ([]Cached, error) {
 	root := paths.CacheDir()
 	entries, err := os.ReadDir(root)

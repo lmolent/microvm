@@ -54,6 +54,7 @@ else
 fi
 
 # --- runtime ssh key bootstrap (RO 9p, optional) ---
+mkdir -p /bootstrap
 if busybox mount -t 9p -o trans=virtio,version=9p2000.L,ro hostbootstrap /bootstrap 2>/dev/null; then
   if ls /bootstrap/*.pub >/dev/null 2>&1; then
     SSHD="/home/$GUEST/.ssh"

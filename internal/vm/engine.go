@@ -80,10 +80,7 @@ func (s *State) Running() bool {
 
 // StartOptions tune a start.
 type StartOptions struct {
-	Pull         bool   // re-pull base image
-	RebuildImage bool   // force image rebuild
-	Time         bool   // print boot timing
-	KernelPolicy string // override autobuild policy (prompt|always|never)
+	Time bool // print boot timing
 }
 
 // Start boots (or rebuilds+boots) a named VM.
@@ -96,17 +93,7 @@ func (e *Engine) Start(name string, opt StartOptions) (*State, error) {
 	if st := LoadState(name); st.Running() {
 		return nil, fmt.Errorf("VM %q already running (pid %d) — stop it first or use another name", name, st.PID)
 	}
-	// kernel
-	policy := opt.KernelPolicy
-	if policy == "" {
-		policy = "prompt"
-		if f := e.Loaded.Global; f != nil && f.Kernel != nil && f.Kernel.Autobuild != "" {
-			policy = f.Kernel.Autobuild
-		}
-		if f := e.Loaded.Project; f != nil && f.Kernel != nil && f.Kernel.Autobuild != "" {
-			policy = f.Kernel.Autobuild
-		}
-	}
+	// kernel (found in cache or downloaded; never built here)
 	extraFrag := ""
 	if vm.Kernel.Config != "" {
 		p, err := resolveRelativeToConfigs(vm.Kernel.Config, e.Loaded)
@@ -115,30 +102,25 @@ func (e *Engine) Start(name string, opt StartOptions) (*State, error) {
 		}
 		extraFrag = p
 	}
-	interactive := isTerminal(os.Stdin)
 	t0 := time.Now()
-	kernelPath, err := kernel.Ensure(vm.Kernel.Version, extraFrag, policy, interactive, logf)
+	kernelPath, err := kernel.Ensure(vm.Kernel.Version, extraFrag, vm.Kernel.URL, logf)
 	if err != nil {
 		return nil, err
 	}
 
-	// image
+	// image (found in cache or downloaded; never built here)
 	keys, err := sshKeyContents(vm.SSH.Keys)
 	if err != nil {
 		return nil, err
 	}
-	spec := image.Spec{
-		Template:   vm.Template,
-		VPN:        vm.VPN,
-		SSHUser:    vm.SSH.User,
-		SSHKeys:    keys,
-		HostUID:    os.Getuid(),
-		HostGID:    os.Getgid(),
-		Pull:       opt.Pull,
-		ForceBuild: opt.RebuildImage,
-		Logf:       logf,
-	}
-	built, err := image.Ensure(spec)
+	built, err := image.Ensure(image.Spec{
+		Template: vm.Template,
+		VPN:      vm.VPN,
+		SSHUser:  vm.SSH.User,
+		HostUID:  os.Getuid(),
+		ImageURL: vm.ImageURL,
+		Logf:     logf,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -415,7 +397,7 @@ func (e *Engine) diagFailure(l qemu.Launch, cause error) error {
 			msg += "\n--- serial log (tail) ---\n" + tail(s, 1200)
 		}
 	} else {
-		msg += "\n(no serial output; check kernel/image builds)"
+		msg += "\n(no serial output; verify the guest artifacts with `microvm kernel status` and `microvm image show`)"
 	}
 	return fmt.Errorf("%s", msg)
 }
@@ -531,12 +513,4 @@ func sshKeyContents(keys []string) ([]string, error) {
 func hasPubKeys(dir string) bool {
 	m, _ := filepath.Glob(filepath.Join(dir, "*.pub"))
 	return len(m) > 0
-}
-
-func isTerminal(f *os.File) bool {
-	stat, err := f.Stat()
-	if err != nil {
-		return false
-	}
-	return (stat.Mode() & os.ModeCharDevice) != 0
 }

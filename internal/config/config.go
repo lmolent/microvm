@@ -39,6 +39,7 @@ const (
 // Spec is a (possibly partial) VM definition.
 type Spec struct {
 	Template string      `yaml:"template"`
+	ImageURL string      `yaml:"image_url"` // optional: download a prebuilt rootfs image from here
 	CPUs     *int        `yaml:"cpus"`
 	Mem      *Size       `yaml:"mem"`
 	MaxMem   *Size       `yaml:"max_mem"`
@@ -90,10 +91,11 @@ func (p *Port) UnmarshalYAML(n *yaml.Node) error {
 	return nil
 }
 
-// KernelSpec pins kernel build inputs.
+// KernelSpec identifies the guest kernel.
 type KernelSpec struct {
 	Version string `yaml:"version"` // "latest" or e.g. "6.18.9"
 	Config  string `yaml:"config"`  // optional extra config fragment file
+	URL     string `yaml:"url"`     // optional: download a prebuilt bzImage ({version} placeholder ok)
 }
 
 // Forward is a host:guest port mapping. Accepts shorthand "8080:80"
@@ -208,26 +210,9 @@ func ParseSize(s string) (int64, error) {
 type File struct {
 	Path     string
 	Version  int
-	Kernel   *KernelPolicy `yaml:"kernel"`
 	Defaults Spec
 	VMs      map[string]Spec
 	Warnings []string
-}
-
-// KernelPolicy controls what happens when the guest kernel is missing.
-type KernelPolicy struct {
-	Autobuild string `yaml:"autobuild"` // prompt (default) | always | never
-}
-
-func (k *KernelPolicy) Validate() error {
-	if k == nil {
-		return nil
-	}
-	switch k.Autobuild {
-	case "", "prompt", "always", "never":
-		return nil
-	}
-	return fmt.Errorf("kernel.autobuild must be prompt, always or never (got %q)", k.Autobuild)
 }
 
 // Loaded is the merge result for all known VMs.
@@ -242,6 +227,7 @@ type VM struct {
 	Name string
 	// Effective definition
 	Template string
+	ImageURL string
 	CPUs     int
 	Mem      int64
 	MaxMem   int64
@@ -324,10 +310,10 @@ func unknownKeys(data []byte) []string {
 		return nil
 	}
 	var out []string
-	topKnown := map[string]bool{"version": true, "defaults": true, "vms": true, "kernel": true}
+	topKnown := map[string]bool{"version": true, "defaults": true, "vms": true}
 	specKnown := specKeys()
 	sshKnown := map[string]bool{"user": true, "port": true, "keys": true}
-	kernKnown := map[string]bool{"version": true, "config": true}
+	kernKnown := map[string]bool{"version": true, "config": true, "url": true}
 	fwdKnown := map[string]bool{"host": true, "guest": true, "proto": true}
 
 	check := func(n *yaml.Node, known map[string]bool, prefix string) {
@@ -352,9 +338,6 @@ func unknownKeys(data []byte) []string {
 	check(top, topKnown, "")
 	if d := value(top, "defaults"); d != nil {
 		check(d, specKnown, "defaults.")
-	}
-	if k := value(top, "kernel"); k != nil {
-		check(k, map[string]bool{"autobuild": true}, "kernel.")
 	}
 	if vms := value(top, "vms"); vms != nil && vms.Kind == yaml.MappingNode {
 		for i := 0; i+1 < len(vms.Content); i += 2 {
@@ -381,7 +364,7 @@ func unknownKeys(data []byte) []string {
 // specKeys lists the valid keys of a VM definition.
 func specKeys() map[string]bool {
 	return map[string]bool{
-		"template": true, "cpus": true, "mem": true, "max_mem": true,
+		"template": true, "image_url": true, "cpus": true, "mem": true, "max_mem": true,
 		"shared": true, "forwards": true, "ssh": true, "vpn": true, "init": true,
 		"kernel": true, "machine": true, "memory_mode": true, "restart": true,
 	}
@@ -480,6 +463,7 @@ func (l *Loaded) Merge(name string) (*VM, error) {
 	vm := &VM{
 		Name:     name,
 		Template: spec.Template,
+		ImageURL: spec.ImageURL,
 		CPUs:     *spec.CPUs,
 		Mem:      int64(*spec.Mem),
 		MaxMem:   int64(*spec.MaxMem),
@@ -529,6 +513,9 @@ func (l *Loaded) Merge(name string) (*VM, error) {
 func mergeSpec(dst *Spec, src Spec) {
 	if src.Template != "" {
 		dst.Template = src.Template
+	}
+	if src.ImageURL != "" {
+		dst.ImageURL = src.ImageURL
 	}
 	if src.CPUs != nil {
 		dst.CPUs = src.CPUs

@@ -1,13 +1,15 @@
 # microvm
 
-A tiny wrapper for running QEMU microVMs on Linux/KVM: guest rootfs images built
-from parametric **templates** (Debian/Ubuntu/Alpine) via rootless containers, a
-custom monolithic guest kernel, RW shared host directories, virtio-mem memory
-that grows to a ceiling, and SSH/serial access.
+A tiny wrapper for running QEMU microVMs on Linux/KVM: guest rootfs images from
+parametric **templates** (Debian/Ubuntu/Alpine), a custom monolithic **LTS**
+guest kernel, RW shared host directories, virtio-mem memory that grows to a
+ceiling, and SSH/serial access.
 
-Everything works **without root** (container builds via rootless podman, ext4
-images via `mkfs.ext4 -d` under `podman unshare`, kernel via a local cached
-build).
+The binary only ever **runs** VMs. It finds the guest kernel and rootfs image in
+a local cache or downloads prebuilt ones — it never builds them. Producing those
+artifacts is a separate, optional step (`make kernel` / `make image` from a
+source checkout) that works **without root** (rootless podman, `mkfs.ext4 -d`
+under `podman unshare`).
 
 ## Quick start
 
@@ -15,7 +17,7 @@ build).
 go build -o microvm ./cmd/microvm        # or: go install ./cmd/microvm
 mkdir myproj && cd myproj
 microvm config init                      # writes ./microvm.yaml
-microvm start devbox                     # builds kernel+image on first run (~5-10 min, cached afterwards)
+microvm start devbox                     # fetches kernel+image on first run (cached afterwards)
 microvm ssh devbox                       # ssh into it (or ssh vm-devbox after config-install)
 microvm stop devbox
 ```
@@ -68,34 +70,38 @@ config), `kernel`, `image`, `config`, `template`.
 
 Guests boot a purpose-built **monolithic** kernel: virtio (blk/net/9p/balloon/
 mem/rng), 9P, TUN, WireGuard, ext4 — all built-in (`=y`), no modules, no init
-scanning, ~14 MB `bzImage`.
+scanning, ~14 MB `bzImage`. It tracks an **LTS (longterm maintenance)** release
+pinned in `kernel.version` and kept current by Renovate.
 
-- `microvm kernel build [--version latest]` builds once into
-  `~/.cache/microvm/kernel-<version>-<hash>/`.
-- When missing at `start`, behaviour is governed by `kernel.autobuild`:
-  `prompt` (default; asks in a TTY, builds with a stderr warning when piped),
-  `always` (quiet), `never` (error).
-- Builds need `gcc make flex bison bc xz` + `libssl-dev` + `libelf-dev`
-  headers. Anything missing is reported with an `apt install` hint
-  (`microvm kernel status` shows the dependency state).
+The binary never builds the kernel. At `start` it finds the kernel in
+`~/.cache/microvm/kernel-<version>-<hash>/` or downloads a prebuilt one from
+`kernel.url`; `microvm kernel status` shows what is cached and the newest LTS
+available. To build your own from a source checkout, run `make kernel` — it
+needs `gcc make flex bison bc xz` + `libssl-dev` + `libelf-dev` headers, and
+anything missing is reported with an `apt install` hint.
 
 ## Rootfs images
 
-`microvm image build --template <name>` (or automatically at `start`):
+Guest rootfs images are built from parametric **templates**. The binary never
+builds them: at `start` it finds the image in
+`~/.cache/microvm/images/<template>-<vpn>-<user>-<uid>/` or downloads a prebuilt
+one from `image_url`; `microvm image show` lists what is cached.
 
-1. the template's base image is pulled (package manager detected: apt / apk / dnf)
-2. provisioning runs **at build time** (`RUN` in the Containerfile): installs
+To build your own from a source checkout, run `make image` (or
+`scripts/build-image.sh`). It:
+
+1. pulls the template's base image (package manager detected: apt / apk / dnf)
+2. provisions **at build time** (`RUN` in the Containerfile): installs
    openssh/busybox/iproute2/**sudo**, optional wireguard-tools or tailscale,
    creates the guest user (uid/gid matched to your host user so RW shares work),
-   injects your pubkey(s), enables passwordless sudo, hardens sshd, prepares
-   `/workspace`
-3. the fully provisioned filesystem is exported (`podman create` + `export`,
-   never started) and turned into an ext4 disk image (`mkfs.ext4 -d` under
-   `podman unshare`, so files are root-owned and setuid bits — sudo — survive)
+   enables passwordless sudo, hardens sshd, prepares `/workspace`
+3. exports the filesystem (`podman create` + `export`, never started) into an
+   ext4 disk image (`mkfs.ext4 -d` under `podman unshare`, so files are
+   root-owned and setuid bits — sudo — survive)
 
-Artifacts are cached by content hash under `~/.cache/microvm/images/`.
-`--pull` re-fetches the base; changing any input (template, keys, user, ...)
-rebuilds automatically.
+SSH keys are **not** baked into the image: they are served read-only over a 9P
+share and reconciled into `authorized_keys` at every boot, so one cached image
+works for any key set.
 
 The guest user is in the `sudo` group with a NOPASSWD sudoers drop-in — safe
 because KVM isolates the guest root from the host. sshd runs key-only.
