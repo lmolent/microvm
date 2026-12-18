@@ -47,6 +47,13 @@ case "$PM" in
   dnf) install_pkgs openssh-server busybox ca-certificates iproute sudo ;;
 esac
 
+# acpid is only needed for busybox-init guests: systemd distros (which have
+# /sbin/init) handle the ACPI power button via systemd-logind, and a second
+# handler would race with it.
+if [ ! -e /sbin/init ]; then
+  install_pkgs acpid
+fi
+
 # --- VPN packages -----------------------------------------------------------
 case "${VPN:-none}" in
   wg)
@@ -122,6 +129,69 @@ if command -v sudo >/dev/null 2>&1; then
   # setuid bit must survive the export/mkfs pipeline; enforce it here
   chmod 4755 "$(command -v sudo)"
   log "sudo enabled for $GUEST_USER (NOPASSWD)"
+fi
+
+# --- ACPI power button -> clean shutdown ------------------------------------
+# `microvm stop` sends QMP system_powerdown, which raises the guest's ACPI
+# power button. Without a handler the guest ignores it and stop has to kill
+# qemu — losing uncommitted writes and forcing journal recovery on next boot.
+# acpid (busybox-init guests only) catches the event and runs a clean shutdown:
+# sync, remount read-only (commits the journal), power off. Systemd guests
+# handle the power button via systemd-logind, so nothing is needed there.
+if [ -x /usr/sbin/acpid ]; then
+  mkdir -p /etc/acpi/events
+  cat > /etc/acpi/events/powerbtn <<'EOF'
+event=button/power.*
+action=/usr/local/sbin/microvm-shutdown
+EOF
+  cat > /usr/local/sbin/microvm-shutdown <<'EOF'
+#!/bin/sh
+# microvm clean shutdown, run by acpid on the ACPI power button (QMP
+# system_powerdown). Flush data, remount read-only so the journal is committed
+# cleanly, then power off. Falls back to busybox poweroff -f (which syncs) if
+# magic-sysrq is unavailable.
+if [ -e /proc/sysrq-trigger ]; then
+  busybox sync
+  echo u > /proc/sysrq-trigger
+  sleep 1
+  echo o > /proc/sysrq-trigger
+else
+  busybox poweroff -f
+fi
+EOF
+  chmod 755 /usr/local/sbin/microvm-shutdown
+  log "acpid power-button handler installed (clean shutdown on system_powerdown)"
+else
+  log "systemd init detected — power button handled by systemd-logind, skipping acpid"
+fi
+
+# --- mise (dev environment manager) -------------------------------------------
+# build-image.sh downloads the pinned release (mise.version at the repo root),
+# verifies its checksum and copies it in. Install it system-wide and put the
+# mise shims on PATH for every login shell, so tools installed from a project's
+# mise.toml (mounted at /workspace) just work.
+if [ -f /tmp/microvm-mise.tar.gz ]; then
+  rm -rf /tmp/mise-extract; mkdir -p /tmp/mise-extract
+  tar -xzf /tmp/microvm-mise.tar.gz -C /tmp/mise-extract
+  cp /tmp/mise-extract/mise/bin/mise /usr/local/bin/mise
+  chmod 755 /usr/local/bin/mise
+  rm -rf /tmp/microvm-mise.tar.gz /tmp/mise-extract
+  log "mise $(/usr/local/bin/mise --version 2>/dev/null | head -1) installed"
+  # the guest shell is /bin/sh (no `mise activate` for sh); the shims dir works
+  # in every shell and is populated by `mise install` inside the project
+  mkdir -p /etc/profile.d
+  cat > /etc/profile.d/microvm-mise.sh <<'EOF'
+# microvm: mise tool shims (populated by `mise install` in the workspace)
+case ":$PATH:" in
+  *":$HOME/.local/share/mise/shims:"*) ;;
+  *) PATH="$HOME/.local/share/mise/shims:$PATH" ;;
+esac
+export PATH
+EOF
+  chmod 644 /etc/profile.d/microvm-mise.sh
+  log "mise shims on PATH for login shells"
+else
+  log "no mise tarball provided — skipping mise install"
 fi
 
 # --- ssh keys ---------------------------------------------------------------

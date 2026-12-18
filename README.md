@@ -178,6 +178,25 @@ microvm shell        # boot (if needed) + drop into a console with . mounted
 With several VMs in the project config, name the one you want:
 `microvm shell <vm>`.
 
+### Dev environments via mise
+
+Guest images ship [mise](https://mise.jdx.dev) (pinned in `mise.version`), so a
+project's `mise.toml` sets up its toolchain inside the VM:
+
+```bash
+cd myproject            # contains mise.toml
+microvm shell           # VM boots with this directory at guest:/workspace
+cd /workspace
+mise install            # installs the tools from mise.toml (needs network)
+```
+
+- Installed tools live in the guest rootfs: they persist across VM restarts
+  and are shared by all VMs of the same template (a cache, not isolation).
+- Tool shims are on `PATH` for every login shell (serial console and ssh).
+- Rebuild images after changing `mise.version` or the provisioning scripts —
+  `scripts/build-image.sh` detects source changes via a source hash and
+  rebuilds automatically.
+
 ## Runtime notes
 
 - Uses `podman` when available, else a working `docker` (a broken

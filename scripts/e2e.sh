@@ -83,6 +83,11 @@ echo "== sudo (NOPASSWD, setuid survived pipeline)"
 $SSH 'sudo -n true && echo SUDO_OK' | grep -q SUDO_OK || { echo "FAIL: sudo not working"; exit 1; }
 echo "OK: sudo works"
 
+echo "== mise (dev environment manager baked into the image)"
+$SSH 'mise --version' >/dev/null || { echo "FAIL: mise not working"; exit 1; }
+$SSH 'test -f /etc/profile.d/microvm-mise.sh' || { echo "FAIL: mise profile.d missing"; exit 1; }
+echo "OK: mise installed, shims on PATH for login shells"
+
 echo "== memory (virtio-mem: guest sees ~mem)"
 MEMTOTAL_KB=$($SSH 'awk "/MemTotal/{print \$2}" /proc/meminfo')
 [ "$MEMTOTAL_KB" -gt 300000 ] || { echo "FAIL: MemTotal too low: ${MEMTOTAL_KB}kB"; exit 1; }
@@ -93,6 +98,14 @@ echo "== status"
 
 echo "== stop"
 "$BIN" stop e2e
+# clean shutdown: the guest must power off via ACPI (acpid), not be killed —
+# otherwise uncommitted writes are lost and the journal needs recovery
+if grep -q "Power down" "$STATE/serial.log" 2>/dev/null; then
+  echo "OK: guest powered off cleanly (ACPI, no journal recovery needed)"
+else
+  echo "FAIL: guest did not power down cleanly (no 'Power down' in serial log)"
+  exit 1
+fi
 "$BIN" list
 
 echo "== E2E PASS"

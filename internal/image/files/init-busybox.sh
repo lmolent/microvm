@@ -107,6 +107,15 @@ if [ -x /usr/local/sbin/microvm-net-start ]; then
   /usr/local/sbin/microvm-net-start >/dev/console 2>&1 &
 fi
 
+# --- ACPI power button handler (clean shutdown on QMP system_powerdown) ---
+if [ -x /usr/sbin/acpid ]; then
+  if /usr/sbin/acpid 2>/dev/null; then
+    echo "[init] acpid started (power button -> clean shutdown)"
+  else
+    echo "[init] WARNING: acpid failed to start — 'microvm stop' will hard-kill qemu"
+  fi
+fi
+
 # --- serial console ---
 busybox getty 115200 ttyS0 >/dev/console 2>&1 &
 

@@ -45,13 +45,6 @@ IMG="$DIR/rootfs.img"
 CTX="$CACHE/build/$NAME_TAG"
 EXTRACT="$DIR-extract"
 
-# --- cache hit? --------------------------------------------------------------
-if [ -f "$META" ] && [ -f "$IMG" ]; then
-    log "cache hit: $DIR (delete it to force a rebuild)"
-    echo "$IMG"
-    exit 0
-fi
-
 # --- resolve template (user > system > repo) --------------------------------
 TMPL=""
 for dir in "${XDG_DATA_HOME:-$HOME/.local/share}/microvm/templates" \
@@ -79,13 +72,42 @@ else
     : > "$CTX/ssh-keys.txt"
 fi
 
+# mise: pinned version from mise.version (repo root); empty = skip
+MISE_VERSION=""
+if [ -f "$REPO_ROOT/mise.version" ]; then
+    MISE_VERSION=$(tr -d '[:space:]' < "$REPO_ROOT/mise.version")
+fi
+
 cat > "$CTX/options" <<EOF
 TEMPLATE="$TEMPLATE"
 VPN="$VPN"
 GUEST_USER="$GUEST_USER"
 HOST_UID=$HOST_UID
 HOST_GID=$HOST_GID
+MISE_VERSION="$MISE_VERSION"
 EOF
+
+# --- mise artifact (downloaded + checksum-verified here, on the host) --------
+if [ -n "$MISE_VERSION" ]; then
+    MARCH=x64
+    case "$(uname -m)" in
+        x86_64)        MARCH=x64 ;;
+        aarch64|arm64) MARCH=arm64 ;;
+        *) fail "unsupported host arch for mise: $(uname -m)" ;;
+    esac
+    case "$TEMPLATE" in alpine) MARCH="$MARCH-musl" ;; esac
+    ASSET="mise-v$MISE_VERSION-linux-$MARCH.tar.gz"
+    BASE="https://github.com/jdx/mise/releases/download/v$MISE_VERSION"
+    command -v curl >/dev/null 2>&1 || fail "curl is required to download mise $MISE_VERSION"
+    log "downloading mise $MISE_VERSION ($ASSET)"
+    curl -fsSL -o "$CTX/SHASUMS256.txt" "$BASE/SHASUMS256.txt" || fail "could not download SHASUMS256.txt"
+    EXPECT=$(grep " \./$ASSET\$" "$CTX/SHASUMS256.txt" | cut -d' ' -f1)
+    [ -n "$EXPECT" ] || fail "no checksum for $ASSET in SHASUMS256.txt"
+    curl -fsSL -o "$CTX/mise.tar.gz" "$BASE/$ASSET" || fail "could not download $ASSET"
+    ACTUAL=$(sha256sum "$CTX/mise.tar.gz" | cut -d' ' -f1)
+    [ "$EXPECT" = "$ACTUAL" ] || fail "checksum mismatch for $ASSET (expected $EXPECT, got $ACTUAL)"
+    rm -f "$CTX/SHASUMS256.txt"
+fi
 
 {
     printf '%s\n' "$TMPL"
@@ -93,6 +115,11 @@ EOF
 COPY provision.sh /usr/local/sbin/microvm-provision
 COPY ssh-keys.txt /etc/microvm/ssh-keys.txt
 COPY options /etc/microvm/options
+EOF
+    if [ -n "$MISE_VERSION" ]; then
+        printf 'COPY mise.tar.gz /tmp/microvm-mise.tar.gz\n'
+    fi
+    cat <<'EOF'
 RUN /usr/local/sbin/microvm-provision
 COPY init /init
 COPY microvm-net-start /usr/local/sbin/microvm-net-start
@@ -100,6 +127,20 @@ COPY udhcpc-default.script /usr/share/udhcpc/default.script
 CMD ["/init"]
 EOF
 } > "$CTX/Containerfile"
+
+# --- cache hit? (source hash: any input change forces a rebuild) -------------
+SRC_HASH=$(cat "$CTX/Containerfile" "$CTX/provision.sh" "$CTX/init" \
+                "$CTX/microvm-net-start" "$CTX/udhcpc-default.script" "$CTX/options" \
+             | sha256sum | cut -d' ' -f1)
+if [ -f "$META" ] && [ -f "$IMG" ]; then
+    OLD_HASH=$(sed -n 's/.*"SourceHash": "\([a-f0-9]*\)".*/\1/p' "$META" 2>/dev/null || true)
+    if [ "$OLD_HASH" = "$SRC_HASH" ]; then
+        log "cache hit: $DIR"
+        echo "$IMG"
+        exit 0
+    fi
+    log "source changed ($OLD_HASH -> $SRC_HASH), rebuilding"
+fi
 
 # --- podman build ------------------------------------------------------------
 TAG="microvm-build:$NAME_TAG"
@@ -130,21 +171,22 @@ INIT_MODE=$(printf '%s' "$INIT_MODE" | tr -d '[:space:]')
 [ -n "$INIT_MODE" ] || INIT_MODE=busybox
 
 # --- ext4 disk image (root-owned via podman unshare) ------------------------
-if [ ! -f "$IMG" ]; then
-    rm -rf "$EXTRACT" 2>/dev/null || true
-    mkdir -p "$EXTRACT"
-    log "extracting rootfs..."
-    podman unshare tar -xf "$ROOTFS" -C "$EXTRACT" || fail "extract rootfs failed"
-    # size: 1.5x used + 256M, min 512M, rounded to MiB (du may warn on a few
-    # container-uid files it cannot stat; the estimate has ample headroom)
-    USED=$(du -sb "$EXTRACT" 2>/dev/null | cut -f1 || echo 0)
-    SIZE=$(( USED + USED / 2 + 256 * 1024 * 1024 ))
-    [ "$SIZE" -lt $(( 512 * 1024 * 1024 )) ] && SIZE=$(( 512 * 1024 * 1024 ))
-    SIZE=$(( (SIZE + (1 << 20) - 1) / (1 << 20) * (1 << 20) ))
-    log "creating ext4 disk ($(( SIZE / 1024 / 1024 )) MB)..."
-    truncate -s "$SIZE" "$IMG"
-    podman unshare mkfs.ext4 -q -F -d "$EXTRACT" -L rootfs "$IMG" || fail "mkfs.ext4 failed"
-fi
+# Always rebuilt: we only get here on a cache miss or a source change, and a
+# stale rootfs.img from a previous build must never survive into the new one.
+rm -f "$IMG"
+rm -rf "$EXTRACT" 2>/dev/null || true
+mkdir -p "$EXTRACT"
+log "extracting rootfs..."
+podman unshare tar -xf "$ROOTFS" -C "$EXTRACT" || fail "extract rootfs failed"
+# size: 1.5x used + 256M, min 512M, rounded to MiB (du may warn on a few
+# container-uid files it cannot stat; the estimate has ample headroom)
+USED=$(du -sb "$EXTRACT" 2>/dev/null | cut -f1 || echo 0)
+SIZE=$(( USED + USED / 2 + 256 * 1024 * 1024 ))
+[ "$SIZE" -lt $(( 512 * 1024 * 1024 )) ] && SIZE=$(( 512 * 1024 * 1024 ))
+SIZE=$(( (SIZE + (1 << 20) - 1) / (1 << 20) * (1 << 20) ))
+log "creating ext4 disk ($(( SIZE / 1024 / 1024 )) MB)..."
+truncate -s "$SIZE" "$IMG"
+podman unshare mkfs.ext4 -q -F -d "$EXTRACT" -L rootfs "$IMG" || fail "mkfs.ext4 failed"
 
 # --- meta.json (field names match the Go Built struct) ----------------------
 cat > "$META" <<EOF
@@ -154,7 +196,8 @@ cat > "$META" <<EOF
   "InitMode": "$INIT_MODE",
   "CacheDir": "$DIR",
   "BaseID": "",
-  "Template": "$TEMPLATE"
+  "Template": "$TEMPLATE",
+  "SourceHash": "$SRC_HASH"
 }
 EOF
 log "image ready: $IMG (init=$INIT_MODE)"

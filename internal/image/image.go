@@ -35,6 +35,9 @@ type Built struct {
 	CacheDir  string
 	BaseID    string
 	Template  string
+	// SourceHash is the build-input hash recorded by scripts/build-image.sh;
+	// a mismatch forces a rebuild. Empty for downloaded images.
+	SourceHash string
 }
 
 // cacheDir computes the image cache directory. Must match scripts/build-image.sh:
