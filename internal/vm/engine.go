@@ -151,6 +151,8 @@ func (e *Engine) Start(name string, opt StartOptions) (*State, error) {
 	}
 	qmpPath := filepath.Join(stateDir, "qmp.sock")
 	os.Remove(qmpPath)
+	pidFile := filepath.Join(stateDir, "qemu.pid")
+	os.Remove(pidFile)
 	serialLog := filepath.Join(stateDir, "serial.log")
 	// fresh serial log
 	os.WriteFile(serialLog, nil, 0o644) //nolint:errcheck
@@ -238,6 +240,7 @@ func (e *Engine) Start(name string, opt StartOptions) (*State, error) {
 		SerialLog:  serialLog,
 		SerialSock: filepath.Join(stateDir, "serial.sock"),
 		QMPPath:    qmpPath,
+		PidFile:    pidFile,
 	}
 	if launch.SerialSock != "" {
 		os.Remove(launch.SerialSock)
@@ -282,7 +285,10 @@ func (e *Engine) Start(name string, opt StartOptions) (*State, error) {
 	case <-time.After(35 * time.Second):
 		return nil, e.diagFailure(launch, fmt.Errorf("timeout waiting for QEMU"))
 	}
-	st.PID = findQEMUPID("microvm-" + name)
+	st.PID = readPidFile(pidFile)
+	if st.PID == 0 {
+		st.PID = findQEMUPID("microvm-" + name) // fallback
+	}
 	saveState(st) //nolint:errcheck
 
 	if opt.Time {
@@ -334,6 +340,7 @@ func (e *Engine) Stop(name string) error {
 func cleanup(st *State) {
 	os.Remove(st.QMPPath)
 	os.Remove(filepath.Join(config.VMStateDir(st.Name), "serial.sock"))
+	os.Remove(filepath.Join(config.VMStateDir(st.Name), "qemu.pid"))
 	os.Remove(StatePath(st.Name))
 }
 
@@ -423,6 +430,19 @@ func portFree(p int) bool {
 	}
 	ln.Close()
 	return true
+}
+
+// readPidFile reads a pid from a qemu -pidfile.
+func readPidFile(path string) int {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return 0
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil || pid <= 0 {
+		return 0
+	}
+	return pid
 }
 
 // findQEMUPID locates the qemu pid for an instance via /proc cmdline scan.

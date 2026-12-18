@@ -34,7 +34,8 @@ type Launch struct {
 	SerialLog    string // log file for the serial console ("" = none)
 	SerialSock   string // unix socket path for attaching ("" = none)
 	QMPPath      string
-	ConsoleStdio bool // foreground mode: serial on stdio
+	PidFile      string // qemu writes its pid here (-pidfile)
+	ConsoleStdio bool   // foreground mode: serial on stdio
 	NoReboot     bool
 }
 
@@ -174,6 +175,9 @@ func BuildArgs(l Launch) ([]string, error) {
 
 	if l.QMPPath != "" {
 		args = append(args, "-qmp", "unix:"+l.QMPPath+",server=on,wait=off")
+	}
+	if l.PidFile != "" {
+		args = append(args, "-pidfile", l.PidFile)
 	}
 	args = append(args, "-display", "none", "-daemonize")
 	return args, nil
