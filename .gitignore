@@ -1,0 +1,15 @@
+# build artefacts
+/bin/
+/microvm
+*.exe
+
+# runtime artefacts (never commit disk images / caches)
+*.img
+*.qcow2
+*.tar
+/rootfs/
+/dist/
+
+# editors/OS noise
+*.swp
+.DS_Store
