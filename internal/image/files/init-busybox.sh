@@ -49,8 +49,16 @@ if busybox mount -t 9p -o trans=virtio,version=9p2000.L,ro hostbootstrap /bootst
   fi
 fi
 
-# --- fix guest home/.ssh ownership (rootless mkfs strips ownership; sshd
-# StrictModes requires home, .ssh and authorized_keys owned by the user/root) ---
+# --- fix ownership stripped by rootless mkfs (everything became the build
+# user's uid). sshd StrictModes + general sanity need these root-owned. ---
+chown root:root /home /etc/ssh /var/empty /var/run/sshd /usr/sbin/sshd 2>/dev/null
+chmod 755 /home /etc/ssh 2>/dev/null
+mkdir -p /var/empty /var/run/sshd
+chown root:root /var/empty /var/run/sshd 2>/dev/null
+chmod 755 /var/empty /var/run/sshd 2>/dev/null
+
+# --- fix guest home/.ssh ownership (sshd StrictModes requires home, .ssh and
+# authorized_keys owned by the user or root) ---
 if [ -n "$GUEST" ] && [ -d "/home/$GUEST" ]; then
   GUEST_UID=$(id -u "$GUEST" 2>/dev/null)
   GUEST_GID=$(id -g "$GUEST" 2>/dev/null)
@@ -63,22 +71,27 @@ if [ -n "$GUEST" ] && [ -d "/home/$GUEST" ]; then
         chmod 600 "/home/$GUEST/.ssh/authorized_keys" 2>/dev/null
     fi
     echo "[init] fixed home+.ssh ownership for $GUEST (uid $GUEST_UID)"
+    echo "[init] debug: ls -la /home/$GUEST/.ssh:"
+    ls -lan "/home/$GUEST/.ssh" 2>&1 | sed 's/^/[init] debug: /'
+    echo "[init] debug: stat home:"
+    ls -ldn "/home/$GUEST" 2>&1 | sed 's/^/[init] debug: /'
+    echo "[init] debug: guest passwd entry:"
+    grep "^$GUEST:" /etc/passwd 2>&1 | sed 's/^/[init] debug: /'
+    echo "[init] debug: sshd effective config (auth-related):"
+    /usr/sbin/sshd -T 2>&1 | grep -iE 'authorizedkeysfile|pubkeyauthentication|strictmodes|permitrootlogin|authenticationmethods' | sed 's/^/[init] debug: /'
+    echo "[init] debug: authorized_keys raw (first 200 bytes):"
+    head -c 200 "/home/$GUEST/.ssh/authorized_keys" 2>&1 | od -c | head -6 | sed 's/^/[init] debug: /'
   fi
 fi
 
 # --- sshd ---
-# rootless-built images lose root ownership (mkfs.ext4 -d runs as the user);
-# sshd's privsep dir must be root-owned, so fix it here (init runs as root).
-mkdir -p /var/empty /var/run/sshd
-chown root:root /var/empty /var/run/sshd 2>/dev/null
-chmod 755 /var/empty /var/run/sshd 2>/dev/null
 if command -v ssh-keygen >/dev/null 2>&1; then
   echo "[init] generating host keys..."
   ssh-keygen -A 2>&1 | sed 's/^/[init] ssh-keygen: /'
 fi
 if [ -x /usr/sbin/sshd ]; then
-  if /usr/sbin/sshd 2>/tmp/sshd-err.log; then
-    echo "[init] sshd started (user: $GUEST)"
+  if /usr/sbin/sshd -o LogLevel=VERBOSE -E /workspace/sshd-debug.log 2>/dev/null; then
+    echo "[init] sshd started (user: $GUEST), logging to /workspace/sshd-debug.log"
   else
     echo "[init] WARNING: sshd failed to start:"
     sed 's/^/[init] sshd: /' /tmp/sshd-err.log

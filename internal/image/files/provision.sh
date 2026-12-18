@@ -65,6 +65,9 @@ case "${VPN:-none}" in
 esac
 
 # --- guest user -------------------------------------------------------------
+# Some base images ship a locked account with the same name (e.g. Alpine's
+# "guest": home=/dev/null, shell=/sbin/nologin). Ensure the user exists AND
+# has a usable home + shell, repairing the passwd entry when needed.
 if ! id -u "$GUEST_USER" >/dev/null 2>&1; then
   case "$PM" in
     apk) adduser -D -s /bin/sh "$GUEST_USER" >/dev/null ;;
@@ -72,6 +75,17 @@ if ! id -u "$GUEST_USER" >/dev/null 2>&1; then
   esac
   log "created user $GUEST_USER"
 fi
+GU_ID=$(id -u "$GUEST_USER")
+GU_GID=$(id -g "$GUEST_USER")
+GU_HOME=$(grep "^$GUEST_USER:" /etc/passwd | cut -d: -f6)
+GU_SHELL=$(grep "^$GUEST_USER:" /etc/passwd | cut -d: -f7)
+if [ "$GU_HOME" != "/home/$GUEST_USER" ] || [ "$GU_SHELL" = "/sbin/nologin" ] || [ "$GU_SHELL" = "/bin/false" ] || [ -z "$GU_SHELL" ]; then
+  sed -i "s|^$GUEST_USER:.*$|$GUEST_USER:x:$GU_ID:$GU_GID:$GUEST_USER:/home/$GUEST_USER:/bin/sh|" /etc/passwd
+  log "repaired $GUEST_USER passwd entry (home=/home/$GUEST_USER shell=/bin/sh)"
+fi
+mkdir -p "/home/$GUEST_USER"
+chown "$GU_ID:$GU_GID" "/home/$GUEST_USER"
+chmod 755 "/home/$GUEST_USER"
 # allow console (getty) login without a password; ssh stays key-only
 passwd -d "$GUEST_USER" >/dev/null 2>&1 || true
 
