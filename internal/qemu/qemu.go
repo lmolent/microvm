@@ -160,16 +160,16 @@ func BuildArgs(l Launch) ([]string, error) {
 	switch {
 	case l.ConsoleStdio:
 		args = append(args, "-serial", "mon:stdio")
-	default:
-		cds := []string{"socket"}
-		if l.SerialSock != "" {
-			cds = append(cds, "id=ser0", "path="+l.SerialSock, "server=on", "wait=off")
-		}
+	case l.SerialSock != "":
+		cds := []string{"socket", "id=ser0", "path=" + l.SerialSock, "server=on", "wait=off"}
 		if l.SerialLog != "" {
 			cds = append(cds, "logfile="+l.SerialLog, "logappend=on")
 		}
-		// a single chardev can do both socket + logfile
 		args = append(args, "-chardev", strings.Join(cds, ","), "-serial", "chardev:ser0")
+	case l.SerialLog != "":
+		args = append(args, "-serial", "file:"+l.SerialLog)
+	default:
+		args = append(args, "-serial", "null")
 	}
 
 	if l.QMPPath != "" {
