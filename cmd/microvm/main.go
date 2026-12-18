@@ -25,6 +25,7 @@ import (
 	"microvm/internal/qemu"
 	"microvm/internal/sshcfg"
 	"microvm/internal/vm"
+	"microvm/templates"
 )
 
 const version = "0.1.0"
@@ -37,6 +38,8 @@ func main() {
 	cmd, args := os.Args[1], os.Args[2:]
 	var err error
 	switch cmd {
+	case "config":
+		err = cmdConfig(args)
 	case "template":
 		err = cmdTemplate(args)
 	case "check":
@@ -84,13 +87,15 @@ func usage() {
 usage: microvm <command> [arguments]
 
 commands:
-  template [init] [--output PATH] [--minimal] [--force]
+  config [init] [--output PATH] [--minimal] [--force]
                         print/write an example config (init writes ./microvm.yaml)
+  template [list]       list guest image templates
+  template show NAME    print a template's Containerfile
   check [--project DIR] load configs (global + project), show merged VMs
   kernel build [--version V] [--fragment PATH]
                         build & cache the guest kernel (auto when missing)
   kernel status         show kernel cache + build dependency status
-  image build [--from IMAGE] [--base IMAGE] [--vpn none|wg|tailscale]
+  image build [--template NAME] [--vpn none|wg|tailscale]
               [--user NAME] [--key PUBFILE]... [--pull]
                         build & cache the guest rootfs image
   image show            list cached images
@@ -111,10 +116,11 @@ commands:
 `)
 }
 
-func cmdTemplate(args []string) error {
-	fs := flag.NewFlagSet("template", flag.ContinueOnError)
+// cmdConfig prints/writes an example microvm config.
+func cmdConfig(args []string) error {
+	fs := flag.NewFlagSet("config", flag.ContinueOnError)
 	fs.Usage = func() {
-		fmt.Fprintln(fs.Output(), "usage: microvm template [init] [--output PATH] [--minimal] [--force]")
+		fmt.Fprintln(fs.Output(), "usage: microvm config [init] [--output PATH] [--minimal] [--force]")
 	}
 	initFlag := fs.Bool("init", false, "write the config to ./microvm.yaml instead of stdout")
 	minimal := fs.Bool("minimal", false, "emit the minimal config")
@@ -148,6 +154,39 @@ func cmdTemplate(args []string) error {
 	}
 	fmt.Printf("wrote %s\n", target)
 	return nil
+}
+
+// cmdTemplate lists/shows guest image templates.
+func cmdTemplate(args []string) error {
+	if len(args) == 0 || args[0] == "list" {
+		names := templates.Names()
+		if len(names) == 0 {
+			fmt.Println("no templates found")
+			return nil
+		}
+		fmt.Println("guest image templates:")
+		for _, n := range names {
+			_, src, err := templates.Resolve(n)
+			if err != nil {
+				fmt.Printf("  %-12s (unreadable: %v)\n", n, err)
+				continue
+			}
+			fmt.Printf("  %-12s %s\n", n, src)
+		}
+		return nil
+	}
+	if args[0] == "show" {
+		if len(args) < 2 {
+			return fmt.Errorf("usage: microvm template show NAME")
+		}
+		content, src, err := templates.Resolve(args[1])
+		if err != nil {
+			return err
+		}
+		fmt.Printf("# template %q (%s)\n%s", args[1], src, content)
+		return nil
+	}
+	return fmt.Errorf("usage: microvm template [list] | template show NAME")
 }
 
 func cmdCheck(args []string) error {
@@ -200,8 +239,8 @@ func cmdCheck(args []string) error {
 		if fwds == "" {
 			fwds = "(none)"
 		}
-		fmt.Printf("  %-16s base=%s image=%s cpus=%d mem=%s/%s vpn=%s init=%s shared=%s forwards=%s\n",
-			n, vm.Base, or(vm.Image, "-"), vm.CPUs, humanBytes(vm.Mem), humanBytes(vm.MaxMem), vm.VPN, vm.Init, shared, fwds)
+		fmt.Printf("  %-16s template=%s cpus=%d mem=%s/%s vpn=%s init=%s shared=%s forwards=%s\n",
+			n, vm.Template, vm.CPUs, humanBytes(vm.Mem), humanBytes(vm.MaxMem), vm.VPN, vm.Init, shared, fwds)
 	}
 	return nil
 }
@@ -267,8 +306,7 @@ func cmdImage(args []string) error {
 	switch args[0] {
 	case "build":
 		fs := flag.NewFlagSet("image build", flag.ContinueOnError)
-		from := fs.String("from", "", "OCI base image tag (same as --base)")
-		base := fs.String("base", "", "OCI base image tag")
+		tmpl := fs.String("template", config.DefaultTemplate, "guest image template (debian|ubuntu|alpine)")
 		vpn := fs.String("vpn", "none", "none|wg|tailscale")
 		user := fs.String("user", "guest", "guest user name")
 		pull := fs.Bool("pull", false, "re-pull the base image")
@@ -276,14 +314,6 @@ func cmdImage(args []string) error {
 		fs.Var(&keyFiles, "key", "public key file to inject (repeatable)")
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
-		}
-		b := *from
-		if b == "" {
-			b = *base
-		}
-		if b == "" {
-			b = config.DefaultBase
-			logf("no --from/--base given, using default %s", b)
 		}
 		var keys []string
 		for _, kf := range keyFiles {
@@ -294,7 +324,9 @@ func cmdImage(args []string) error {
 			keys = append(keys, strings.TrimSpace(string(data)))
 		}
 		built, err := image.Ensure(image.Spec{
-			Base: b, VPN: *vpn, SSHUser: *user, SSHKeys: keys, Pull: *pull, Logf: logf,
+			Template: *tmpl, VPN: *vpn, SSHUser: *user, SSHKeys: keys,
+			HostUID: os.Getuid(), HostGID: os.Getgid(),
+			Pull: *pull, Logf: logf,
 		})
 		if err != nil {
 			return err
@@ -468,7 +500,7 @@ func cmdList(args []string) error {
 	}
 	names := e.Loaded.VMNames()
 	if len(names) == 0 {
-		fmt.Println("no VMs defined — create ./microvm.yaml with `microvm template init`")
+		fmt.Println("no VMs defined — create ./microvm.yaml with `microvm config init`")
 		return nil
 	}
 	for _, n := range names {
@@ -522,8 +554,8 @@ func cmdStatus(args []string) error {
 	}
 	fmt.Printf("VM %q: %s\n", name, state)
 	if v != nil {
-		fmt.Printf("  config:   base=%s cpus=%d mem=%s/%s vpn=%s init=%s\n",
-			or(v.Base, v.Image), v.CPUs, humanBytes(v.Mem), humanBytes(v.MaxMem), v.VPN, v.Init)
+		fmt.Printf("  config:   template=%s cpus=%d mem=%s/%s vpn=%s init=%s\n",
+			v.Template, v.CPUs, humanBytes(v.Mem), humanBytes(v.MaxMem), v.VPN, v.Init)
 		if v.Shared != "" {
 			fmt.Printf("  shared:   %s -> guest:/workspace\n", v.Shared)
 		}
@@ -816,8 +848,7 @@ func indexOf(sl []string, s string) int {
 func cmdRun(args []string) error {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	name := fs.String("name", "adhoc", "VM name")
-	from := fs.String("from", config.DefaultBase, "base OCI image")
-	prebuilt := fs.String("image", "", "prebuilt rootfs image tag (skips base build)")
+	tmpl := fs.String("template", config.DefaultTemplate, "guest image template (debian|ubuntu|alpine)")
 	vpn := fs.String("vpn", "none", "none|wg|tailscale")
 	initMode := fs.String("init", "auto", "auto|busybox|systemd|/path")
 	cpus := fs.Int("cpus", 2, "vCPUs")
@@ -854,7 +885,7 @@ func cmdRun(args []string) error {
 		forwards = append(forwards, parsed)
 	}
 	spec := config.Spec{
-		Base: *from, Image: *prebuilt, CPUs: cpus,
+		Template: *tmpl, CPUs: cpus,
 		Mem: m2s(m), MaxMem: m2s(mm),
 		Shared: &(*shared), Forwards: forwards,
 		SSH: &config.SSHSpec{User: *sshUser},

@@ -7,14 +7,20 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
-
-	"microvm/internal/config"
 )
 
 // Share is a host directory shared into the guest over virtio-9p.
 type Share struct {
 	HostPath string
 	Tag      string // mount_tag the guest expects (hostshare/hostbootstrap)
+}
+
+// PortForward is a host:guest port mapping (qemu's own type, independent of
+// the config layer).
+type PortForward struct {
+	Proto string // "tcp" (default) or "udp"
+	Host  int
+	Guest int
 }
 
 // Launch describes a QEMU instance.
@@ -25,11 +31,11 @@ type Launch struct {
 	Machine      string // microvm | q35
 	CPU          string // host (default)
 	CPUs         int
-	Mem          int64  // starting guest RAM (bytes)
-	MaxMem       int64  // memory backend size / virtio-mem total (bytes)
+	Mem          int64 // starting guest RAM (bytes)
+	MaxMem       int64 // memory backend size / virtio-mem total (bytes)
 	MemMode      string // balloon | virtio-mem
 	Disk         string // rootfs ext4 image
-	Forwards     []config.Forward
+	Forwards     []PortForward
 	Shares       []Share
 	SerialLog    string // log file for the serial console ("" = none)
 	SerialSock   string // unix socket path for attaching ("" = none)
@@ -90,7 +96,8 @@ func BuildArgs(l Launch) ([]string, error) {
 	}
 	mainRAM := l.Mem
 	vmemTotal, vmemRequested := int64(0), int64(0)
-	if l.MemMode == "virtio-mem" {
+	vmem := l.MemMode == "virtio-mem" && l.MaxMem > baseRAM
+	if vmem {
 		mainRAM = baseRAM
 		vmemTotal = align2M(max64(l.MaxMem-baseRAM, 0))
 		vmemRequested = min64(align2M(max64(l.Mem-baseRAM, 0)), vmemTotal)
@@ -110,9 +117,15 @@ func BuildArgs(l Launch) ([]string, error) {
 	if _, err := os.Stat("/dev/kvm"); err == nil {
 		args = append(args, "-enable-kvm")
 	}
+	mSize := sizeArg(mainRAM)
+	if vmem && l.Machine == "q35" {
+		// q35 refuses memory devices unless the hotplug address space is
+		// reserved up front via maxmem.
+		mSize += ",maxmem=" + sizeArg(mainRAM+vmemTotal)
+	}
 	args = append(args,
 		"-smp", strconv.Itoa(max(1, l.CPUs)),
-		"-m", sizeArg(mainRAM),
+		"-m", mSize,
 		"-object", fmt.Sprintf("memory-backend-memfd,id=mem0,size=%s", sizeArg(mainRAM)),
 	)
 	args = append(args, "-kernel", l.Kernel)
@@ -146,12 +159,15 @@ func BuildArgs(l Launch) ([]string, error) {
 	}
 
 	// memory devices
-	switch l.MemMode {
-	case "virtio-mem":
+	switch {
+	case vmem:
+		// memaddr pins the device region above the 4G boundary: QEMU's
+		// auto-assignment picks 0 on the microvm machine (region would
+		// overlap main RAM and the guest driver refuses to probe).
 		args = append(args,
 			"-object", fmt.Sprintf("memory-backend-memfd,id=vmem,size=%s", sizeArg(vmemTotal)),
 			"-device", dev("virtio-mem", "virtio-mem-pci")+fmt.Sprintf(
-				",memdev=vmem,requested-size=%s", sizeArg(vmemRequested)),
+				",memdev=vmem,requested-size=%s,memaddr=4294967296", sizeArg(vmemRequested)),
 		)
 	default: // balloon
 		args = append(args, "-device", dev("virtio-balloon-device", "virtio-balloon-pci")+",free-page-reporting=on")

@@ -15,13 +15,26 @@ mount -t tmpfs  tmpfs /tmp       2>/dev/null
 
 echo microvm >/proc/sys/kernel/hostname 2>/dev/null
 
+# --- hostname resolution ---
+# /etc/hosts cannot be baked into the image (podman mounts it during build, so
+# writes there do not persist) and slim bases ship without one. Ensure
+# localhost and the guest hostname resolve (sudo/sshd warn otherwise).
+touch /etc/hosts
+grep -q "127.0.0.1.*localhost" /etc/hosts 2>/dev/null || \
+  echo "127.0.0.1 localhost" >>/etc/hosts
+grep -q " microvm" /etc/hosts 2>/dev/null || \
+  echo "127.0.0.1 microvm" >>/etc/hosts
+
 # --- network (QEMU user-mode/slirp) ---
-# busybox udhcpc needs a helper script to configure the interface; Debian's
-# busybox-static ships without one, so udhcpc may obtain a lease but leave
-# eth0 unconfigured. Verify an address actually landed and fall back to the
-# QEMU slirp static defaults (10.0.2.15/24, gw 10.0.2.2, dns 10.0.2.3).
+# busybox udhcpc applies the lease through the helper script baked into the
+# image (/usr/share/udhcpc/default.script). If DHCP fails entirely, fall back
+# to the QEMU slirp static defaults (10.0.2.15/24, gw 10.0.2.2, dns 10.0.2.3).
 busybox ifconfig eth0 up 2>/dev/null
-busybox udhcpc -i eth0 -q -t 5 -n 2>/dev/null
+if [ -x /usr/share/udhcpc/default.script ]; then
+  busybox udhcpc -i eth0 -q -t 5 -n -s /usr/share/udhcpc/default.script 2>/dev/null
+else
+  busybox udhcpc -i eth0 -q -t 5 -n 2>/dev/null
+fi
 if busybox ip -4 addr show dev eth0 2>/dev/null | busybox grep -q 'inet '; then
   echo "[init] network: DHCP ok"
 else
@@ -54,19 +67,8 @@ if busybox mount -t 9p -o trans=virtio,version=9p2000.L,ro hostbootstrap /bootst
   fi
 fi
 
-# --- fix ownership stripped by rootless mkfs (everything became the build
-# user's uid). sshd StrictModes + general sanity need these root-owned. ---
-chown root:root /home /etc/ssh /var/empty /var/run/sshd /usr/sbin/sshd 2>/dev/null
-chmod 755 /home /etc/ssh 2>/dev/null
-mkdir -p /var/empty /var/run/sshd
-chown root:root /var/empty /var/run/sshd 2>/dev/null
-chmod 755 /var/empty /var/run/sshd 2>/dev/null
-# keep boot-critical + account files root-owned (guest user is uid-matched to
-# the host user, so without this it would own them via the rootless mkfs)
-chown root:root /init /etc/passwd /etc/shadow /etc/group \
-  /usr/local/sbin/microvm-provision /usr/local/sbin/microvm-net-start 2>/dev/null
-chmod 644 /etc/passwd /etc/group 2>/dev/null
-chmod 640 /etc/shadow 2>/dev/null
+# --- runtime dirs (the image itself is root-owned; /var/run is tmpfs) ---
+mkdir -p /var/empty /var/run/sshd 2>/dev/null
 
 # --- fix guest home/.ssh ownership (sshd StrictModes requires home, .ssh and
 # authorized_keys owned by the user or root) ---

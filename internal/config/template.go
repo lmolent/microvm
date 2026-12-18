@@ -17,14 +17,15 @@ version: 1
 
 # defaults apply to every VM unless overridden (deep merge: this file < project file)
 defaults:
-  base: debian:trixie-slim       # OCI base image for the guest rootfs (podman/docker pullable)
+  template: debian               # guest image template (debian | ubuntu | alpine | custom)
   cpus: 2                        # vCPUs
-  mem: 512M                      # start memory (balloon floor)
-  max_mem: 4G                    # max memory (balloon ceiling / memory backend size)
-  machine: microvm               # microvm (default, minimal) | q35
+  mem: 512M                      # start memory (virtio-mem requested size / balloon floor)
+  max_mem: 4G                    # max memory (virtio-mem ceiling / memory backend size)
+  machine: q35                    # q35 (default) | microvm (minimal, but no virtio-mem/hotplug)
   init: auto                     # auto: systemd when the base has it, else busybox; or busybox|systemd|/path
   vpn: none                      # none | wg | tailscale
   shared: ~/work                 # host dir mounted RW into guest at /workspace
+  memory_mode: virtio-mem        # virtio-mem (default, grows to max_mem) | balloon (fixed mem)
   ssh:
     user: guest
     port: auto                   # auto = assigned from pool 2200+ at start
@@ -35,11 +36,10 @@ defaults:
 vms:
   devbox:
     # inherits everything from defaults; override per field as needed:
-    # base: alpine:3.22
+    # template: alpine
     # cpus: 4
     # mem: 1G
     # max_mem: 8G
-    # image: my-rootfs:latest    # use a prebuilt rootfs image instead of building from base
     # init: busybox              # force init mode
     # kernel:
     #   version: "6.18.9"        # pinned kernel version ("latest" = newest stable)
@@ -65,7 +65,7 @@ const minimalTemplate = `# minimal microvm config
 version: 1
 
 defaults:
-  base: debian:trixie-slim
+  template: debian
 
 vms:
   devbox: {}

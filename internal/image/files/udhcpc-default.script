@@ -1,0 +1,20 @@
+#!/bin/sh
+# microvm udhcpc helper (busybox): applies DHCP lease events to the interface.
+# Invoked by `udhcpc -s /usr/share/udhcpc/default.script` with $1 = event and
+# lease variables ($interface $ip $subnet $router $dns $broadcast ...).
+case "$1" in
+  bound|renew)
+    busybox ifconfig "$interface" "$ip" netmask "$subnet" up 2>/dev/null
+    if [ -n "$router" ]; then
+      busybox route add default gw "$router" 2>/dev/null ||
+        busybox ip route replace default via "$router" 2>/dev/null
+    fi
+    if [ -n "$dns" ]; then
+      for ns in $dns; do echo "nameserver $ns"; done >/etc/resolv.conf
+    fi
+    ;;
+  deconfig)
+    busybox ifconfig "$interface" 0.0.0.0 up 2>/dev/null
+    ;;
+esac
+exit 0

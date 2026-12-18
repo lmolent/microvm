@@ -1,20 +1,22 @@
 # microvm
 
-A tiny wrapper for running QEMU microVMs on Linux/KVM: parametric guest rootfs
-images built from any container base image, a custom monolithic guest kernel,
-RW shared host directories, virtio-balloon memory control and SSH/serial access.
+A tiny wrapper for running QEMU microVMs on Linux/KVM: guest rootfs images built
+from parametric **templates** (Debian/Ubuntu/Alpine) via rootless containers, a
+custom monolithic guest kernel, RW shared host directories, virtio-mem memory
+that grows to a ceiling, and SSH/serial access.
 
 Everything works **without root** (container builds via rootless podman, ext4
-images via `mkfs.ext4 -d`, kernel via a local cached build).
+images via `mkfs.ext4 -d` under `podman unshare`, kernel via a local cached
+build).
 
 ## Quick start
 
 ```bash
 go build -o microvm ./cmd/microvm        # or: go install ./cmd/microvm
 mkdir myproj && cd myproj
-microvm template init                     # writes ./microvm.yaml
-microvm start devbox                      # builds kernel+image on first run (~5-10 min, cached afterwards)
-microvm ssh devbox                        # ssh into it (or ssh vm-devbox after config-install)
+microvm config init                      # writes ./microvm.yaml
+microvm start devbox                     # builds kernel+image on first run (~5-10 min, cached afterwards)
+microvm ssh devbox                       # ssh into it (or ssh vm-devbox after config-install)
 microvm stop devbox
 ```
 
@@ -25,34 +27,42 @@ Two YAML layers, deep-merged (project overrides global):
 - global: `~/.config/microvm/config.yaml`
 - project: `./microvm.yaml` (or `.yml`) in the current directory
 
-`microvm template` prints a fully commented example; `microvm template init`
+`microvm config` prints a fully commented example; `microvm config init`
 writes it. See the template for every field. Essentials:
 
 ```yaml
 defaults:
-  base: debian:trixie-slim    # OCI base image (podman/docker pullable, or local)
+  template: debian               # guest image template (debian | ubuntu | alpine)
   cpus: 2
-  mem: 512M                   # boot memory
-  max_mem: 4G                 # ceiling (see memory modes)
-  shared: ~/work              # host dir mounted RW at guest:/workspace
-  vpn: none                   # none | wg | tailscale
+  mem: 512M                      # boot memory (virtio-mem requested size)
+  max_mem: 4G                    # ceiling the guest can grow to (see memory modes)
+  memory_mode: virtio-mem        # virtio-mem (default, grows to max_mem) | balloon (fixed mem)
+  shared: ~/work                 # host dir mounted RW at guest:/workspace
+  vpn: none                      # none | wg | tailscale
   ssh:
     user: guest
-    port: auto                # auto-assign from 2200+
+    port: auto                   # auto-assign from 2200+
     keys: [~/.ssh/id_ed25519.pub]
 
 vms:
-  devbox: { }                 # inherits defaults
+  devbox: { }                    # inherits defaults
   vpnbox:
-    base: alpine:3.22
+    template: alpine
     vpn: wg
     shared: ~/.wireguard
     forwards: ["51820:51820/udp"]
 ```
 
+Templates live in `templates/Containerfile.<name>` (embedded in the binary) and
+can be overridden per-user at `~/.local/share/microvm/templates/` or system-wide
+at `/usr/share/microvm/templates/`. A template is a Containerfile that owns the
+`FROM` line and any pre-provisioning customization; microvm appends its own
+provisioning (packages, user, sudo, ssh keys) at build time. List them with
+`microvm template list`, inspect one with `microvm template show <name>`.
+
 Commands: `microvm check` (validate + show merged VMs), `list`, `status`,
 `start`, `stop`, `logs`, `shell`, `balloon`, `ssh`, `run` (ad-hoc VM without
-config), `kernel`, `image`.
+config), `kernel`, `image`, `config`, `template`.
 
 ## Kernel
 
@@ -65,37 +75,48 @@ scanning, ~14 MB `bzImage`.
 - When missing at `start`, behaviour is governed by `kernel.autobuild`:
   `prompt` (default; asks in a TTY, builds with a stderr warning when piped),
   `always` (quiet), `never` (error).
-- Builds need `gcc make flex bison bc` + libssl/libelf headers. libelf is
-  auto-provisioned into the cache from .debs when absent; anything else
-  missing is reported with an `apt install` hint.
+- Builds need `gcc make flex bison bc xz` + `libssl-dev` + `libelf-dev`
+  headers. Anything missing is reported with an `apt install` hint
+  (`microvm kernel status` shows the dependency state).
 
 ## Rootfs images
 
-`microvm image build` (or automatically at `start`):
+`microvm image build --template <name>` (or automatically at `start`):
 
-1. base image (any OCI image; the package manager is detected: apt / apk / dnf)
-2. container runs a provisioning script: installs openssh/busybox/iproute2,
-   optional wireguard-tools or tailscale, creates the guest user, injects your
-   pubkey(s), hardens sshd, prepares `/workspace`
-3. the container filesystem is exported and turned into an ext4 disk image
-   (`mkfs.ext4 -d`, no root, no loop devices)
+1. the template's base image is pulled (package manager detected: apt / apk / dnf)
+2. provisioning runs **at build time** (`RUN` in the Containerfile): installs
+   openssh/busybox/iproute2/**sudo**, optional wireguard-tools or tailscale,
+   creates the guest user (uid/gid matched to your host user so RW shares work),
+   injects your pubkey(s), enables passwordless sudo, hardens sshd, prepares
+   `/workspace`
+3. the fully provisioned filesystem is exported (`podman create` + `export`,
+   never started) and turned into an ext4 disk image (`mkfs.ext4 -d` under
+   `podman unshare`, so files are root-owned and setuid bits — sudo — survive)
 
 Artifacts are cached by content hash under `~/.cache/microvm/images/`.
-`--pull` re-fetches the base; changing any input rebuilds automatically.
+`--pull` re-fetches the base; changing any input (template, keys, user, ...)
+rebuilds automatically.
 
-Notes for rootless-built images: file ownership inside the guest becomes your
-uid (files created by the provisioning container stay root-owned); setuid bits
-are dropped. sshd runs with key-only auth, which is unaffected.
+The guest user is in the `sudo` group with a NOPASSWD sudoers drop-in — safe
+because KVM isolates the guest root from the host. sshd runs key-only.
 
 ## Memory
 
-- `memory_mode: balloon` (default): the guest gets exactly `mem` at boot; a
-  virtio-balloon device with free-page reporting lets QMP/Guest manage memory
-  pressure (`microvm balloon <vm> <bytes>`; bigger value = guest gives up that
-  much). Host-side RSS is whatever the guest actually touches.
-- `memory_mode: virtio-mem`: 256M base + virtio-mem extents up to `max_mem`;
-  the guest grows/shrinks memory from inside (see virtio-mem documentation).
-  `microvm balloon` does not apply in this mode.
+- `memory_mode: virtio-mem` (default): the guest boots with a small base and a
+  virtio-mem device; it sees ~`mem` at boot and can grow/shrink towards
+  `max_mem` from inside the guest (blocks are onlined as movable). This is the
+  mode that actually uses `max_mem`. Note: virtio-mem memory lives above the
+  4G boundary, so the guest kernel enables SWIOTLB DMA bounce buffers (~64M
+  reserved) — a fixed cost of having addressable memory above 4G.
+- `memory_mode: balloon`: the guest gets exactly `mem` at boot; a virtio-balloon
+  device with free-page reporting lets QMP manage memory pressure
+  (`microvm balloon <vm> <bytes>`; bigger value = guest gives up that much).
+  `max_mem` is unused in this mode.
+
+virtio-mem requires a machine type other than `microvm` (QEMU's microvm machine
+supports no hotplug), so the default machine is `q35`. `machine: microvm` is
+still available for a minimal device model, but then only `balloon` memory mode
+works.
 
 ## Shared directories
 
@@ -139,8 +160,8 @@ image provides it.
 
 - Uses `podman` when available, else a working `docker` (a broken
   `DOCKER_HOST` docker shim will be reported, not silently used).
-- `-machine microvm` is used by default (minimal device model, no BIOS);
-  falls back per-config via `machine: q35`.
+- `-machine q35` is the default (required for virtio-mem); `machine: microvm`
+  gives a minimal device model but only supports balloon memory.
 - QMP runs on a unix socket in the per-VM state dir
-  (`~/.local/state/microvm/<vm>/`); stop is graceful (`system_powerdown`) and
-  escalates to SIGTERM/SIGKILL.
+  (`~/.local/state/microvm/<vm>/`, mode 0700); stop is graceful
+  (`system_powerdown`) and escalates to SIGTERM/SIGKILL.

@@ -12,14 +12,14 @@ fail() { echo "[microvm-provision] ERROR: $*" >&2; exit 1; }
 [ -f /etc/microvm/options ] || fail "missing /etc/microvm/options"
 . /etc/microvm/options
 : "${GUEST_USER:=guest}"
-: "${BASE:=unknown}"
+: "${TEMPLATE:=unknown}"
 
 # --- package manager detection ---------------------------------------------
 if command -v apt-get >/dev/null 2>&1; then PM=apt
 elif command -v apk >/dev/null 2>&1; then PM=apk
 elif command -v dnf >/dev/null 2>&1; then PM=dnf
 elif command -v microdnf >/dev/null 2>&1; then PM=dnf
-else fail "no supported package manager (apt/apk/dnf) in base image '$BASE'"
+else fail "no supported package manager (apt/apk/dnf) in template '$TEMPLATE'"
 fi
 log "package manager: $PM"
 
@@ -40,11 +40,11 @@ install_pkgs() {
 
 # --- base packages ----------------------------------------------------------
 case "$PM" in
-  apt) install_pkgs openssh-server busybox-static ca-certificates iproute2 ;;
-  apk) install_pkgs openssh ca-certificates iproute2
+  apt) install_pkgs openssh-server busybox-static ca-certificates iproute2 sudo ;;
+  apk) install_pkgs openssh ca-certificates iproute2 sudo
        # busybox is preinstalled on alpine; ensure binary path we rely on
        [ -x /bin/busybox ] || fail "busybox missing at /bin/busybox" ;;
-  dnf) install_pkgs openssh-server busybox ca-certificates iproute ;;
+  dnf) install_pkgs openssh-server busybox ca-certificates iproute sudo ;;
 esac
 
 # --- VPN packages -----------------------------------------------------------
@@ -98,6 +98,31 @@ chown -R "$HOST_UID:$HOST_GID" "/home/$GUEST_USER"
 chmod 755 "/home/$GUEST_USER"
 # allow console (getty) login without a password; ssh stays key-only
 passwd -d "$GUEST_USER" >/dev/null 2>&1 || true
+
+# --- sudo ---------------------------------------------------------------------
+# The guest user may use sudo inside the VM (KVM isolation makes this safe;
+# the guest root cannot affect the host). Passwordless because the account
+# has no password.
+if command -v sudo >/dev/null 2>&1; then
+  # ensure a sudo group exists and the guest user is a member
+  if ! getent group sudo >/dev/null 2>&1; then
+    case "$PM" in
+      apk) addgroup sudo >/dev/null 2>&1 || true ;;
+      *)   groupadd sudo >/dev/null 2>&1 || true ;;
+    esac
+  fi
+  case "$PM" in
+    apk) adduser "$GUEST_USER" sudo >/dev/null 2>&1 || true ;;
+    *)   usermod -aG sudo "$GUEST_USER" >/dev/null 2>&1 || true ;;
+  esac
+  if [ -d /etc/sudoers.d ]; then
+    echo "$GUEST_USER ALL=(ALL) NOPASSWD:ALL" >/etc/sudoers.d/90-microvm
+    chmod 440 /etc/sudoers.d/90-microvm
+  fi
+  # setuid bit must survive the export/mkfs pipeline; enforce it here
+  chmod 4755 "$(command -v sudo)"
+  log "sudo enabled for $GUEST_USER (NOPASSWD)"
+fi
 
 # --- ssh keys ---------------------------------------------------------------
 if [ -s /etc/microvm/ssh-keys.txt ]; then

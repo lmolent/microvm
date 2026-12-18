@@ -1,0 +1,6 @@
+# microvm guest template: Debian (slim)
+#
+# The microvm pipeline appends its own provisioning steps (packages, user,
+# ssh keys, sudo, init) after this file. Customize freely: extra packages,
+# repos, environment — anything that must exist before provisioning.
+FROM docker.io/library/debian:trixie-slim

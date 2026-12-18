@@ -58,11 +58,11 @@ func LoadState(name string) *State {
 
 func saveState(s *State) error {
 	dir := config.VMStateDir(s.Name)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	b, _ := json.MarshalIndent(s, "", "  ")
-	return os.WriteFile(StatePath(s.Name), b, 0o644)
+	return os.WriteFile(StatePath(s.Name), b, 0o600)
 }
 
 // Running reports whether the VM's qemu process is alive.
@@ -127,8 +127,7 @@ func (e *Engine) Start(name string, opt StartOptions) (*State, error) {
 		return nil, err
 	}
 	spec := image.Spec{
-		Base:       vm.Base,
-		Prebuilt:   vm.Image,
+		Template:   vm.Template,
 		VPN:        vm.VPN,
 		SSHUser:    vm.SSH.User,
 		SSHKeys:    keys,
@@ -144,11 +143,12 @@ func (e *Engine) Start(name string, opt StartOptions) (*State, error) {
 	}
 
 	// init mode resolution
-	initMode, kernelInit := resolveInit(vm.Init, built.InitMode)
+	initMode, kernelInit := ResolveInit(vm.Init, built.InitMode)
 
-	// state dir + bootstrap keys
+	// state dir + bootstrap keys (0700: the dir holds QMP/serial sockets —
+	// another local user must not reach a guest console)
 	stateDir := config.VMStateDir(name)
-	if err := os.MkdirAll(stateDir, 0o755); err != nil {
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
 		return nil, err
 	}
 	qmpPath := filepath.Join(stateDir, "qmp.sock")
@@ -157,10 +157,10 @@ func (e *Engine) Start(name string, opt StartOptions) (*State, error) {
 	os.Remove(pidFile)
 	serialLog := filepath.Join(stateDir, "serial.log")
 	// fresh serial log
-	os.WriteFile(serialLog, nil, 0o644) //nolint:errcheck
+	os.WriteFile(serialLog, nil, 0o600) //nolint:errcheck
 
 	sshPort := int(vm.SSH.Port)
-	var forwards []config.Forward
+	var forwards []qemu.PortForward
 	usedPorts := map[int]bool{}
 	for _, f := range vm.Forwards {
 		if f.Host == sshPort && sshPort != 0 {
@@ -173,19 +173,24 @@ func (e *Engine) Start(name string, opt StartOptions) (*State, error) {
 			return nil, fmt.Errorf("VM %q: duplicate forward host port %d", name, f.Host)
 		}
 		usedPorts[f.Host] = true
+		proto := f.Proto
+		if proto == "" {
+			proto = "tcp"
+		}
+		forwards = append(forwards, qemu.PortForward{Proto: proto, Host: f.Host, Guest: f.Guest})
 	}
 	if sshPort != 0 {
 		if !portFree(sshPort) {
 			return nil, fmt.Errorf("VM %q: ssh port %d already in use on host", name, sshPort)
 		}
-		forwards = append(forwards, config.Forward{Host: sshPort, Guest: 22, Proto: "tcp"})
+		forwards = append(forwards, qemu.PortForward{Proto: "tcp", Host: sshPort, Guest: 22})
 	} else {
 		p, err := allocPort(2200, usedPorts)
 		if err != nil {
 			return nil, err
 		}
 		sshPort = p
-		forwards = append(forwards, config.Forward{Host: p, Guest: 22, Proto: "tcp"})
+		forwards = append(forwards, qemu.PortForward{Proto: "tcp", Host: p, Guest: 22})
 	}
 
 	// shares
@@ -218,6 +223,12 @@ func (e *Engine) Start(name string, opt StartOptions) (*State, error) {
 	}
 	if initMode == "systemd" {
 		appendCmd += " systemd.unit=multi-user.target"
+	}
+	if vm.MemMode == "virtio-mem" {
+		// The guest kernel defaults to keeping hotplugged (virtio-mem)
+		// blocks offline; online them as movable so the guest actually
+		// uses the requested memory and can hand it back reliably.
+		appendCmd += " memhp_default_state=online_movable"
 	}
 
 	// machine fallback: microvm machine may be missing on old QEMU builds
@@ -253,7 +264,7 @@ func (e *Engine) Start(name string, opt StartOptions) (*State, error) {
 
 	st := &State{
 		Name:      name,
-		PID:       -1, // daemonized qemu pid discovered below via pgrep
+		PID:       -1, // real pid discovered below via qemu -pidfile
 		StartedAt: time.Now(),
 		SSHPort:   sshPort,
 		QMPPath:   qmpPath,
@@ -292,6 +303,11 @@ func (e *Engine) Start(name string, opt StartOptions) (*State, error) {
 		st.PID = findQEMUPID("microvm-" + name) // fallback
 	}
 	saveState(st) //nolint:errcheck
+
+	// QEMU creates its unix sockets world-accessible; tighten to owner-only
+	// (qmp.sock allows poweroff/injection, serial.sock gives a guest shell).
+	os.Chmod(qmpPath, 0o600)          //nolint:errcheck
+	os.Chmod(launch.SerialSock, 0o600) //nolint:errcheck
 
 	if opt.Time {
 		logf("boot: QMP ready in %v", time.Since(t0).Round(time.Millisecond))
@@ -384,8 +400,6 @@ func ResolveInit(desired, detected string) (string, string) {
 		return "custom", "init=" + desired
 	}
 }
-
-func resolveInit(desired, detected string) (string, string) { return ResolveInit(desired, detected) }
 
 // diagFailure prints helpful info when launch fails.
 func (e *Engine) diagFailure(l qemu.Launch, cause error) error {

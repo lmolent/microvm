@@ -23,20 +23,20 @@ import (
 
 // Defaults applied when neither layer sets a value.
 const (
-	DefaultBase    = "debian:trixie-slim"
-	DefaultCPUs    = 2
-	DefaultMem     = 512 * 1024 * 1024 // 512M
-	DefaultMaxMem  = 4 * 1024 * 1024 * 1024
-	DefaultVPN     = "none"
-	DefaultInit    = "auto"
-	DefaultMachine = "microvm"
-	DefaultUser    = "guest"
+	DefaultTemplate = "debian"
+	DefaultCPUs     = 2
+	DefaultMem      = 512 * 1024 * 1024 // 512M
+	DefaultMaxMem   = 4 * 1024 * 1024 * 1024
+	DefaultVPN      = "none"
+	DefaultInit     = "auto"
+	DefaultMachine  = "q35"
+	DefaultUser     = "guest"
+	DefaultMemMode  = "virtio-mem"
 )
 
 // Spec is a (possibly partial) VM definition.
 type Spec struct {
-	Base     string      `yaml:"base"`
-	Image    string      `yaml:"image"`
+	Template string      `yaml:"template"`
 	CPUs     *int        `yaml:"cpus"`
 	Mem      *Size       `yaml:"mem"`
 	MaxMem   *Size       `yaml:"max_mem"`
@@ -239,8 +239,7 @@ type Loaded struct {
 type VM struct {
 	Name string
 	// Effective definition
-	Base     string
-	Image    string // when set, use this rootfs image instead of building
+	Template string
 	CPUs     int
 	Mem      int64
 	MaxMem   int64
@@ -301,7 +300,7 @@ func Load(projectDir string) (*Loaded, error) {
 	}
 	if l.Global == nil && l.Project == nil {
 		l.Warnings = append(l.Warnings,
-			"no config found: create one with `microvm template init`")
+			"no config found: create one with `microvm config init`")
 	}
 	return l, nil
 }
@@ -390,7 +389,7 @@ func unknownKeys(data []byte) []string {
 // specKeys lists the valid keys of a VM definition.
 func specKeys() map[string]bool {
 	return map[string]bool{
-		"base": true, "image": true, "cpus": true, "mem": true, "max_mem": true,
+		"template": true, "cpus": true, "mem": true, "max_mem": true,
 		"shared": true, "forwards": true, "ssh": true, "vpn": true, "init": true,
 		"kernel": true, "machine": true, "memory_mode": true, "restart": true,
 	}
@@ -419,10 +418,6 @@ func (f *File) collectWarnings() {
 		if vm.Restart != nil && *vm.Restart != "" && *vm.Restart != "on-failure" {
 			f.Warnings = append(f.Warnings,
 				fmt.Sprintf("VM %q: restart %q not supported yet (on-failure)", name, *vm.Restart))
-		}
-		if vm.Image != "" && vm.Base != "" {
-			f.Warnings = append(f.Warnings,
-				fmt.Sprintf("VM %q: both image and base set; image wins (base ignored)", name))
 		}
 	}
 	if f.Defaults.VPN != nil {
@@ -465,13 +460,13 @@ func (l *Loaded) VMNames() []string {
 func (l *Loaded) Merge(name string) (*VM, error) {
 	// base defaults
 	spec := Spec{
-		Base:   DefaultBase,
-		CPUs:   intPtr(DefaultCPUs),
-		Mem:    sizePtr(DefaultMem),
-		MaxMem: sizePtr(DefaultMaxMem),
-		SSH:    &SSHSpec{User: DefaultUser},
-		VPN:    strPtr(DefaultVPN),
-		Init:   strPtr(DefaultInit),
+		Template: DefaultTemplate,
+		CPUs:     intPtr(DefaultCPUs),
+		Mem:      sizePtr(DefaultMem),
+		MaxMem:   sizePtr(DefaultMaxMem),
+		SSH:      &SSHSpec{User: DefaultUser},
+		VPN:      strPtr(DefaultVPN),
+		Init:     strPtr(DefaultInit),
 	}
 	for _, f := range []*File{l.Global, l.Project} {
 		if f != nil {
@@ -492,8 +487,7 @@ func (l *Loaded) Merge(name string) (*VM, error) {
 	}
 	vm := &VM{
 		Name:     name,
-		Base:     spec.Base,
-		Image:    spec.Image,
+		Template: spec.Template,
 		CPUs:     *spec.CPUs,
 		Mem:      int64(*spec.Mem),
 		MaxMem:   int64(*spec.MaxMem),
@@ -503,7 +497,7 @@ func (l *Loaded) Merge(name string) (*VM, error) {
 		Init:     *spec.Init,
 		Kernel:   KernelSpec{},
 		Machine:  DefaultMachine,
-		MemMode:  "balloon",
+		MemMode:  DefaultMemMode,
 		Restart:  "",
 		Source:   strings.Join(srcs, " + "),
 	}
@@ -522,6 +516,10 @@ func (l *Loaded) Merge(name string) (*VM, error) {
 	}
 	if spec.MemMode != nil {
 		vm.MemMode = *spec.MemMode
+	} else if vm.Machine == "microvm" {
+		// virtio-mem does not work on the microvm machine (QEMU: no
+		// hotplug support there); fall back to the only mode it supports.
+		vm.MemMode = "balloon"
 	}
 	if spec.Restart != nil {
 		vm.Restart = *spec.Restart
@@ -537,11 +535,8 @@ func (l *Loaded) Merge(name string) (*VM, error) {
 }
 
 func mergeSpec(dst *Spec, src Spec) {
-	if src.Base != "" {
-		dst.Base = src.Base
-	}
-	if src.Image != "" {
-		dst.Image = src.Image
+	if src.Template != "" {
+		dst.Template = src.Template
 	}
 	if src.CPUs != nil {
 		dst.CPUs = src.CPUs
@@ -602,8 +597,8 @@ func validate(name string, s *Spec) error {
 			return fmt.Errorf("VM %q: invalid forward %d:%d", name, f.Host, f.Guest)
 		}
 	}
-	if s.Base == "" && s.Image == "" {
-		return fmt.Errorf("VM %q: needs base (OCI image) or image (prebuilt rootfs)", name)
+	if s.Template == "" {
+		return fmt.Errorf("VM %q: needs template (e.g. debian, ubuntu, alpine)", name)
 	}
 	if s.Machine != nil {
 		switch *s.Machine {
@@ -617,6 +612,10 @@ func validate(name string, s *Spec) error {
 		case "balloon", "virtio-mem":
 		default:
 			return fmt.Errorf("VM %q: memory_mode must be balloon or virtio-mem", name)
+		}
+		if *s.MemMode == "virtio-mem" && s.Machine != nil && *s.Machine == "microvm" {
+			return fmt.Errorf("VM %q: virtio-mem needs a machine type other than microvm "+
+				"(QEMU limitation: microvm supports no hotplug); use machine: q35 or memory_mode: balloon", name)
 		}
 	}
 	return nil

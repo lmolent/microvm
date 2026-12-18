@@ -1,8 +1,10 @@
 // Package image builds and caches guest rootfs images.
 //
-// Pipeline: base OCI image (parametric --from/--base) -> container build with
-// a provisioning script -> podman export -> rootfs tar -> ext4 disk image
-// (mkfs.ext4 -d, no root/loop needed). Everything is content-hashed and cached.
+// Pipeline: template (Containerfile with a base image) -> podman build with
+// provisioning baked in at build time -> podman create + export -> rootfs
+// tar -> ext4 disk image (mkfs.ext4 -d under `podman unshare`, so files are
+// root-owned without needing a root host). Everything is content-hashed and
+// cached.
 package image
 
 import (
@@ -18,18 +20,18 @@ import (
 	"strings"
 
 	"microvm/internal/config"
+	"microvm/templates"
 )
 
 //go:embed files
 var files embed.FS
 
 // apiVersion bumps invalidate caches when the pipeline changes.
-const apiVersion = "1"
+const apiVersion = "2"
 
 // Spec describes the desired guest image.
 type Spec struct {
-	Base       string   // OCI base tag (debian:trixie-slim, alpine:3.22, ...)
-	Prebuilt   string   // when set: this image tag already contains a full rootfs; export only
+	Template   string   // template name (debian, ubuntu, alpine, ...)
 	VPN        string   // none | wg | tailscale
 	SSHUser    string   // guest user name (default guest)
 	SSHKeys    []string // public key contents (already resolved from paths)
@@ -47,6 +49,7 @@ type Built struct {
 	InitMode  string // busybox | systemd (detected during provisioning)
 	CacheDir  string
 	BaseID    string
+	Template  string
 }
 
 // runtimeCmd is the validated container CLI to use.
@@ -131,25 +134,13 @@ func Ensure(spec Spec) (*Built, error) {
 	if spec.SSHUser == "" {
 		spec.SSHUser = "guest"
 	}
-
-	base := spec.Base
-	if spec.Prebuilt != "" {
-		base = spec.Prebuilt
-	}
-	if base == "" {
-		return nil, fmt.Errorf("image spec needs Base or Prebuilt")
+	if spec.Template == "" {
+		return nil, fmt.Errorf("image spec needs Template")
 	}
 
-	// pull/update base when asked or when absent
-	if !imageExists(rt, base) || spec.Pull || spec.Prebuilt != "" {
-		logf("pulling base image %s ...", base)
-		if err := rt.run(logf, false, "pull", base); err != nil {
-			return nil, fmt.Errorf("pull %s: %w", base, err)
-		}
-	}
-	baseID, err := rt.out("image", "inspect", "--format", "{{.Id}}", base)
+	tmpl, tmplSrc, err := templates.Resolve(spec.Template)
 	if err != nil {
-		baseID = "unknown"
+		return nil, err
 	}
 
 	prov, err := files.ReadFile("files/provision.sh")
@@ -164,20 +155,28 @@ func Ensure(spec Spec) (*Built, error) {
 	if err != nil {
 		return nil, err
 	}
+	udhcpc, err := files.ReadFile("files/udhcpc-default.script")
+	if err != nil {
+		return nil, err
+	}
 
 	keys := append([]string(nil), spec.SSHKeys...)
 	sort.Strings(keys)
-	dockerfile := fmt.Sprintf("FROM %s\n"+
-		"COPY provision.sh /usr/local/sbin/microvm-provision\n"+
-		"COPY init /init\n"+
-		"COPY microvm-net-start /usr/local/sbin/microvm-net-start\n"+
-		"COPY ssh-keys.txt /etc/microvm/ssh-keys.txt\n"+
-		"COPY options /etc/microvm/options\n"+
-		"CMD [\"/usr/local/sbin/microvm-provision\"]\n", base)
+	// The template owns FROM + pre-provisioning customization; the pipeline
+	// appends provisioning (baked in at build time) and the runtime bits.
+	dockerfile := tmpl +
+		"COPY provision.sh /usr/local/sbin/microvm-provision\n" +
+		"COPY ssh-keys.txt /etc/microvm/ssh-keys.txt\n" +
+		"COPY options /etc/microvm/options\n" +
+		"RUN /usr/local/sbin/microvm-provision\n" +
+		"COPY init /init\n" +
+		"COPY microvm-net-start /usr/local/sbin/microvm-net-start\n" +
+		"COPY udhcpc-default.script /usr/share/udhcpc/default.script\n" +
+		"CMD [\"/init\"]\n"
 	h := sha256.New()
-	fmt.Fprintf(h, "%s\x00%s\x00%s\x00%s\x00%s\x00%d\x00%d\x00%d\x00%s\x00%s\x00%s\x00%s\n",
-		apiVersion, baseID, spec.VPN, spec.SSHUser, strings.Join(keys, "\n"), 0,
-		spec.HostUID, spec.HostGID, prov, initSh, netStart, dockerfile)
+	fmt.Fprintf(h, "%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%d\x00%d\x00%s\x00%s\x00%s\x00%s\x00%s\n",
+		apiVersion, spec.Template, tmplSrc, spec.VPN, spec.SSHUser, strings.Join(keys, "\n"),
+		spec.HostUID, spec.HostGID, prov, initSh, netStart, udhcpc, dockerfile)
 	hash := hex.EncodeToString(h.Sum(nil))[:16]
 
 	dir := filepath.Join(config.CacheDir(), "images", hash)
@@ -188,23 +187,12 @@ func Ensure(spec Spec) (*Built, error) {
 			if json.Unmarshal(b, &built) == nil &&
 				fileExists(built.RootfsTar) && fileExists(built.DiskImg) {
 				built.CacheDir = dir
-				built.BaseID = baseID
 				logf("image cache hit: %s", dir)
 				return &built, nil
 			}
 		}
 	}
-
-	if spec.Prebuilt != "" {
-		// export only: image is expected to already contain rootfs + init + ssh
-		return exportPrebuilt(rt, spec, dir, baseID, logf)
-	}
-	return buildProvisioned(rt, spec, dir, hash, baseID, prov, initSh, netStart, dockerfile, logf)
-}
-
-func imageExists(rt *runtimeCmd, tag string) bool {
-	out, err := rt.out("image", "exists", tag)
-	return err == nil && out == "true"
+	return buildProvisioned(rt, spec, dir, hash, tmpl, prov, initSh, netStart, udhcpc, dockerfile, logf)
 }
 
 func fileExists(p string) bool {
@@ -212,14 +200,14 @@ func fileExists(p string) bool {
 	return err == nil
 }
 
-func buildProvisioned(rt *runtimeCmd, spec Spec, dir, hash, baseID string,
-	prov, initSh, netStart []byte, dockerfile string, logf func(string, ...any)) (*Built, error) {
+func buildProvisioned(rt *runtimeCmd, spec Spec, dir, hash, tmpl string,
+	prov, initSh, netStart, udhcpc []byte, dockerfile string, logf func(string, ...any)) (*Built, error) {
 
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
 	ctx := filepath.Join(config.CacheDir(), "build", hash)
-	if err := os.MkdirAll(ctx, 0o755); err != nil {
+	if err := os.MkdirAll(ctx, 0o700); err != nil {
 		return nil, err
 	}
 	writeCtx := func(name string, data []byte, mode os.FileMode) string {
@@ -231,7 +219,8 @@ func buildProvisioned(rt *runtimeCmd, spec Spec, dir, hash, baseID string,
 	}
 	if writeCtx("provision.sh", prov, 0o755) == "" ||
 		writeCtx("init", initSh, 0o755) == "" ||
-		writeCtx("microvm-net-start", netStart, 0o755) == "" {
+		writeCtx("microvm-net-start", netStart, 0o755) == "" ||
+		writeCtx("udhcpc-default.script", udhcpc, 0o755) == "" {
 		return nil, fmt.Errorf("cannot write build context")
 	}
 	keysData := []byte(strings.Join(spec.SSHKeys, "\n"))
@@ -239,50 +228,48 @@ func buildProvisioned(rt *runtimeCmd, spec Spec, dir, hash, baseID string,
 		keysData = append(keysData, '\n')
 	}
 	writeCtx("ssh-keys.txt", keysData, 0o644)
-	options := fmt.Sprintf("BASE=%q\nVPN=%q\nGUEST_USER=%q\nHOST_UID=%d\nHOST_GID=%d\n",
-		spec.Base, spec.VPN, spec.SSHUser, spec.HostUID, spec.HostGID)
+	options := fmt.Sprintf("TEMPLATE=%q\nVPN=%q\nGUEST_USER=%q\nHOST_UID=%d\nHOST_GID=%d\n",
+		spec.Template, spec.VPN, spec.SSHUser, spec.HostUID, spec.HostGID)
 	writeCtx("options", []byte(options), 0o644)
 
-	if w := writeCtx("Dockerfile", []byte(dockerfile), 0o644); w == "" {
-		return nil, fmt.Errorf("cannot write Dockerfile")
+	if w := writeCtx("Containerfile", []byte(dockerfile), 0o644); w == "" {
+		return nil, fmt.Errorf("cannot write Containerfile")
 	}
 
 	tag := "microvm-build:" + hash
-	logf("building image layer from %s ...", spec.Base)
-	if err := rt.run(logf, false, "build", "-t", tag, "-f", filepath.Join(ctx, "Dockerfile"), ctx); err != nil {
+	logf("building guest image from template %q ...", spec.Template)
+	buildArgs := []string{"build", "-t", tag, "-f", filepath.Join(ctx, "Containerfile")}
+	if spec.Pull {
+		buildArgs = append(buildArgs, "--pull-always")
+	}
+	buildArgs = append(buildArgs, ctx)
+	if err := rt.run(logf, false, buildArgs...); err != nil {
 		return nil, fmt.Errorf("podman build: %w", err)
 	}
+	baseID, err := rt.out("image", "inspect", "--format", "{{.Id}}", tag)
+	if err != nil {
+		baseID = "unknown"
+	}
 
-	name := fmt.Sprintf("microvm-prov-%s-%d", hash[:8], os.Getpid())
+	name := fmt.Sprintf("microvm-exp-%s-%d", hash[:8], os.Getpid())
 	defer rt.run(nil, false, "rm", "-f", name)
 	defer rt.run(nil, false, "rmi", tag)
 
-	logf("provisioning (installs packages, user, ssh keys) ...")
+	// Export the fully provisioned filesystem without starting the container.
+	logf("exporting rootfs ...")
 	if err := rt.run(logf, false, "create", "--name", name, tag); err != nil {
 		return nil, err
 	}
-	cmd := exec.Command(rt.Bin, "start", "-a", name)
-	cmd.Stdout = sinkWriter{logf}
-	cmd.Stderr = sinkWriter{logf}
-	if err := cmd.Run(); err != nil {
-		code, _ := rt.out("inspect", "--format", "{{.State.ExitCode}}", name)
-		return nil, fmt.Errorf("provisioning failed (exit %s): %w — see output above", code, err)
-	}
-
 	rootfsTar := filepath.Join(dir, "rootfs.tar")
-	logf("exporting rootfs ...")
 	if err := rt.run(logf, false, "export", "-o", rootfsTar, name); err != nil {
 		return nil, fmt.Errorf("podman export: %w", err)
 	}
 
 	initMode := "busybox"
-	if merr := copyFromContainer(rt, name, "/etc/microvm/init-mode", filepath.Join(dir, "init-mode")); merr == nil {
-		if b, rerr := os.ReadFile(filepath.Join(dir, "init-mode")); rerr == nil {
-			initMode = strings.TrimSpace(string(b))
+	if b, err := readFromTar(rootfsTar, "etc/microvm/init-mode"); err == nil {
+		if m := strings.TrimSpace(string(b)); m != "" {
+			initMode = m
 		}
-	}
-	if initMode == "" {
-		initMode = "busybox"
 	}
 
 	built := &Built{
@@ -290,56 +277,36 @@ func buildProvisioned(rt *runtimeCmd, spec Spec, dir, hash, baseID string,
 		InitMode:  initMode,
 		CacheDir:  dir,
 		BaseID:    baseID,
+		Template:  spec.Template,
 	}
-	if err := buildDisk(built, logf); err != nil {
-		return nil, err
-	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := buildDisk(rt, built, logf); err != nil {
 		return nil, err
 	}
 	b, _ := json.MarshalIndent(built, "", "  ")
-	if err := os.WriteFile(filepath.Join(dir, "meta.json"), b, 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "meta.json"), b, 0o600); err != nil {
 		return nil, err
 	}
 	return built, nil
 }
 
-func copyFromContainer(rt *runtimeCmd, name, src, dst string) error {
-	cmd := exec.Command(rt.Bin, "cp", name+":"+src, dst)
-	return cmd.Run()
-}
-
-func exportPrebuilt(rt *runtimeCmd, spec Spec, dir, baseID string, logf func(string, ...any)) (*Built, error) {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return nil, err
+// readFromTar extracts a single file from a tar archive (member paths may
+// or may not carry a ./ prefix depending on the producer).
+func readFromTar(tarPath, member string) ([]byte, error) {
+	for _, m := range []string{member, "./" + member} {
+		cmd := exec.Command("tar", "-xf", tarPath, "-O", m)
+		if out, err := cmd.Output(); err == nil {
+			return out, nil
+		}
 	}
-	name := fmt.Sprintf("microvm-exp-%d", os.Getpid())
-	defer rt.run(nil, false, "rm", "-f", name)
-	if err := rt.run(logf, false, "create", "--name", name, spec.Prebuilt); err != nil {
-		return nil, err
-	}
-	rootfsTar := filepath.Join(dir, "rootfs.tar")
-	if err := rt.run(logf, false, "export", "-o", rootfsTar, name); err != nil {
-		return nil, err
-	}
-	built := &Built{
-		RootfsTar: rootfsTar,
-		InitMode:  "auto", // prebuilt images: unknown, let engine probe/init decide
-		CacheDir:  dir,
-		BaseID:    baseID,
-	}
-	if err := buildDisk(built, logf); err != nil {
-		return nil, err
-	}
-	b, _ := json.MarshalIndent(built, "", "  ")
-	os.WriteFile(filepath.Join(dir, "meta.json"), b, 0o644) //nolint:errcheck
-	return built, nil
+	return nil, fmt.Errorf("member %s not found in %s", member, tarPath)
 }
 
 // buildDisk turns rootfs.tar into an ext4 image with mkfs.ext4 -d (no root,
-// no loop device). Files end up owned by the invoking uid inside the image;
-// the guest provisions its user accordingly (documented in README).
-func buildDisk(b *Built, logf func(string, ...any)) error {
+// no loop device). Under `podman unshare` extraction and mkfs both run as
+// uid 0 inside the namespace, so ownership and setuid bits (sudo!) survive
+// into the image. Without a user-namespace-capable runtime, a non-root tar
+// drops setuid bits and files keep the invoking uid.
+func buildDisk(rt *runtimeCmd, b *Built, logf func(string, ...any)) error {
 	img := filepath.Join(b.CacheDir, "rootfs.img")
 	if fileExists(img) {
 		b.DiskImg = img
@@ -347,14 +314,20 @@ func buildDisk(b *Built, logf func(string, ...any)) error {
 	}
 	extract := b.CacheDir + "-extract"
 	os.RemoveAll(extract)
-	if err := os.MkdirAll(extract, 0o755); err != nil {
+	if err := os.MkdirAll(extract, 0o700); err != nil {
 		return err
 	}
 	defer os.RemoveAll(extract)
 	logf("extracting rootfs for disk image ...")
-	tar := exec.Command("tar", "-xf", b.RootfsTar, "-C", extract)
-	if out, err := tar.CombinedOutput(); err != nil {
-		return fmt.Errorf("extract rootfs: %w\n%s", err, out)
+	if rt.Bin == "podman" {
+		if out, err := exec.Command(rt.Bin, "unshare", "tar", "-xf", b.RootfsTar, "-C", extract).CombinedOutput(); err != nil {
+			return fmt.Errorf("extract rootfs: %w\n%s", err, out)
+		}
+	} else {
+		tar := exec.Command("tar", "-xf", b.RootfsTar, "-C", extract)
+		if out, err := tar.CombinedOutput(); err != nil {
+			return fmt.Errorf("extract rootfs: %w\n%s", err, out)
+		}
 	}
 	used, err := dirSize(extract)
 	if err != nil {
@@ -366,7 +339,7 @@ func buildDisk(b *Built, logf func(string, ...any)) error {
 		size = 512 * 1024 * 1024
 	}
 	size = ((size + (1 << 20) - 1) / (1 << 20)) * (1 << 20)
-	f, err := os.OpenFile(img, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o644)
+	f, err := os.OpenFile(img, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
 	if err != nil {
 		return err
 	}
@@ -376,7 +349,13 @@ func buildDisk(b *Built, logf func(string, ...any)) error {
 	}
 	f.Close()
 	logf("creating ext4 disk (%d MB) ...", size>>20)
-	cmd := exec.Command("mkfs.ext4", "-q", "-F", "-d", extract, "-L", "rootfs", img)
+	mkfsArgs := []string{"mkfs.ext4", "-q", "-F", "-d", extract, "-L", "rootfs", img}
+	var cmd *exec.Cmd
+	if rt.Bin == "podman" {
+		cmd = exec.Command(rt.Bin, append([]string{"unshare"}, mkfsArgs...)...)
+	} else {
+		cmd = exec.Command(mkfsArgs[0], mkfsArgs[1:]...)
+	}
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("mkfs.ext4: %w\n%s", err, out)
 	}
