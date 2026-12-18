@@ -39,6 +39,11 @@ if busybox mount -t 9p -o trans=virtio,version=9p2000.L,ro hostbootstrap /bootst
 fi
 
 # --- sshd ---
+# rootless-built images lose root ownership (mkfs.ext4 -d runs as the user);
+# sshd's privsep dir must be root-owned, so fix it here (init runs as root).
+mkdir -p /var/empty /var/run/sshd
+chown root:root /var/empty /var/run/sshd 2>/dev/null
+chmod 755 /var/empty /var/run/sshd 2>/dev/null
 if command -v ssh-keygen >/dev/null 2>&1; then
   echo "[init] generating host keys..."
   ssh-keygen -A 2>&1 | sed 's/^/[init] ssh-keygen: /'
