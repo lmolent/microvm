@@ -31,8 +31,8 @@ func Dial(path string, timeout time.Duration) (*Client, error) {
 		time.Sleep(100 * time.Millisecond)
 	}
 	c := &Client{conn: conn, dec: json.NewDecoder(conn)}
-	// read the Greeting
-	greeting, err := c.recv()
+	// read the Greeting (raw first line: {"QMP": {...}})
+	greeting, err := c.recvRaw()
 	if err != nil {
 		conn.Close()
 		return nil, fmt.Errorf("qmp greeting: %w", err)
@@ -46,6 +46,15 @@ func Dial(path string, timeout time.Duration) (*Client, error) {
 		return nil, fmt.Errorf("qmp handshake: %w", err)
 	}
 	return c, nil
+}
+
+// recvRaw decodes one JSON object into a generic map (used for the greeting).
+func (c *Client) recvRaw() (map[string]any, error) {
+	var m map[string]any
+	if err := c.dec.Decode(&m); err != nil {
+		return nil, err
+	}
+	return m, nil
 }
 
 func (c *Client) recv() (map[string]any, error) {
