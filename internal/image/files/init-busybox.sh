@@ -15,6 +15,17 @@ mount -t tmpfs  tmpfs /tmp       2>/dev/null
 
 echo microvm >/proc/sys/kernel/hostname 2>/dev/null
 
+# --- network (QEMU user-mode/slirp: DHCP, or static fallback) ---
+if command -v udhcpc >/dev/null 2>&1; then
+  ifconfig eth0 up 2>/dev/null
+  udhcpc -i eth0 -q -t 5 -n 2>/dev/null && echo "[init] network: DHCP ok" || {
+    echo "[init] DHCP failed, using static 10.0.2.15"
+    ifconfig eth0 10.0.2.15 netmask 255.255.255.0 up 2>/dev/null
+    route add default gw 10.0.2.2 2>/dev/null
+    echo "nameserver 10.0.2.3" >/etc/resolv.conf
+  }
+fi
+
 [ -f /etc/microvm/user ] && GUEST=$(cat /etc/microvm/user) || GUEST=guest
 
 # --- shared workspace (RW 9p) ---
