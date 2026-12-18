@@ -4,11 +4,17 @@
 package main
 
 import (
+	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
+	"strings"
+	"time"
 
 	"microvm/internal/config"
+	"microvm/internal/image"
+	"microvm/internal/kernel"
 )
 
 const version = "0.1.0"
@@ -25,6 +31,10 @@ func main() {
 		err = cmdTemplate(args)
 	case "check":
 		err = cmdCheck(args)
+	case "kernel":
+		err = cmdKernel(args)
+	case "image":
+		err = cmdImage(args)
 	case "version", "--version":
 		fmt.Println("microvm", version)
 	case "help", "-h", "--help":
@@ -49,6 +59,13 @@ commands:
   template [init] [--output PATH] [--minimal] [--force]
                         print/write an example config (init writes ./microvm.yaml)
   check [--project DIR] load configs (global + project), show merged VMs
+  kernel build [--version V] [--fragment PATH]
+                        build & cache the guest kernel (auto when missing)
+  kernel status         show kernel cache + build dependency status
+  image build [--from IMAGE] [--base IMAGE] [--vpn none|wg|tailscale]
+              [--user NAME] [--key PUBFILE]... [--pull]
+                        build & cache the guest rootfs image
+  image show            list cached images
   version               print version
 
 not implemented yet (in progress):
@@ -156,6 +173,132 @@ func cmdCheck(args []string) error {
 	}
 	return nil
 }
+
+func cmdKernel(args []string) error {
+	if len(args) == 0 {
+		return fmt.Errorf("usage: microvm kernel build|status")
+	}
+	logf := func(format string, a ...any) { fmt.Printf(format+"\n", a...) }
+	switch args[0] {
+	case "build":
+		fs := flag.NewFlagSet("kernel build", flag.ContinueOnError)
+		version := fs.String("version", "latest", "kernel version (latest|6.18.9|...)")
+		fragment := fs.String("fragment", "", "extra config fragment file")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		path, err := kernel.Build(*version, "", *fragment, logf)
+		if err != nil {
+			return err
+		}
+		fmt.Println("bzImage:", path)
+		return nil
+	case "status":
+		deps, err := kernel.CheckDeps()
+		if err != nil {
+			return err
+		}
+		if len(deps.Missing) == 0 {
+			fmt.Println("build deps: OK")
+		} else {
+			fmt.Println(kernel.MissingHint(deps.Missing))
+		}
+		latest, lerr := kernel.LatestStable(nil)
+		if lerr != nil {
+			fmt.Println("latest stable: unknown (offline?)")
+		} else {
+			fmt.Println("latest stable: ", latest)
+		}
+		cached, err := kernel.CachedKernels()
+		if err != nil {
+			return err
+		}
+		if len(cached) == 0 {
+			fmt.Println("cached kernels: (none) — build with `microvm kernel build`")
+			return nil
+		}
+		fmt.Println("cached kernels:")
+		for _, c := range cached {
+			fmt.Printf("  %s built %s\n    %s\n", c.Meta.Version, c.Meta.Built.Format(time.RFC3339), c.Meta.BzImage)
+		}
+		return nil
+	default:
+		return fmt.Errorf("usage: microvm kernel build|status")
+	}
+}
+
+func cmdImage(args []string) error {
+	if len(args) == 0 {
+		return fmt.Errorf("usage: microvm image build|show")
+	}
+	logf := func(format string, a ...any) { fmt.Printf(format+"\n", a...) }
+	switch args[0] {
+	case "build":
+		fs := flag.NewFlagSet("image build", flag.ContinueOnError)
+		from := fs.String("from", "", "OCI base image tag (same as --base)")
+		base := fs.String("base", "", "OCI base image tag")
+		vpn := fs.String("vpn", "none", "none|wg|tailscale")
+		user := fs.String("user", "guest", "guest user name")
+		pull := fs.Bool("pull", false, "re-pull the base image")
+		var keyFiles keyList
+		fs.Var(&keyFiles, "key", "public key file to inject (repeatable)")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		b := *from
+		if b == "" {
+			b = *base
+		}
+		if b == "" {
+			b = config.DefaultBase
+			logf("no --from/--base given, using default %s", b)
+		}
+		var keys []string
+		for _, kf := range keyFiles {
+			data, err := os.ReadFile(kf)
+			if err != nil {
+				return fmt.Errorf("reading key %s: %w", kf, err)
+			}
+			keys = append(keys, strings.TrimSpace(string(data)))
+		}
+		built, err := image.Ensure(image.Spec{
+			Base: b, VPN: *vpn, SSHUser: *user, SSHKeys: keys, Pull: *pull, Logf: logf,
+		})
+		if err != nil {
+			return err
+		}
+		fmt.Printf("image ready:\n  rootfs tar: %s\n  disk:       %s\n  init mode:  %s\n",
+			built.RootfsTar, built.DiskImg, built.InitMode)
+		return nil
+	case "show":
+		root := filepath.Join(config.CacheDir(), "images")
+		entries, err := os.ReadDir(root)
+		if err != nil || len(entries) == 0 {
+			fmt.Println("cached images: (none) — build with `microvm image build`")
+			return nil
+		}
+		for _, e := range entries {
+			metaPath := filepath.Join(root, e.Name(), "meta.json")
+			b, err := os.ReadFile(metaPath)
+			if err != nil {
+				continue
+			}
+			var built image.Built
+			if json.Unmarshal(b, &built) != nil {
+				continue
+			}
+			fmt.Printf("  %s init=%s\n    tar:  %s\n    disk: %s\n", e.Name(), built.InitMode, built.RootfsTar, built.DiskImg)
+		}
+		return nil
+	default:
+		return fmt.Errorf("usage: microvm image build|show")
+	}
+}
+
+type keyList []string
+
+func (k *keyList) String() string     { return strings.Join(*k, ",") }
+func (k *keyList) Set(v string) error { *k = append(*k, v); return nil }
 
 func or(s, def string) string {
 	if s == "" {

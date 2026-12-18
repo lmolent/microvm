@@ -1,0 +1,67 @@
+#!/bin/busybox sh
+# microvm busybox init: mounts, 9p workspace + bootstrap keys, sshd, VPN, getty.
+# Used when init=busybox (kernel cmdline: init=/init).
+
+exec >/dev/console 2>&1
+
+mount -t proc     proc /proc     2>/dev/null
+mount -t sysfs    sys  /sys      2>/dev/null
+mount -t devtmpfs dev  /dev      2>/dev/null
+mkdir -p /dev/pts /run /tmp /var /workspace
+mount -t devpts devpts /dev/pts  2>/dev/null
+mount -t tmpfs  tmpfs /run       2>/dev/null
+mount -t tmpfs  tmpfs /tmp       2>/dev/null
+
+echo microvm >/proc/sys/kernel/hostname 2>/dev/null
+
+[ -f /etc/microvm/user ] && GUEST=$(cat /etc/microvm/user) || GUEST=guest
+
+# --- shared workspace (RW 9p) ---
+if busybox mount -t 9p -o trans=virtio,version=9p2000.L,rw hostshare /workspace 2>/dev/null; then
+  echo "[init] /workspace mounted RW (9p)"
+else
+  echo "[init] WARNING: 9p workspace mount failed (no shared dir configured?)"
+fi
+
+# --- runtime ssh key bootstrap (RO 9p, optional) ---
+if busybox mount -t 9p -o trans=virtio,version=9p2000.L,ro hostbootstrap /bootstrap 2>/dev/null; then
+  if ls /bootstrap/*.pub >/dev/null 2>&1; then
+    SSHD="/home/$GUEST/.ssh"
+    mkdir -p "$SSHD"
+    for k in /bootstrap/*.pub; do
+      grep -qxF "$(cat "$k")" "$SSHD/authorized_keys" 2>/dev/null || \
+        echo "$(cat "$k")" >>"$SSHD/authorized_keys"
+    done
+    chmod 700 "$SSHD"; chmod 600 "$SSHD/authorized_keys"
+    echo "[init] bootstrap ssh keys installed"
+  fi
+fi
+
+# --- sshd ---
+if command -v ssh-keygen >/dev/null 2>&1; then
+  ssh-keygen -A >/dev/null 2>&1
+fi
+if [ -x /usr/sbin/sshd ]; then
+  if /usr/sbin/sshd 2>/dev/null; then
+    echo "[init] sshd started (user: $GUEST)"
+  else
+    echo "[init] WARNING: sshd failed to start"
+  fi
+else
+  echo "[init] WARNING: /usr/sbin/sshd not found"
+fi
+
+# --- VPN autostart ---
+if [ -x /usr/local/sbin/microvm-net-start ]; then
+  /usr/local/sbin/microvm-net-start >/dev/console 2>&1 &
+fi
+
+# --- serial console ---
+busybox getty ttyS0 linux >/dev/console 2>&1 &
+
+echo "MICROVM_READY init=busybox user=$GUEST"
+
+# keep init alive
+while :; do
+  busybox sleep 3600
+done

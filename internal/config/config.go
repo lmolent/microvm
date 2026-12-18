@@ -53,8 +53,8 @@ type Spec struct {
 
 // SSHSpec configures ssh access to the VM.
 type SSHSpec struct {
-	User string `yaml:"user"`
-	Port Port   `yaml:"port"` // 0 = auto (assigned from pool at start)
+	User string   `yaml:"user"`
+	Port Port     `yaml:"port"` // 0 = auto (assigned from pool at start)
 	Keys []string `yaml:"keys"`
 }
 
@@ -206,9 +206,26 @@ func ParseSize(s string) (int64, error) {
 type File struct {
 	Path     string
 	Version  int
+	Kernel   *KernelPolicy `yaml:"kernel"`
 	Defaults Spec
 	VMs      map[string]Spec
 	Warnings []string
+}
+
+// KernelPolicy controls what happens when the guest kernel is missing.
+type KernelPolicy struct {
+	Autobuild string `yaml:"autobuild"` // prompt (default) | always | never
+}
+
+func (k *KernelPolicy) Validate() error {
+	if k == nil {
+		return nil
+	}
+	switch k.Autobuild {
+	case "", "prompt", "always", "never":
+		return nil
+	}
+	return fmt.Errorf("kernel.autobuild must be prompt, always or never (got %q)", k.Autobuild)
 }
 
 // Loaded is the merge result for all known VMs.
@@ -315,7 +332,7 @@ func unknownKeys(data []byte) []string {
 		return nil
 	}
 	var out []string
-	topKnown := map[string]bool{"version": true, "defaults": true, "vms": true}
+	topKnown := map[string]bool{"version": true, "defaults": true, "vms": true, "kernel": true}
 	specKnown := specKeys()
 	sshKnown := map[string]bool{"user": true, "port": true, "keys": true}
 	kernKnown := map[string]bool{"version": true, "config": true}
@@ -343,6 +360,9 @@ func unknownKeys(data []byte) []string {
 	check(top, topKnown, "")
 	if d := value(top, "defaults"); d != nil {
 		check(d, specKnown, "defaults.")
+	}
+	if k := value(top, "kernel"); k != nil {
+		check(k, map[string]bool{"autobuild": true}, "kernel.")
 	}
 	if vms := value(top, "vms"); vms != nil && vms.Kind == yaml.MappingNode {
 		for i := 0; i+1 < len(vms.Content); i += 2 {
