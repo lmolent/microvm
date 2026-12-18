@@ -215,6 +215,7 @@ func (e *Engine) Start(name string, opt StartOptions) (*State, error) {
 	}
 
 	launch := qemu.Launch{
+		Name:       "microvm-" + name,
 		Kernel:     kernelPath,
 		Append:     appendCmd,
 		Machine:    vm.Machine,
