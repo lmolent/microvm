@@ -55,14 +55,23 @@ func BuildArgs(l Launch) ([]string, error) {
 		cpu = "host"
 	}
 
-	// memory backend: sized for the ceiling so both ballooning and virtio-mem
-	// can hand memory to the guest without hotplug of the backend itself
-	backend := l.MaxMem
-	if backend <= 0 {
-		backend = l.Mem
+	// Memory model:
+	//  - balloon mode (default): guest boots with exactly l.Mem from a memfd
+	//    backend sized to match (QEMU requires the machine backend == -m).
+	//    virtio-balloon + free-page reporting steer memory pressure via QMP.
+	//  - virtio-mem mode: fixed 256M main RAM plus a virtio-mem device backed
+	//    by up to l.MaxMem; the guest sees ~l.Mem at boot (main + requested)
+	//    and can grow/shrink towards l.MaxMem from inside the guest.
+	const baseRAM = int64(256 * 1024 * 1024)
+	if l.MaxMem > 0 && l.Mem > l.MaxMem {
+		return nil, fmt.Errorf("mem (%d) greater than max_mem (%d)", l.Mem, l.MaxMem)
 	}
-	if l.Mem > backend {
-		return nil, fmt.Errorf("mem (%d) greater than max_mem (%d)", l.Mem, backend)
+	mainRAM := l.Mem
+	vmemTotal, vmemRequested := int64(0), int64(0)
+	if l.MemMode == "virtio-mem" {
+		mainRAM = baseRAM
+		vmemTotal = align2M(max64(l.MaxMem-baseRAM, 0))
+		vmemRequested = min64(align2M(max64(l.Mem-baseRAM, 0)), vmemTotal)
 	}
 
 	args := []string{"-name", "microvm"}
@@ -77,8 +86,8 @@ func BuildArgs(l Launch) ([]string, error) {
 	}
 	args = append(args,
 		"-smp", strconv.Itoa(max(1, l.CPUs)),
-		"-m", fmt.Sprintf("%d", l.Mem),
-		"-object", fmt.Sprintf("memory-backend-memfd,id=mem0,size=%d", backend),
+		"-m", fmt.Sprintf("%d", mainRAM),
+		"-object", fmt.Sprintf("memory-backend-memfd,id=mem0,size=%d", mainRAM),
 	)
 	args = append(args, "-kernel", l.Kernel)
 	if l.Append != "" {
@@ -113,15 +122,14 @@ func BuildArgs(l Launch) ([]string, error) {
 			"-device", dev("virtio-9p-device", "virtio-9p-pci")+fmt.Sprintf(",fsdev=%s,mount_tag=%s", id, s.Tag))
 	}
 
-	// memory
+	// memory devices
 	switch l.MemMode {
 	case "virtio-mem":
-		unplugged := backend - l.Mem
-		if unplugged < 0 {
-			unplugged = 0
-		}
-		args = append(args, "-device", dev("virtio-mem", "virtio-mem-pci")+
-			fmt.Sprintf(",memdev=mem0,unplugged-size=%d", unplugged))
+		args = append(args,
+			"-object", fmt.Sprintf("memory-backend-memfd,id=vmem,size=%d", vmemTotal),
+			"-device", dev("virtio-mem", "virtio-mem-pci")+fmt.Sprintf(
+				",memdev=vmem,requested-size=%d", vmemRequested),
+		)
 	default: // balloon
 		args = append(args, "-device", dev("virtio-balloon-device", "virtio-balloon-pci")+",free-page-reporting=on")
 	}
@@ -136,7 +144,7 @@ func BuildArgs(l Launch) ([]string, error) {
 			cds = append(cds, "id=ser0", "path="+l.SerialSock, "server=on", "wait=off")
 		}
 		if l.SerialLog != "" {
-			cds = append(cds, "logfile="+l.SerialLog, "logfile-append")
+			cds = append(cds, "logfile="+l.SerialLog, "logappend=on")
 		}
 		// a single chardev can do both socket + logfile
 		args = append(args, "-chardev", strings.Join(cds, ","), "-serial", "chardev:ser0")
@@ -169,6 +177,26 @@ func max(a, b int) int {
 		return a
 	}
 	return b
+}
+
+func max64(a, b int64) int64 {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+func min64(a, b int64) int64 {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+// align2M rounds down to a multiple of 2 MiB (virtio-mem block granularity).
+func align2M(n int64) int64 {
+	const m = 2 * 1024 * 1024
+	return n - n%m
 }
 
 // SupportedMachine reports whether this QEMU build has the given machine type.

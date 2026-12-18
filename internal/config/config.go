@@ -47,6 +47,7 @@ type Spec struct {
 	Init     *string        `yaml:"init"`
 	Kernel   *KernelSpec    `yaml:"kernel"`
 	Machine  *string        `yaml:"machine"`
+	MemMode  *string        `yaml:"memory_mode"` // balloon | virtio-mem
 	Restart  *string        `yaml:"restart"`
 	Extra    map[string]any `yaml:"-"` // captured unknown keys (warnings)
 }
@@ -251,6 +252,7 @@ type VM struct {
 	Init     string // auto|busybox|systemd|/path
 	Kernel   KernelSpec
 	Machine  string
+	MemMode  string // balloon | virtio-mem
 	Restart  string // "" (never)|on-failure
 	Source   string // human provenance of the merged fields
 }
@@ -391,7 +393,7 @@ func specKeys() map[string]bool {
 	return map[string]bool{
 		"base": true, "image": true, "cpus": true, "mem": true, "max_mem": true,
 		"shared": true, "forwards": true, "ssh": true, "vpn": true, "init": true,
-		"kernel": true, "machine": true, "restart": true,
+		"kernel": true, "machine": true, "memory_mode": true, "restart": true,
 	}
 }
 
@@ -506,6 +508,7 @@ func (l *Loaded) Merge(name string) (*VM, error) {
 		Init:     *spec.Init,
 		Kernel:   KernelSpec{},
 		Machine:  DefaultMachine,
+		MemMode:  "balloon",
 		Restart:  "",
 		Source:   strings.Join(srcs, " + "),
 	}
@@ -521,6 +524,9 @@ func (l *Loaded) Merge(name string) (*VM, error) {
 	}
 	if spec.Machine != nil {
 		vm.Machine = *spec.Machine
+	}
+	if spec.MemMode != nil {
+		vm.MemMode = *spec.MemMode
 	}
 	if spec.Restart != nil {
 		vm.Restart = *spec.Restart
@@ -581,6 +587,9 @@ func mergeSpec(dst *Spec, src Spec) {
 	if src.Machine != nil {
 		dst.Machine = src.Machine
 	}
+	if src.MemMode != nil {
+		dst.MemMode = src.MemMode
+	}
 	if src.Restart != nil {
 		dst.Restart = src.Restart
 	}
@@ -606,6 +615,13 @@ func validate(name string, s *Spec) error {
 		case "microvm", "q35":
 		default:
 			return fmt.Errorf("VM %q: machine must be microvm or q35", name)
+		}
+	}
+	if s.MemMode != nil {
+		switch *s.MemMode {
+		case "balloon", "virtio-mem":
+		default:
+			return fmt.Errorf("VM %q: memory_mode must be balloon or virtio-mem", name)
 		}
 	}
 	return nil

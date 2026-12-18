@@ -221,7 +221,7 @@ func (e *Engine) Start(name string, opt StartOptions) (*State, error) {
 		CPUs:       vm.CPUs,
 		Mem:        vm.Mem,
 		MaxMem:     vm.MaxMem,
-		MemMode:    "balloon",
+		MemMode:    vm.MemMode,
 		Disk:       built.DiskImg,
 		Forwards:   forwards,
 		Shares:     shares,
