@@ -432,6 +432,19 @@ func configure(srcDir, content string, logf func(string, ...any)) error {
 		if out, err := runIn(srcDir, "olddefconfig"); err != nil {
 			return fmt.Errorf("make olddefconfig: %v\n%s", err, out)
 		}
+		// verify =y symbols actually landed in .config (deps may downgrade)
+		if b, rerr := os.ReadFile(cfg); rerr == nil {
+			var missing []string
+			for _, line := range syms {
+				if strings.HasSuffix(line, "=y") && !strings.Contains(string(b), line+"\n") {
+					missing = append(missing, line)
+				}
+			}
+			if len(missing) > 0 {
+				logf("warning: %d fragment symbol(s) not applied (unmet deps?): %s",
+					len(missing), strings.Join(missing, " "))
+			}
+		}
 		os.WriteFile(stamp, sumHash[:], 0o644) //nolint:errcheck
 	}
 	return nil
