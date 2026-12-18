@@ -1,0 +1,507 @@
+// Package vm implements the VM lifecycle: start, stop, status, listing.
+package vm
+
+import (
+	"encoding/json"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"microvm/internal/config"
+	"microvm/internal/image"
+	"microvm/internal/kernel"
+	"microvm/internal/qemu"
+)
+
+// State is the persisted runtime state of a running (or last run) VM.
+type State struct {
+	Name      string    `json:"name"`
+	PID       int       `json:"pid"`
+	StartedAt time.Time `json:"started_at"`
+	SSHPort   int       `json:"ssh_port"`
+	QMPPath   string    `json:"qmp_path"`
+	SerialLog string    `json:"serial_log"`
+	InitMode  string    `json:"init_mode"`
+	Kernel    string    `json:"kernel_version"`
+	MemMode   string    `json:"mem_mode"`
+	SSHUser   string    `json:"ssh_user"`
+	SSHBinds  []string  `json:"-"`
+}
+
+// Engine ties configs to build/run machinery.
+type Engine struct {
+	Loaded *config.Loaded
+	Logf   func(string, ...any)
+}
+
+// StatePath returns the persisted state file for a VM.
+func StatePath(name string) string {
+	return filepath.Join(config.VMStateDir(name), "state.json")
+}
+
+// LoadState reads the VM state (nil when absent).
+func LoadState(name string) *State {
+	b, err := os.ReadFile(StatePath(name))
+	if err != nil {
+		return nil
+	}
+	var s State
+	if json.Unmarshal(b, &s) != nil {
+		return nil
+	}
+	return &s
+}
+
+func saveState(s *State) error {
+	dir := config.VMStateDir(s.Name)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	b, _ := json.MarshalIndent(s, "", "  ")
+	return os.WriteFile(StatePath(s.Name), b, 0o644)
+}
+
+// Running reports whether the VM's qemu process is alive.
+func (s *State) Running() bool {
+	if s == nil || s.PID == 0 {
+		return false
+	}
+	p, err := os.FindProcess(s.PID)
+	if err != nil {
+		return false
+	}
+	return p.Signal(syscall.Signal(0)) == nil
+}
+
+// StartOptions tune a start.
+type StartOptions struct {
+	Pull         bool   // re-pull base image
+	RebuildImage bool   // force image rebuild
+	Time         bool   // print boot timing
+	KernelPolicy string // override autobuild policy (prompt|always|never)
+}
+
+// Start boots (or rebuilds+boots) a named VM.
+func (e *Engine) Start(name string, opt StartOptions) (*State, error) {
+	logf := e.Logf
+	vm, err := e.Loaded.Merge(name)
+	if err != nil {
+		return nil, err
+	}
+	if st := LoadState(name); st.Running() {
+		return nil, fmt.Errorf("VM %q already running (pid %d) — stop it first or use another name", name, st.PID)
+	}
+	// kernel
+	policy := opt.KernelPolicy
+	if policy == "" {
+		policy = "prompt"
+		if f := e.Loaded.Global; f != nil && f.Kernel != nil && f.Kernel.Autobuild != "" {
+			policy = f.Kernel.Autobuild
+		}
+		if f := e.Loaded.Project; f != nil && f.Kernel != nil && f.Kernel.Autobuild != "" {
+			policy = f.Kernel.Autobuild
+		}
+	}
+	extraFrag := ""
+	if vm.Kernel.Config != "" {
+		p, err := resolveRelativeToConfigs(vm.Kernel.Config, e.Loaded)
+		if err != nil {
+			return nil, err
+		}
+		extraFrag = p
+	}
+	interactive := isTerminal(os.Stdin)
+	t0 := time.Now()
+	kernelPath, err := kernel.Ensure(vm.Kernel.Version, extraFrag, policy, interactive, logf)
+	if err != nil {
+		return nil, err
+	}
+
+	// image
+	keys, err := sshKeyContents(vm.SSH.Keys)
+	if err != nil {
+		return nil, err
+	}
+	spec := image.Spec{
+		Base:       vm.Base,
+		Prebuilt:   vm.Image,
+		VPN:        vm.VPN,
+		SSHUser:    vm.SSH.User,
+		SSHKeys:    keys,
+		Pull:       opt.Pull,
+		ForceBuild: opt.RebuildImage,
+		Logf:       logf,
+	}
+	built, err := image.Ensure(spec)
+	if err != nil {
+		return nil, err
+	}
+
+	// init mode resolution
+	initMode, kernelInit := resolveInit(vm.Init, built.InitMode)
+
+	// state dir + bootstrap keys
+	stateDir := config.VMStateDir(name)
+	if err := os.MkdirAll(stateDir, 0o755); err != nil {
+		return nil, err
+	}
+	qmpPath := filepath.Join(stateDir, "qmp.sock")
+	os.Remove(qmpPath)
+	serialLog := filepath.Join(stateDir, "serial.log")
+	// fresh serial log
+	os.WriteFile(serialLog, nil, 0o644) //nolint:errcheck
+
+	sshPort := int(vm.SSH.Port)
+	var forwards []config.Forward
+	usedPorts := map[int]bool{}
+	for _, f := range vm.Forwards {
+		if f.Host == sshPort && sshPort != 0 {
+			usedPorts[sshPort] = true
+		}
+		if f.Host < 1024 || f.Host > 65535 {
+			return nil, fmt.Errorf("VM %q: forward host port %d out of range", name, f.Host)
+		}
+		usedPorts[f.Host] = true
+	}
+	if sshPort != 0 {
+		if !portFree(sshPort) {
+			return nil, fmt.Errorf("VM %q: ssh port %d already in use on host", name, sshPort)
+		}
+		forwards = append(forwards, config.Forward{Host: sshPort, Guest: 22, Proto: "tcp"})
+	} else {
+		p, err := allocPort(2200, usedPorts)
+		if err != nil {
+			return nil, err
+		}
+		sshPort = p
+		forwards = append(forwards, config.Forward{Host: p, Guest: 22, Proto: "tcp"})
+	}
+
+	// shares
+	var shares []qemu.Share
+	if vm.Shared != "" {
+		if fi, err := os.Stat(vm.Shared); err != nil || !fi.IsDir() {
+			if err := os.MkdirAll(vm.Shared, 0o755); err != nil {
+				return nil, fmt.Errorf("shared dir %s: %w", vm.Shared, err)
+			}
+		}
+		shares = append(shares, qemu.Share{HostPath: vm.Shared, Tag: "hostshare"})
+	}
+	bootDir := config.BootstrapDir(name)
+	if hasPubKeys(bootDir) || len(keys) > 0 {
+		// refresh bootstrap keys
+		os.RemoveAll(bootDir)
+		if err := os.MkdirAll(bootDir, 0o755); err != nil {
+			return nil, err
+		}
+		for i, k := range keys {
+			os.WriteFile(filepath.Join(bootDir, fmt.Sprintf("key%d.pub", i)), []byte(k+"\n"), 0o644) //nolint:errcheck
+		}
+		shares = append(shares, qemu.Share{HostPath: bootDir, Tag: "hostbootstrap"})
+	}
+
+	// kernel cmdline
+	appendCmd := "console=ttyS0 rw root=/dev/vda panic=-1"
+	if kernelInit != "" {
+		appendCmd += " " + kernelInit
+	}
+	if initMode == "systemd" {
+		appendCmd += " systemd.unit=multi-user.target"
+	}
+
+	launch := qemu.Launch{
+		Kernel:     kernelPath,
+		Append:     appendCmd,
+		Machine:    vm.Machine,
+		CPUs:       vm.CPUs,
+		Mem:        vm.Mem,
+		MaxMem:     vm.MaxMem,
+		MemMode:    "balloon",
+		Disk:       built.DiskImg,
+		Forwards:   forwards,
+		Shares:     shares,
+		SerialLog:  serialLog,
+		SerialSock: filepath.Join(stateDir, "serial.sock"),
+		QMPPath:    qmpPath,
+	}
+	if launch.SerialSock != "" {
+		os.Remove(launch.SerialSock)
+	}
+	if err := qemu.Run(launch); err != nil {
+		return nil, e.diagFailure(launch, err)
+	}
+
+	st := &State{
+		Name:      name,
+		PID:       -1, // daemonized qemu pid discovered below via pgrep
+		StartedAt: time.Now(),
+		SSHPort:   sshPort,
+		QMPPath:   qmpPath,
+		SerialLog: serialLog,
+		InitMode:  initMode,
+		Kernel:    vm.Kernel.Version,
+		MemMode:   launch.MemMode,
+		SSHUser:   vm.SSH.User,
+	}
+	if err := saveState(st); err != nil {
+		return nil, err
+	}
+
+	// wait for QMP + record real pid
+	ready := make(chan error, 1)
+	go func() {
+		stm, err := qemu.WaitReady(qmpPath, 30*time.Second)
+		if err == nil {
+			if run, _ := stm["running"].(bool); !run {
+				err = fmt.Errorf("VM reported not running after boot")
+			}
+		}
+		ready <- err
+	}()
+	select {
+	case err := <-ready:
+		if err != nil {
+			// maybe qemu died: diagnose
+			return nil, e.diagFailure(launch, err)
+		}
+	case <-time.After(35 * time.Second):
+		return nil, e.diagFailure(launch, fmt.Errorf("timeout waiting for QEMU"))
+	}
+	st.PID = findQEMUPID(qmpPath)
+	saveState(st) //nolint:errcheck
+
+	if opt.Time {
+		logf("boot: QMP ready in %v", time.Since(t0).Round(time.Millisecond))
+	}
+	return st, nil
+}
+
+// Stop powers the VM down (graceful, then signals, then kill).
+func (e *Engine) Stop(name string) error {
+	st := LoadState(name)
+	if st == nil {
+		return fmt.Errorf("VM %q: no such VM (unknown or never started)", name)
+	}
+	if !st.Running() {
+		cleanup(st)
+		return fmt.Errorf("VM %q: not running (cleaned up state)", name)
+	}
+	if err := qemu.Powerdown(st.QMPPath); err != nil {
+		e.Logf("QMP powerdown failed (%v) — signaling", err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if !st.Running() {
+			cleanup(st)
+			return nil
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	p, _ := os.FindProcess(st.PID)
+	p.Signal(syscall.SIGTERM)
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if !st.Running() {
+			cleanup(st)
+			return nil
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	p.Signal(syscall.SIGKILL)
+	time.Sleep(500 * time.Millisecond)
+	cleanup(st)
+	if st.Running() {
+		return fmt.Errorf("VM %q could not be stopped (pid %d)", name, st.PID)
+	}
+	return nil
+}
+
+func cleanup(st *State) {
+	os.Remove(st.QMPPath)
+	os.Remove(filepath.Join(config.VMStateDir(st.Name), "serial.sock"))
+	os.Remove(StatePath(st.Name))
+}
+
+// Status prints/handles status of one VM.
+func (e *Engine) Status(name string) (*State, map[string]any, error) {
+	st := LoadState(name)
+	if st == nil {
+		return nil, nil, fmt.Errorf("VM %q: no such VM (unknown or never started)", name)
+	}
+	qmp := map[string]any{}
+	if st.Running() {
+		if c, err := qemu.Dial(st.QMPPath, 2*time.Second); err == nil {
+			if s, err := c.Call("query-status", nil); err == nil {
+				qmp["status"] = s
+			}
+			if b, err := c.Call("query-balloon", nil); err == nil {
+				qmp["balloon"] = b
+			}
+			c.Close()
+		}
+	}
+	return st, qmp, nil
+}
+
+// ResolveInit maps the configured init mode + detected image mode to
+// (effective mode, kernel init= parameter).
+func ResolveInit(desired, detected string) (string, string) {
+	switch desired {
+	case "", "auto":
+		if detected == "systemd" {
+			return "systemd", ""
+		}
+		return "busybox", "init=/init"
+	case "busybox":
+		return "busybox", "init=/init"
+	case "systemd":
+		return "systemd", ""
+	default: // absolute path or other
+		return "custom", "init=" + desired
+	}
+}
+
+func resolveInit(desired, detected string) (string, string) { return ResolveInit(desired, detected) }
+
+// diagFailure prints helpful info when launch fails.
+func (e *Engine) diagFailure(l qemu.Launch, cause error) error {
+	msg := fmt.Sprintf("VM failed to start: %v", cause)
+	if b, err := os.ReadFile(l.SerialLog); err == nil && len(b) > 0 {
+		s := string(b)
+		if idx := strings.LastIndex(s, "Kernel panic"); idx >= 0 {
+			msg += "\n--- guest kernel panic (tail of serial log) ---\n" + tail(s, 1200)
+		} else if len(s) < 4000 {
+			msg += "\n--- serial log ---\n" + s
+		} else {
+			msg += "\n--- serial log (tail) ---\n" + tail(s, 1200)
+		}
+	} else {
+		msg += "\n(no serial output; check kernel/image builds)"
+	}
+	return fmt.Errorf("%s", msg)
+}
+
+func tail(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[len(s)-n:]
+}
+
+// allocPort finds a free TCP port from start upwards.
+func allocPort(start int, used map[int]bool) (int, error) {
+	for p := start; p < start+200; p++ {
+		if used[p] {
+			continue
+		}
+		if portFree(p) {
+			return p, nil
+		}
+	}
+	return 0, fmt.Errorf("no free port in range %d-%d", start, start+200)
+}
+
+func portFree(p int) bool {
+	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", p))
+	if err != nil {
+		return false
+	}
+	ln.Close()
+	return true
+}
+
+// findQEMUPID locates the qemu pid owning the qmp socket via /proc scan
+// (QEMU was daemonized, so we don't have its pid directly).
+func findQEMUPID(qmpPath string) int {
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return 0
+	}
+	for _, ent := range entries {
+		pid, err := strconv.Atoi(ent.Name())
+		if err != nil {
+			continue
+		}
+		cmdline, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+		if err != nil || !strings.Contains(string(cmdline), "qemu-system") {
+			continue
+		}
+		// match by open socket fd link
+		fds, err := os.ReadDir(fmt.Sprintf("/proc/%d/fd", pid))
+		if err != nil {
+			continue
+		}
+		for _, fd := range fds {
+			link, err := os.Readlink(filepath.Join(fmt.Sprintf("/proc/%d/fd", pid), fd.Name()))
+			if err == nil && strings.Contains(link, filepath.Clean(qmpPath)) {
+				return pid
+			}
+		}
+		// fallback: unique qemu started within the last minute and only one
+		// running microvm wrapper — accept first candidate with our -name
+		if strings.Contains(string(cmdline), "-name microvm") {
+			return pid
+		}
+	}
+	return 0
+}
+
+// resolveRelativeToConfigs finds a file relative to config locations.
+func resolveRelativeToConfigs(path string, l *config.Loaded) (string, error) {
+	if filepath.IsAbs(path) {
+		if _, err := os.Stat(path); err != nil {
+			return "", fmt.Errorf("fragment %s not found", path)
+		}
+		return path, nil
+	}
+	cands := []string{path}
+	if l.Project != nil {
+		cands = append(cands, filepath.Join(filepath.Dir(l.Project.Path), path))
+	}
+	if l.Global != nil {
+		cands = append(cands, filepath.Join(filepath.Dir(l.Global.Path), path))
+	}
+	for _, c := range cands {
+		if _, err := os.Stat(c); err == nil {
+			abs, _ := filepath.Abs(c)
+			return abs, nil
+		}
+	}
+	return "", fmt.Errorf("fragment %s not found (looked in cwd and config dirs)", path)
+}
+
+// sshKeyContents resolves key refs: paths to pubkeys or inline key strings.
+func sshKeyContents(keys []string) ([]string, error) {
+	var out []string
+	for _, k := range keys {
+		if strings.Contains(k, " ") && (strings.HasPrefix(k, "ssh-") || strings.HasPrefix(k, "ecdsa-") ||
+			strings.HasPrefix(k, "sk-")) {
+			out = append(out, k)
+			continue
+		}
+		b, err := os.ReadFile(k)
+		if err != nil {
+			return nil, fmt.Errorf("ssh key %s: %w", k, err)
+		}
+		out = append(out, strings.TrimSpace(string(b)))
+	}
+	return out, nil
+}
+
+func hasPubKeys(dir string) bool {
+	m, _ := filepath.Glob(filepath.Join(dir, "*.pub"))
+	return len(m) > 0
+}
+
+func isTerminal(f *os.File) bool {
+	stat, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	return (stat.Mode() & os.ModeCharDevice) != 0
+}

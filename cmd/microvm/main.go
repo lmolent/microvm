@@ -4,17 +4,27 @@
 package main
 
 import (
+	"bufio"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
+
+	"golang.org/x/term"
 
 	"microvm/internal/config"
 	"microvm/internal/image"
 	"microvm/internal/kernel"
+	"microvm/internal/qemu"
+	"microvm/internal/sshcfg"
+	"microvm/internal/vm"
 )
 
 const version = "0.1.0"
@@ -35,6 +45,24 @@ func main() {
 		err = cmdKernel(args)
 	case "image":
 		err = cmdImage(args)
+	case "start":
+		err = cmdStart(args)
+	case "stop":
+		err = cmdStop(args)
+	case "list":
+		err = cmdList(args)
+	case "status":
+		err = cmdStatus(args)
+	case "logs":
+		err = cmdLogs(args)
+	case "shell":
+		err = cmdShell(args)
+	case "balloon":
+		err = cmdBalloon(args)
+	case "ssh":
+		err = cmdSSH(args)
+	case "run":
+		err = cmdRun(args)
 	case "version", "--version":
 		fmt.Println("microvm", version)
 	case "help", "-h", "--help":
@@ -66,16 +94,20 @@ commands:
               [--user NAME] [--key PUBFILE]... [--pull]
                         build & cache the guest rootfs image
   image show            list cached images
+  start <vm> [--time] [--pull] [--rebuild-image] [--autobuild POLICY]
+                        boot a configured VM (builds kernel/image on demand)
+  stop <vm>             graceful shutdown (QMP → SIGTERM → SIGKILL)
+  list                  list configured VMs and their state
+  status <vm>           VM state, QMP info, ssh/console access info
+  logs <vm> [-n N]      tail the guest serial console (Ctrl-C to stop)
+  shell <vm>            attach the serial console (Ctrl-] to detach)
+  balloon <vm> <bytes>  set virtio-balloon size (QMP; bigger = guest gives memory)
+  balloon <vm> stats    show balloon statistics
+  ssh config-install    add Include ~/.config/microvm/ssh_config to ~/.ssh/config
+  ssh config-uninstall  remove it again
+  ssh <vm> [-- cmd..]   ssh into a running VM (or pass a command after --)
+  run [flags]           ad-hoc VM without config (see: microvm run --help)
   version               print version
-
-not implemented yet (in progress):
-  kernel build|status   build & cache the custom monolithic guest kernel
-  image build|show      build the guest rootfs image from --base via containers
-  start|stop|list|status|logs
-  balloon <value>       adjust guest memory while running (QMP)
-  shell                 attach to the guest serial console
-  ssh <vm> ...          ssh helpers (config-install/config-uninstall/refresh)
-  run                   ad-hoc VM from flags (no config needed)
 `)
 }
 
@@ -305,4 +337,517 @@ func or(s, def string) string {
 		return def
 	}
 	return s
+}
+
+func logf2(format string, a ...any) { fmt.Printf(format+"\n", a...) }
+
+func newEngine(showWarnings bool) (*vm.Engine, error) {
+	loaded, err := config.Load("")
+	if err != nil {
+		return nil, err
+	}
+	if showWarnings {
+		for _, f := range []*config.File{loaded.Global, loaded.Project} {
+			if f == nil {
+				continue
+			}
+			for _, w := range f.Warnings {
+				fmt.Fprintf(os.Stderr, "warning [%s]: %s\n", f.Path, w)
+			}
+		}
+	}
+	return &vm.Engine{Loaded: loaded, Logf: logf2}, nil
+}
+
+func requireVM(args []string) (string, error) {
+	if len(args) < 1 {
+		return "", fmt.Errorf("VM name required")
+	}
+	return args[0], nil
+}
+
+func cmdStart(args []string) error {
+	fs := flag.NewFlagSet("start", flag.ContinueOnError)
+	timeFlag := fs.Bool("time", false, "print boot timing")
+	pull := fs.Bool("pull", false, "re-pull the base image")
+	rebuild := fs.Bool("rebuild-image", false, "force rootfs image rebuild")
+	policy := fs.String("autobuild", "", "kernel autobuild policy: prompt|always|never")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	name, err := requireVM(fs.Args())
+	if err != nil {
+		return err
+	}
+	e, err := newEngine(true)
+	if err != nil {
+		return err
+	}
+	st, err := e.Start(name, vm.StartOptions{
+		Pull: *pull, RebuildImage: *rebuild, Time: *timeFlag, KernelPolicy: *policy,
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Printf(`started VM %q  (pid %d, init=%s, kernel mem mode=%s)
+  ssh:      microvm ssh %s            (or: ssh -p %d guest@127.0.0.1)
+  console:  microvm shell %s            (detach: Ctrl-])
+  logs:     microvm logs %s
+`, name, st.PID, st.InitMode, st.MemMode, name, st.SSHPort, name, name)
+	if v, err := e.Loaded.Merge(name); err == nil && v.Shared != "" {
+		fmt.Printf("  shared:   %s  <->  guest:/workspace\n", v.Shared)
+	}
+	return nil
+}
+
+func cmdStop(args []string) error {
+	name, err := requireVM(args)
+	if err != nil {
+		return err
+	}
+	e, err := newEngine(false)
+	if err != nil {
+		return err
+	}
+	if err := e.Stop(name); err != nil {
+		return err
+	}
+	fmt.Printf("VM %q stopped\n", name)
+	return nil
+}
+
+func cmdList(args []string) error {
+	e, err := newEngine(false)
+	if err != nil {
+		return err
+	}
+	names := e.Loaded.VMNames()
+	if len(names) == 0 {
+		fmt.Println("no VMs defined — create ./microvm.yaml with `microvm template init`")
+		return nil
+	}
+	for _, n := range names {
+		st := vm.LoadState(n)
+		run := "stopped"
+		if st.Running() {
+			run = fmt.Sprintf("running (pid %d)", st.PID)
+		}
+		src := "?"
+		if e.Loaded.Project != nil {
+			for nm := range e.Loaded.Project.VMs {
+				if nm == n {
+					src = "project"
+				}
+			}
+		}
+		if e.Loaded.Global != nil {
+			for nm := range e.Loaded.Global.VMs {
+				if nm == n && src == "?" {
+					src = "global"
+				}
+			}
+		}
+		f, _ := e.Loaded.Merge(n)
+		sshInfo := "-"
+		if st != nil && st.Running() {
+			sshInfo = fmt.Sprintf("vm-%s (port %d)", n, st.SSHPort)
+		}
+		fmt.Printf("%-16s %-8s %-18s ssh=%s shared=%s\n", n, run, src, sshInfo, or(f.Shared, "-"))
+	}
+	return nil
+}
+
+func cmdStatus(args []string) error {
+	name, err := requireVM(args)
+	if err != nil {
+		return err
+	}
+	e, err := newEngine(false)
+	if err != nil {
+		return err
+	}
+	st, qmp, err := e.Status(name)
+	if err != nil {
+		return err
+	}
+	v, _ := e.Loaded.Merge(name)
+	state := "stopped"
+	if st.Running() {
+		state = fmt.Sprintf("running (pid %d, up %v)", st.PID, time.Since(st.StartedAt).Round(time.Second))
+	}
+	fmt.Printf("VM %q: %s\n", name, state)
+	if v != nil {
+		fmt.Printf("  config:   base=%s cpus=%d mem=%d/%d vpn=%s init=%s\n",
+			or(v.Base, v.Image), v.CPUs, v.Mem, v.MaxMem, v.VPN, v.Init)
+		if v.Shared != "" {
+			fmt.Printf("  shared:   %s -> guest:/workspace\n", v.Shared)
+		}
+	}
+	if st.PID > 0 {
+		fmt.Printf("  pid:      %d\n  ssh:      %s@127.0.0.1 -p %d\n  serial:   %s\n  qmp:      %s\n",
+			st.PID, st.SSHUser, st.SSHPort, st.SerialLog, st.QMPPath)
+	}
+	for k, val := range qmp {
+		b, _ := json.Marshal(val)
+		fmt.Printf("  qmp.%s: %s\n", k, string(b))
+	}
+	return nil
+}
+
+func cmdLogs(args []string) error {
+	fs := flag.NewFlagSet("logs", flag.ContinueOnError)
+	n := fs.Int("n", 100, "lines to show from the end")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	name, err := requireVM(fs.Args())
+	if err != nil {
+		return err
+	}
+	st := vm.LoadState(name)
+	if st == nil || st.SerialLog == "" {
+		return fmt.Errorf("VM %q: no serial log (never started?)", name)
+	}
+	return followFile(st.SerialLog, *n)
+}
+
+// followFile tails a file and keeps following it.
+func followFile(path string, tailLines int) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	var lines []string
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 1024*1024), 1024*1024)
+	for sc.Scan() {
+		lines = append(lines, sc.Text())
+	}
+	start := 0
+	if len(lines) > tailLines {
+		start = len(lines) - tailLines
+	}
+	for _, l := range lines[start:] {
+		fmt.Println(l)
+	}
+	// follow
+	pos, _ := f.Seek(0, io.SeekEnd)
+	buf := bufio.NewReader(f)
+	fmt.Fprintln(os.Stderr, "--- following (Ctrl-C to stop) ---")
+	tick := time.NewTicker(300 * time.Millisecond)
+	defer tick.Stop()
+	for range tick.C {
+		st, err := f.Stat()
+		if err == nil && st.Size() < pos {
+			// truncated/rotated
+			f.Seek(0, io.SeekStart) //nolint:errcheck
+			pos = 0
+		}
+		for {
+			l, err := buf.ReadString('\n')
+			if len(l) > 0 {
+				fmt.Print(l)
+				pos += int64(len(l))
+			}
+			if err != nil {
+				break
+			}
+		}
+	}
+	return nil
+}
+
+func cmdShell(args []string) error {
+	fs := flag.NewFlagSet("shell", flag.ContinueOnError)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	name, err := requireVM(fs.Args())
+	if err != nil {
+		return err
+	}
+	st := vm.LoadState(name)
+	if st == nil {
+		return fmt.Errorf("VM %q: no such VM", name)
+	}
+	if !st.Running() {
+		return fmt.Errorf("VM %q is not running — start it first", name)
+	}
+	sock := filepath.Join(config.VMStateDir(name), "serial.sock")
+	return attachConsole(sock)
+}
+
+// attachConsole bridges stdin/stdout (raw) with the QEMU serial socket.
+// Ctrl-] detaches.
+func attachConsole(sock string) error {
+	conn, err := qemu.DialSerial(sock, 3*time.Second)
+	if err != nil {
+		return fmt.Errorf("serial attach failed: %w", err)
+	}
+	defer conn.Close()
+	fmt.Fprintln(os.Stderr, "--- attached to serial console (detach: Ctrl-]) ---")
+	fd := int(os.Stdin.Fd())
+	oldState, err := term.MakeRaw(fd)
+	if err != nil {
+		return fmt.Errorf("terminal raw mode: %w", err)
+	}
+	defer term.Restore(fd, oldState)
+
+	done := make(chan struct{}, 2)
+	go func() { // guest -> host
+		io.Copy(os.Stdout, conn) //nolint:errcheck
+		done <- struct{}{}
+	}()
+	go func() { // host -> guest (watch for Ctrl-] = 0x1d)
+		b := make([]byte, 1)
+		for {
+			n, err := os.Stdin.Read(b)
+			if n > 0 {
+				if b[0] == 0x1d {
+					conn.Close()
+					done <- struct{}{}
+					return
+				}
+				conn.Write(b[:n]) //nolint:errcheck
+			}
+			if err != nil {
+				done <- struct{}{}
+				return
+			}
+		}
+	}()
+	<-done
+	fmt.Fprintln(os.Stderr, "--- console detached ---")
+	return nil
+}
+
+func cmdBalloon(args []string) error {
+	if len(args) < 2 {
+		return fmt.Errorf("usage: microvm balloon <vm> <bytes|size> | stats")
+	}
+	name, rest := args[0], args[1:]
+	st := vm.LoadState(name)
+	if st == nil || !st.Running() {
+		return fmt.Errorf("VM %q is not running", name)
+	}
+	if rest[0] == "stats" {
+		s, err := qemu.BalloonStats(st.QMPPath)
+		if err != nil {
+			return err
+		}
+		b, _ := json.MarshalIndent(s, "  ", "  ")
+		fmt.Printf("balloon stats:\n  %s\n", b)
+		return nil
+	}
+	n, err := config.ParseSize(rest[0])
+	if err != nil {
+		// maybe raw bytes
+		if v, e2 := strconv.ParseInt(rest[0], 10, 64); e2 == nil {
+			n = v
+		} else {
+			return fmt.Errorf("invalid size %q", rest[0])
+		}
+	}
+	if err := qemu.Balloon(st.QMPPath, n); err != nil {
+		return err
+	}
+	fmt.Printf("balloon set to %d bytes (value > 0 means the guest gives up that much memory; the host pool keeps it reserved)\n", n)
+	return nil
+}
+
+func cmdSSH(args []string) error {
+	if len(args) == 0 {
+		return fmt.Errorf("usage: microvm ssh config-install|config-uninstall|<vm> [-- ssh-args]")
+	}
+	switch args[0] {
+	case "config-install":
+		e, err := newEngine(false)
+		if err != nil {
+			return err
+		}
+		return sshcfg.Install(e.Loaded)
+	case "config-uninstall":
+		return sshcfg.Uninstall()
+	case "refresh":
+		e, err := newEngine(false)
+		if err != nil {
+			return err
+		}
+		out, err := sshcfg.Generate(e.Loaded)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("regenerated %s\n", out)
+		return nil
+	case "key":
+		if len(args) < 3 || args[1] != "add" {
+			return fmt.Errorf("usage: microvm ssh key add <vm> <pubkey-file>")
+		}
+		name, kf := args[2], ""
+		if len(args) >= 4 {
+			kf = args[3]
+		}
+		if kf == "" {
+			return fmt.Errorf("key file required")
+		}
+		data, err := os.ReadFile(kf)
+		if err != nil {
+			return err
+		}
+		boot := config.BootstrapDir(name)
+		if err := os.MkdirAll(boot, 0o755); err != nil {
+			return err
+		}
+		dst := filepath.Join(boot, "cli-"+strconv.FormatInt(time.Now().Unix(), 10)+".pub")
+		if err := os.WriteFile(dst, data, 0o644); err != nil {
+			return err
+		}
+		fmt.Printf("key stored in %s — it will be injected on the next `microvm start %s`%s\n",
+			boot, name, liveHint(name))
+		return nil
+	}
+	// default: ssh into VM
+	e, err := newEngine(false)
+	if err != nil {
+		return err
+	}
+	name := args[0]
+	rest := args[1:]
+	conn, err := sshcfg.ResolveConn(e.Loaded, name)
+	if err != nil {
+		return err
+	}
+	sshArgs := []string{
+		"-p", strconv.Itoa(conn.Port),
+		"-o", "StrictHostKeyChecking=accept-new",
+		"-o", "UserKnownHostsFile=/dev/null",
+	}
+	for _, id := range conn.Identity {
+		sshArgs = append(sshArgs, "-i", id)
+	}
+	target := conn.User + "@" + conn.Host
+	restArgs := rest
+	if i := indexOf(rest, "--"); i >= 0 {
+		restArgs = rest[i+1:]
+	}
+	full := append([]string{}, sshArgs...)
+	if len(restArgs) > 0 {
+		full = append(full, target, strings.Join(restArgs, " "))
+	} else {
+		full = append(full, target)
+	}
+	cmd := exec.Command("ssh", full...)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	if err := cmd.Run(); err != nil {
+		var ee *exec.ExitError
+		if errors.As(err, &ee) && ee.ExitCode() != 0 {
+			os.Exit(ee.ExitCode())
+		}
+		return err
+	}
+	return nil
+}
+
+func liveHint(name string) string {
+	if st := vm.LoadState(name); st != nil && st.Running() {
+		return " (VM is running: the key applies after restart, or add it manually via `microvm ssh " + name + "`)"
+	}
+	return ""
+}
+
+func indexOf(sl []string, s string) int {
+	for i, v := range sl {
+		if v == s {
+			return i
+		}
+	}
+	return -1
+}
+
+func cmdRun(args []string) error {
+	fs := flag.NewFlagSet("run", flag.ContinueOnError)
+	name := fs.String("name", "adhoc", "VM name")
+	from := fs.String("from", config.DefaultBase, "base OCI image")
+	prebuilt := fs.String("image", "", "prebuilt rootfs image tag (skips base build)")
+	vpn := fs.String("vpn", "none", "none|wg|tailscale")
+	initMode := fs.String("init", "auto", "auto|busybox|systemd|/path")
+	cpus := fs.Int("cpus", 2, "vCPUs")
+	memS := fs.String("mem", "512M", "start memory")
+	maxMemS := fs.String("max-mem", "4G", "max memory")
+	shared := fs.String("shared", "", "host dir to mount RW at guest:/workspace")
+	sshKey := fs.String("ssh-key", "", "pubkey file for ssh access")
+	sshUser := fs.String("ssh-user", "guest", "guest user")
+	console := fs.Bool("console", false, "attach the serial console after boot (foreground)")
+	timeFlag := fs.Bool("time", false, "print boot timing")
+	pull := fs.Bool("pull", false, "re-pull base image")
+	rebuild := fs.Bool("rebuild-image", false, "force image rebuild")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	mem, err := config.ParseSize(*memS)
+	if err != nil {
+		return err
+	}
+	maxMem, err := config.ParseSize(*maxMemS)
+	if err != nil {
+		return err
+	}
+	var forwards []config.Forward
+	sshPort := 0
+	if *sshUser != "" && *shared != "" || true {
+		// allocate later via start pool; leave 0 = auto
+		_ = sshPort
+	}
+	m := int(mem)
+	mm := int(maxMem)
+	spec := config.Spec{
+		Base: *from, Image: *prebuilt, CPUs: cpus,
+		Mem: m2s(m), MaxMem: m2s(mm),
+		Shared: &(*shared), Forwards: forwards,
+		SSH: &config.SSHSpec{User: *sshUser},
+		VPN: vpn, Init: initMode,
+	}
+	if *sshKey != "" {
+		spec.SSH.Keys = []string{*sshKey}
+	}
+	e, err := newEngine(false)
+	if err != nil {
+		return err
+	}
+	// inject the ad-hoc definition (project layer, not persisted)
+	if e.Loaded.Project == nil {
+		e.Loaded.Project = &config.File{Path: "(ad-hoc run)", VMs: map[string]config.Spec{}}
+	}
+	e.Loaded.Project.VMs[*name] = spec
+	if old, ok := e.Loaded.Project.VMs["__orig__"]; ok {
+		_ = old
+	}
+	st, err := e.Start(*name, vm.StartOptions{
+		Pull: *pull, RebuildImage: *rebuild, Time: *timeFlag,
+	})
+	if err != nil {
+		return err
+	}
+	if len(spec.SSH.Keys) > 0 {
+		data, rerr := os.ReadFile(spec.SSH.Keys[0])
+		if rerr == nil {
+			e.Logf("ssh pubkey injected into image (and bootstrap for restarts)")
+			_ = data
+		}
+	}
+	fmt.Printf(`adhoc VM %q running (pid %d)
+  ssh:      ssh -p %d guest@127.0.0.1
+  stop:     microvm stop %s
+`, *name, st.PID, st.SSHPort, *name)
+	if *console {
+		sock := filepath.Join(config.VMStateDir(*name), "serial.sock")
+		return attachConsole(sock)
+	}
+	return nil
+}
+
+func m2s(v int) *config.Size {
+	s := config.Size(v)
+	return &s
 }

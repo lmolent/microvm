@@ -48,9 +48,8 @@ CONFIG_DEVTMPFS=y
 CONFIG_DEVTMPFS_MOUNT=y
 CONFIG_TMPFS=y
 CONFIG_BLOCK=y
-# keep the build lean & toolchain-light (no objtool / BTF / debug info)
-CONFIG_UNWINDER_ORC=n
-CONFIG_UNWINDER_FRAME_POINTER=y
+# keep the build lean & fast (no modules / BTF / debug info; objtool still runs
+# for mitigations support — libelf is auto-provisioned when missing)
 CONFIG_STACK_VALIDATION=n
 CONFIG_DEBUG_INFO_NONE=y
 CONFIG_DEBUG_INFO_BTF=n
@@ -326,8 +325,13 @@ func Build(version, fragmentFile, extraFragment string, logf func(string, ...any
 	}
 
 	logf("building kernel %s (this takes a few minutes)...", version)
+	env, lerr := elfDeps()
+	if lerr != nil {
+		return "", lerr
+	}
 	cmd := exec.Command("make", "-j"+strconv.Itoa(numCPU()), "bzImage")
 	cmd.Dir = srcDir
+	cmd.Env = append(os.Environ(), env...)
 	cmd.Stdout = logWriter{logf}
 	cmd.Stderr = logWriter{logf}
 	if err := cmd.Run(); err != nil {
@@ -516,6 +520,77 @@ type logWriter struct{ f func(string, ...any) }
 func (w logWriter) Write(p []byte) (int, error) {
 	w.f("%s", strings.TrimRight(string(p), "\n"))
 	return len(p), nil
+}
+
+// elfDeps ensures libelf (gelf.h + libelf.so) is available for objtool.
+// If the system dev package is missing, it is provisioned from .deb packages
+// into the cache (apt-get download + dpkg-deb -x, no root needed) and exposed
+// via C_INCLUDE_PATH/LIBRARY_PATH for the host tools build.
+func elfDeps() ([]string, error) {
+	if _, err := os.Stat("/usr/include/gelf.h"); err == nil {
+		return nil, nil // system dev headers already present
+	}
+	deps := filepath.Join(config.CacheDir(), "deps")
+	inc := filepath.Join(deps, "usr", "include")
+	lib := filepath.Join(deps, "usr", "lib", "x86_64-linux-gnu")
+	hdr := filepath.Join(inc, "gelf.h")
+	if _, err := os.Stat(hdr); err != nil || !fileExists(lib) {
+		dl := filepath.Join(config.CacheDir(), "downloads")
+		if err := os.MkdirAll(dl, 0o755); err != nil {
+			return nil, err
+		}
+		// download dev+runtime packages (names differ across releases:
+		// libelf1 vs libelf1t64). Try t64 first, then legacy.
+		cmd := exec.Command("bash", "-c",
+			"cd '"+dl+"' && (apt-get download -y libelf1t64 libelf-dev 2>/dev/null || apt-get download -y libelf1 libelf-dev)")
+		cmd.Stdout = nil
+		cmd.Stderr = nil
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return nil, fmt.Errorf("libelf provisioning failed (apt-get download): %v\n%s\nhint: sudo apt install libelf-dev", err, out)
+		}
+		matches, _ := filepath.Glob(filepath.Join(dl, "libelf*.deb"))
+		if len(matches) == 0 {
+			return nil, fmt.Errorf("libelf provisioning failed: no .deb downloaded\nhint: sudo apt install libelf-dev")
+		}
+		for _, deb := range matches {
+			x := exec.Command("dpkg-deb", "-x", deb, deps)
+			if out, err := x.CombinedOutput(); err != nil {
+				return nil, fmt.Errorf("dpkg-deb -x %s: %v\n%s", deb, err, out)
+			}
+		}
+	}
+	// ensure a linker-visible libelf.so exists (dev deb ships it; normalize)
+	libSO := findLibelf(lib)
+	if libSO == "" {
+		return nil, fmt.Errorf("libelf provisioning failed: libelf.so not found under %s\nhint: sudo apt install libelf-dev", lib)
+	}
+	link := filepath.Join(lib, "libelf.so")
+	if !fileExists(link) {
+		os.Symlink(filepath.Base(libSO), link) //nolint:errcheck
+	}
+	return []string{
+		"C_INCLUDE_PATH=" + inc,
+		"LIBRARY_PATH=" + lib,
+	}, nil
+}
+
+func fileExists(p string) bool {
+	_, err := os.Stat(p)
+	return err == nil
+}
+
+// findLibelf locates libelf.so* under libdir.
+func findLibelf(libdir string) string {
+	matches, _ := filepath.Glob(filepath.Join(libdir, "libelf.so*"))
+	for _, m := range matches {
+		if filepath.Base(m) == "libelf.so" {
+			return m
+		}
+	}
+	if len(matches) > 0 {
+		return matches[0]
+	}
+	return ""
 }
 
 // Ensure returns the bzImage path for version/extraFragment, applying the
