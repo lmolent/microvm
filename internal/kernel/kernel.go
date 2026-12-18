@@ -416,9 +416,10 @@ func configure(srcDir, content string, logf func(string, ...any)) error {
 		}
 		sort.Strings(syms)
 		for _, line := range syms {
-			name := strings.TrimSuffix(strings.TrimPrefix(line, "CONFIG_"), "=")
+			parts := strings.SplitN(line, "=", 2)
+			name := strings.TrimPrefix(parts[0], "CONFIG_")
 			flag := "--enable"
-			if strings.HasSuffix(line, "=n") {
+			if len(parts) == 2 && parts[1] == "n" {
 				flag = "--disable"
 			}
 			cmd := exec.Command(filepath.Join(srcDir, "scripts/config"), "--file", ".config", flag, name)

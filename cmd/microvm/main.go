@@ -200,8 +200,8 @@ func cmdCheck(args []string) error {
 		if fwds == "" {
 			fwds = "(none)"
 		}
-		fmt.Printf("  %-16s base=%s image=%s cpus=%d mem=%d/%d vpn=%s init=%s shared=%s forwards=%s\n",
-			n, vm.Base, or(vm.Image, "-"), vm.CPUs, vm.Mem, vm.MaxMem, vm.VPN, vm.Init, shared, fwds)
+		fmt.Printf("  %-16s base=%s image=%s cpus=%d mem=%s/%s vpn=%s init=%s shared=%s forwards=%s\n",
+			n, vm.Base, or(vm.Image, "-"), vm.CPUs, humanBytes(vm.Mem), humanBytes(vm.MaxMem), vm.VPN, vm.Init, shared, fwds)
 	}
 	return nil
 }
@@ -337,6 +337,25 @@ func or(s, def string) string {
 		return def
 	}
 	return s
+}
+
+// humanBytes formats a byte count readably (1G, 512M, 1024K...).
+func humanBytes(n int64) string {
+	const (
+		kib = 1024
+		mib = 1024 * kib
+		gib = 1024 * mib
+	)
+	switch {
+	case n >= gib && n%gib == 0:
+		return fmt.Sprintf("%dG", n/gib)
+	case n >= mib && n%mib == 0:
+		return fmt.Sprintf("%dM", n/mib)
+	case n >= kib && n%kib == 0:
+		return fmt.Sprintf("%dK", n/kib)
+	default:
+		return fmt.Sprintf("%dB", n)
+	}
 }
 
 func logf2(format string, a ...any) { fmt.Printf(format+"\n", a...) }
@@ -477,8 +496,8 @@ func cmdStatus(args []string) error {
 	}
 	fmt.Printf("VM %q: %s\n", name, state)
 	if v != nil {
-		fmt.Printf("  config:   base=%s cpus=%d mem=%d/%d vpn=%s init=%s\n",
-			or(v.Base, v.Image), v.CPUs, v.Mem, v.MaxMem, v.VPN, v.Init)
+		fmt.Printf("  config:   base=%s cpus=%d mem=%s/%s vpn=%s init=%s\n",
+			or(v.Base, v.Image), v.CPUs, humanBytes(v.Mem), humanBytes(v.MaxMem), v.VPN, v.Init)
 		if v.Shared != "" {
 			fmt.Printf("  shared:   %s -> guest:/workspace\n", v.Shared)
 		}
