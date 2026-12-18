@@ -19,6 +19,7 @@ type Share struct {
 
 // Launch describes a QEMU instance.
 type Launch struct {
+	Name         string // unique instance name ("microvm-<vm>"); shown as -name
 	Kernel       string // bzImage path
 	Append       string // kernel command line
 	CmdLine      string // alternate: pre-computed command line (unused when empty)
@@ -95,7 +96,11 @@ func BuildArgs(l Launch) ([]string, error) {
 		vmemRequested = min64(align2M(max64(l.Mem-baseRAM, 0)), vmemTotal)
 	}
 
-	args := []string{"-name", "microvm"}
+	instName := l.Name
+	if instName == "" {
+		instName = "microvm"
+	}
+	args := []string{"-name", instName}
 	if l.Machine == "q35" {
 		args = append(args, "-machine", "q35,memory-backend=mem0")
 	} else {

@@ -13,3 +13,6 @@
 # editors/OS noise
 *.swp
 .DS_Store
+
+# stray kernel config from CWD-relative scripts/config (bug)
+.config

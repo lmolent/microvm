@@ -272,7 +272,7 @@ func (e *Engine) Start(name string, opt StartOptions) (*State, error) {
 	case <-time.After(35 * time.Second):
 		return nil, e.diagFailure(launch, fmt.Errorf("timeout waiting for QEMU"))
 	}
-	st.PID = findQEMUPID(qmpPath)
+	st.PID = findQEMUPID("microvm-" + name)
 	saveState(st) //nolint:errcheck
 
 	if opt.Time {
@@ -415,9 +415,8 @@ func portFree(p int) bool {
 	return true
 }
 
-// findQEMUPID locates the qemu pid owning the qmp socket via /proc scan
-// (QEMU was daemonized, so we don't have its pid directly).
-func findQEMUPID(qmpPath string) int {
+// findQEMUPID locates the qemu pid for an instance via /proc cmdline scan.
+func findQEMUPID(instName string) int {
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
 		return 0
@@ -431,21 +430,10 @@ func findQEMUPID(qmpPath string) int {
 		if err != nil || !strings.Contains(string(cmdline), "qemu-system") {
 			continue
 		}
-		// match by open socket fd link
-		fds, err := os.ReadDir(fmt.Sprintf("/proc/%d/fd", pid))
-		if err != nil {
-			continue
-		}
-		for _, fd := range fds {
-			link, err := os.Readlink(filepath.Join(fmt.Sprintf("/proc/%d/fd", pid), fd.Name()))
-			if err == nil && strings.Contains(link, filepath.Clean(qmpPath)) {
+		for _, tok := range strings.Split(string(cmdline), "\x00") {
+			if tok == instName {
 				return pid
 			}
-		}
-		// fallback: unique qemu started within the last minute and only one
-		// running microvm wrapper — accept first candidate with our -name
-		if strings.Contains(string(cmdline), "-name microvm") {
-			return pid
 		}
 	}
 	return 0

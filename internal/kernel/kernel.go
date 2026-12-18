@@ -422,6 +422,7 @@ func configure(srcDir, content string, logf func(string, ...any)) error {
 				flag = "--disable"
 			}
 			cmd := exec.Command(filepath.Join(srcDir, "scripts/config"), "--file", ".config", flag, name)
+			cmd.Dir = srcDir
 			out, err := cmd.CombinedOutput()
 			if err != nil {
 				return fmt.Errorf("scripts/config %s %s: %v\n%s", flag, name, err, out)
