@@ -141,7 +141,7 @@ func BuildArgs(l Launch) ([]string, error) {
 	for i, s := range l.Shares {
 		id := fmt.Sprintf("fs%d", i)
 		args = append(args,
-			"-fsdev", fmt.Sprintf("local,id=%s,path=%s,security_model=mapped-xattr", id, s.HostPath),
+			"-fsdev", fmt.Sprintf("local,id=%s,path=%s,security_model=none", id, s.HostPath),
 			"-device", dev("virtio-9p-device", "virtio-9p-pci")+fmt.Sprintf(",fsdev=%s,mount_tag=%s", id, s.Tag))
 	}
 

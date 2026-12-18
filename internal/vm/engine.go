@@ -132,6 +132,8 @@ func (e *Engine) Start(name string, opt StartOptions) (*State, error) {
 		VPN:        vm.VPN,
 		SSHUser:    vm.SSH.User,
 		SSHKeys:    keys,
+		HostUID:    os.Getuid(),
+		HostGID:    os.Getgid(),
 		Pull:       opt.Pull,
 		ForceBuild: opt.RebuildImage,
 		Logf:       logf,

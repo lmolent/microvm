@@ -65,26 +65,36 @@ case "${VPN:-none}" in
 esac
 
 # --- guest user -------------------------------------------------------------
-# Some base images ship a locked account with the same name (e.g. Alpine's
-# "guest": home=/dev/null, shell=/sbin/nologin). Ensure the user exists AND
-# has a usable home + shell, repairing the passwd entry when needed.
+# Match the guest user to the host user's uid/gid so the RW 9p share works
+# regardless of the shared dir's mode (owner-match beats group-match). Some
+# base images ship a locked account with the same name; repair it too.
+: "${HOST_UID:=1000}"
+: "${HOST_GID:=1000}"
+
 if ! id -u "$GUEST_USER" >/dev/null 2>&1; then
   case "$PM" in
-    apk) adduser -D -s /bin/sh "$GUEST_USER" >/dev/null ;;
-    *)   useradd -m -s /bin/sh "$GUEST_USER" ;;
+    apk) adduser -D -u "$HOST_UID" -s /bin/sh "$GUEST_USER" >/dev/null 2>&1 || \
+         adduser -D -s /bin/sh "$GUEST_USER" >/dev/null ;;
+    *)   useradd -u "$HOST_UID" -m -s /bin/sh "$GUEST_USER" 2>/dev/null || \
+         useradd -m -s /bin/sh "$GUEST_USER" ;;
   esac
   log "created user $GUEST_USER"
 fi
-GU_ID=$(id -u "$GUEST_USER")
-GU_GID=$(id -g "$GUEST_USER")
-GU_HOME=$(grep "^$GUEST_USER:" /etc/passwd | cut -d: -f6)
-GU_SHELL=$(grep "^$GUEST_USER:" /etc/passwd | cut -d: -f7)
-if [ "$GU_HOME" != "/home/$GUEST_USER" ] || [ "$GU_SHELL" = "/sbin/nologin" ] || [ "$GU_SHELL" = "/bin/false" ] || [ -z "$GU_SHELL" ]; then
-  sed -i "s|^$GUEST_USER:.*$|$GUEST_USER:x:$GU_ID:$GU_GID:$GUEST_USER:/home/$GUEST_USER:/bin/sh|" /etc/passwd
-  log "repaired $GUEST_USER passwd entry (home=/home/$GUEST_USER shell=/bin/sh)"
+# align uid/gid/home/shell with the host user (repairs locked accounts too)
+CUR_UID=$(id -u "$GUEST_USER")
+CUR_GID=$(id -g "$GUEST_USER")
+CUR_HOME=$(grep "^$GUEST_USER:" /etc/passwd | cut -d: -f6)
+CUR_SHELL=$(grep "^$GUEST_USER:" /etc/passwd | cut -d: -f7)
+if [ "$CUR_UID" != "$HOST_UID" ] || [ "$CUR_GID" != "$HOST_GID" ] || \
+   [ "$CUR_HOME" != "/home/$GUEST_USER" ] || \
+   [ "$CUR_SHELL" = "/sbin/nologin" ] || [ "$CUR_SHELL" = "/bin/false" ] || [ -z "$CUR_SHELL" ]; then
+  grep -qE "^[^:]*:[^:]*:$HOST_GID:" /etc/group 2>/dev/null || \
+    echo "$GUEST_USER:x:$HOST_GID:" >> /etc/group
+  sed -i "s|^$GUEST_USER:.*$|$GUEST_USER:x:$HOST_UID:$HOST_GID:$GUEST_USER:/home/$GUEST_USER:/bin/sh|" /etc/passwd
+  log "aligned $GUEST_USER to uid=$HOST_UID gid=$HOST_GID home=/home/$GUEST_USER shell=/bin/sh"
 fi
 mkdir -p "/home/$GUEST_USER"
-chown "$GU_ID:$GU_GID" "/home/$GUEST_USER"
+chown -R "$HOST_UID:$HOST_GID" "/home/$GUEST_USER"
 chmod 755 "/home/$GUEST_USER"
 # allow console (getty) login without a password; ssh stays key-only
 passwd -d "$GUEST_USER" >/dev/null 2>&1 || true
@@ -116,8 +126,13 @@ echo "$GUEST_USER" >/etc/microvm/user
 echo "${VPN:-none}" >/etc/microvm/vpn
 
 # --- init mode --------------------------------------------------------------
-# systemd only when the base actually provides it; else busybox init.
-if [ -x /usr/lib/systemd/systemd ] || [ -x /lib/systemd/systemd ]; then
+# Use systemd only when the base is a real systemd distro that the kernel can
+# boot into (i.e. /sbin/init exists AND points at systemd). NOTE: installing
+# openssh-server pulls in the systemd *binary* even on slim images, but those
+# are not set up to boot systemd (no /sbin/init), so checking the binary alone
+# gives false positives. The kernel execs /sbin/init by default, /init when we
+# pass init=/init (busybox mode).
+if [ -e /sbin/init ] && { [ -x /usr/lib/systemd/systemd ] || [ -x /lib/systemd/systemd ]; }; then
   INIT=systemd
   if command -v systemctl >/dev/null 2>&1; then
     systemctl enable ssh 2>/dev/null || systemctl enable sshd 2>/dev/null || true

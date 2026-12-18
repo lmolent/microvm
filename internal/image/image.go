@@ -33,6 +33,8 @@ type Spec struct {
 	VPN        string   // none | wg | tailscale
 	SSHUser    string   // guest user name (default guest)
 	SSHKeys    []string // public key contents (already resolved from paths)
+	HostUID    int      // host user uid — guest user is matched to it so RW shares work
+	HostGID    int      // host user gid
 	Pull       bool     // force re-pull of the base image
 	ForceBuild bool     // rebuild even on cache hit
 	Logf       func(string, ...any)
@@ -173,9 +175,9 @@ func Ensure(spec Spec) (*Built, error) {
 		"COPY options /etc/microvm/options\n"+
 		"CMD [\"/usr/local/sbin/microvm-provision\"]\n", base)
 	h := sha256.New()
-	fmt.Fprintf(h, "%s\x00%s\x00%s\x00%s\x00%s\x00%d\x00%s\x00%s\x00%s\x00%s\n",
+	fmt.Fprintf(h, "%s\x00%s\x00%s\x00%s\x00%s\x00%d\x00%d\x00%d\x00%s\x00%s\x00%s\x00%s\n",
 		apiVersion, baseID, spec.VPN, spec.SSHUser, strings.Join(keys, "\n"), 0,
-		prov, initSh, netStart, dockerfile)
+		spec.HostUID, spec.HostGID, prov, initSh, netStart, dockerfile)
 	hash := hex.EncodeToString(h.Sum(nil))[:16]
 
 	dir := filepath.Join(config.CacheDir(), "images", hash)
@@ -237,7 +239,8 @@ func buildProvisioned(rt *runtimeCmd, spec Spec, dir, hash, baseID string,
 		keysData = append(keysData, '\n')
 	}
 	writeCtx("ssh-keys.txt", keysData, 0o644)
-	options := fmt.Sprintf("BASE=%q\nVPN=%q\nGUEST_USER=%q\n", spec.Base, spec.VPN, spec.SSHUser)
+	options := fmt.Sprintf("BASE=%q\nVPN=%q\nGUEST_USER=%q\nHOST_UID=%d\nHOST_GID=%d\n",
+		spec.Base, spec.VPN, spec.SSHUser, spec.HostUID, spec.HostGID)
 	writeCtx("options", []byte(options), 0o644)
 
 	if w := writeCtx("Dockerfile", []byte(dockerfile), 0o644); w == "" {

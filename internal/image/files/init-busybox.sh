@@ -15,15 +15,20 @@ mount -t tmpfs  tmpfs /tmp       2>/dev/null
 
 echo microvm >/proc/sys/kernel/hostname 2>/dev/null
 
-# --- network (QEMU user-mode/slirp: DHCP, or static fallback) ---
-if command -v udhcpc >/dev/null 2>&1; then
-  ifconfig eth0 up 2>/dev/null
-  udhcpc -i eth0 -q -t 5 -n 2>/dev/null && echo "[init] network: DHCP ok" || {
-    echo "[init] DHCP failed, using static 10.0.2.15"
-    ifconfig eth0 10.0.2.15 netmask 255.255.255.0 up 2>/dev/null
-    route add default gw 10.0.2.2 2>/dev/null
-    echo "nameserver 10.0.2.3" >/etc/resolv.conf
-  }
+# --- network (QEMU user-mode/slirp) ---
+# busybox udhcpc needs a helper script to configure the interface; Debian's
+# busybox-static ships without one, so udhcpc may obtain a lease but leave
+# eth0 unconfigured. Verify an address actually landed and fall back to the
+# QEMU slirp static defaults (10.0.2.15/24, gw 10.0.2.2, dns 10.0.2.3).
+busybox ifconfig eth0 up 2>/dev/null
+busybox udhcpc -i eth0 -q -t 5 -n 2>/dev/null
+if busybox ip -4 addr show dev eth0 2>/dev/null | busybox grep -q 'inet '; then
+  echo "[init] network: DHCP ok"
+else
+  echo "[init] no DHCP address on eth0, using static 10.0.2.15 (slirp)"
+  busybox ifconfig eth0 10.0.2.15 netmask 255.255.255.0 up 2>/dev/null
+  busybox route add default gw 10.0.2.2 2>/dev/null
+  echo "nameserver 10.0.2.3" >/etc/resolv.conf
 fi
 
 [ -f /etc/microvm/user ] && GUEST=$(cat /etc/microvm/user) || GUEST=guest
@@ -56,6 +61,12 @@ chmod 755 /home /etc/ssh 2>/dev/null
 mkdir -p /var/empty /var/run/sshd
 chown root:root /var/empty /var/run/sshd 2>/dev/null
 chmod 755 /var/empty /var/run/sshd 2>/dev/null
+# keep boot-critical + account files root-owned (guest user is uid-matched to
+# the host user, so without this it would own them via the rootless mkfs)
+chown root:root /init /etc/passwd /etc/shadow /etc/group \
+  /usr/local/sbin/microvm-provision /usr/local/sbin/microvm-net-start 2>/dev/null
+chmod 644 /etc/passwd /etc/group 2>/dev/null
+chmod 640 /etc/shadow 2>/dev/null
 
 # --- fix guest home/.ssh ownership (sshd StrictModes requires home, .ssh and
 # authorized_keys owned by the user or root) ---
@@ -70,31 +81,19 @@ if [ -n "$GUEST" ] && [ -d "/home/$GUEST" ]; then
       [ -f "/home/$GUEST/.ssh/authorized_keys" ] && \
         chmod 600 "/home/$GUEST/.ssh/authorized_keys" 2>/dev/null
     fi
-    echo "[init] fixed home+.ssh ownership for $GUEST (uid $GUEST_UID)"
-    echo "[init] debug: ls -la /home/$GUEST/.ssh:"
-    ls -lan "/home/$GUEST/.ssh" 2>&1 | sed 's/^/[init] debug: /'
-    echo "[init] debug: stat home:"
-    ls -ldn "/home/$GUEST" 2>&1 | sed 's/^/[init] debug: /'
-    echo "[init] debug: guest passwd entry:"
-    grep "^$GUEST:" /etc/passwd 2>&1 | sed 's/^/[init] debug: /'
-    echo "[init] debug: sshd effective config (auth-related):"
-    /usr/sbin/sshd -T 2>&1 | grep -iE 'authorizedkeysfile|pubkeyauthentication|strictmodes|permitrootlogin|authenticationmethods' | sed 's/^/[init] debug: /'
-    echo "[init] debug: authorized_keys raw (first 200 bytes):"
-    head -c 200 "/home/$GUEST/.ssh/authorized_keys" 2>&1 | od -c | head -6 | sed 's/^/[init] debug: /'
   fi
 fi
 
 # --- sshd ---
 if command -v ssh-keygen >/dev/null 2>&1; then
-  echo "[init] generating host keys..."
-  ssh-keygen -A 2>&1 | sed 's/^/[init] ssh-keygen: /'
+  ssh-keygen -A >/dev/null 2>&1
 fi
 if [ -x /usr/sbin/sshd ]; then
-  if /usr/sbin/sshd -o LogLevel=VERBOSE -E /workspace/sshd-debug.log 2>/dev/null; then
-    echo "[init] sshd started (user: $GUEST), logging to /workspace/sshd-debug.log"
+  if /usr/sbin/sshd 2>/tmp/sshd-err.log; then
+    echo "[init] sshd started (user: $GUEST)"
   else
     echo "[init] WARNING: sshd failed to start:"
-    sed 's/^/[init] sshd: /' /tmp/sshd-err.log
+    sed 's/^/[init] sshd: /' /tmp/sshd-err.log 2>/dev/null
   fi
 else
   echo "[init] WARNING: /usr/sbin/sshd not found"
