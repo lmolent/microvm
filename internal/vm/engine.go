@@ -165,6 +165,9 @@ func (e *Engine) Start(name string, opt StartOptions) (*State, error) {
 		if f.Host < 1024 || f.Host > 65535 {
 			return nil, fmt.Errorf("VM %q: forward host port %d out of range", name, f.Host)
 		}
+		if usedPorts[f.Host] {
+			return nil, fmt.Errorf("VM %q: duplicate forward host port %d", name, f.Host)
+		}
 		usedPorts[f.Host] = true
 	}
 	if sshPort != 0 {
