@@ -38,6 +38,27 @@ type Launch struct {
 	NoReboot     bool
 }
 
+// sizeArg formats a byte count using an explicit unit suffix. QEMU's machine
+// memory check misbehaves when both -m and the backend size are plain byte
+// counts (observed on 10.2/microvm), so always pass suffixes when possible.
+func sizeArg(n int64) string {
+	const (
+		kib = 1024
+		mib = 1024 * kib
+		gib = 1024 * mib
+	)
+	switch {
+	case n%gib == 0 && n >= gib:
+		return fmt.Sprintf("%dG", n/gib)
+	case n%mib == 0 && n >= mib:
+		return fmt.Sprintf("%dM", n/mib)
+	case n%kib == 0 && n >= kib:
+		return fmt.Sprintf("%dK", n/kib)
+	default:
+		return fmt.Sprintf("%d", n)
+	}
+}
+
 // BuildArgs returns the qemu-system-x86_64 argv for this launch spec.
 func BuildArgs(l Launch) ([]string, error) {
 	machine := l.Machine
@@ -86,8 +107,8 @@ func BuildArgs(l Launch) ([]string, error) {
 	}
 	args = append(args,
 		"-smp", strconv.Itoa(max(1, l.CPUs)),
-		"-m", fmt.Sprintf("%d", mainRAM),
-		"-object", fmt.Sprintf("memory-backend-memfd,id=mem0,size=%d", mainRAM),
+		"-m", sizeArg(mainRAM),
+		"-object", fmt.Sprintf("memory-backend-memfd,id=mem0,size=%s", sizeArg(mainRAM)),
 	)
 	args = append(args, "-kernel", l.Kernel)
 	if l.Append != "" {
@@ -126,9 +147,9 @@ func BuildArgs(l Launch) ([]string, error) {
 	switch l.MemMode {
 	case "virtio-mem":
 		args = append(args,
-			"-object", fmt.Sprintf("memory-backend-memfd,id=vmem,size=%d", vmemTotal),
+			"-object", fmt.Sprintf("memory-backend-memfd,id=vmem,size=%s", sizeArg(vmemTotal)),
 			"-device", dev("virtio-mem", "virtio-mem-pci")+fmt.Sprintf(
-				",memdev=vmem,requested-size=%d", vmemRequested),
+				",memdev=vmem,requested-size=%s", sizeArg(vmemRequested)),
 		)
 	default: // balloon
 		args = append(args, "-device", dev("virtio-balloon-device", "virtio-balloon-pci")+",free-page-reporting=on")
