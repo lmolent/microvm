@@ -3,6 +3,7 @@
 # Used when init=busybox (kernel cmdline: init=/init).
 
 exec >/dev/console 2>&1
+export PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin
 
 mount -t proc     proc /proc     2>/dev/null
 mount -t sysfs    sys  /sys      2>/dev/null
@@ -39,13 +40,15 @@ fi
 
 # --- sshd ---
 if command -v ssh-keygen >/dev/null 2>&1; then
-  ssh-keygen -A >/dev/null 2>&1
+  echo "[init] generating host keys..."
+  ssh-keygen -A 2>&1 | sed 's/^/[init] ssh-keygen: /'
 fi
 if [ -x /usr/sbin/sshd ]; then
-  if /usr/sbin/sshd 2>/dev/null; then
+  if /usr/sbin/sshd 2>/tmp/sshd-err.log; then
     echo "[init] sshd started (user: $GUEST)"
   else
-    echo "[init] WARNING: sshd failed to start"
+    echo "[init] WARNING: sshd failed to start:"
+    sed 's/^/[init] sshd: /' /tmp/sshd-err.log
   fi
 else
   echo "[init] WARNING: /usr/sbin/sshd not found"
@@ -57,7 +60,7 @@ if [ -x /usr/local/sbin/microvm-net-start ]; then
 fi
 
 # --- serial console ---
-busybox getty ttyS0 >/dev/console 2>&1 &
+busybox getty 115200 ttyS0 >/dev/console 2>&1 &
 
 echo "MICROVM_READY init=busybox user=$GUEST"
 
