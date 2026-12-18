@@ -631,6 +631,9 @@ func cmdBalloon(args []string) error {
 	if st == nil || !st.Running() {
 		return fmt.Errorf("VM %q is not running", name)
 	}
+	if st.MemMode != "" && st.MemMode != "balloon" {
+		return fmt.Errorf("VM %q uses memory_mode=%s — balloon sizing does not apply; adjust memory inside the guest (virtio-mem sysfs) or switch memory_mode", name, st.MemMode)
+	}
 	if rest[0] == "stats" {
 		s, err := qemu.BalloonStats(st.QMPPath)
 		if err != nil {
