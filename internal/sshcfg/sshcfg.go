@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"microvm/internal/config"
+	"microvm/internal/paths"
 	"microvm/internal/vm"
 )
 
@@ -21,7 +22,7 @@ const (
 // Generate writes the generated ssh_config with one Host alias per known VM.
 // It never touches the user's ~/.ssh/config.
 func Generate(l *config.Loaded) (string, error) {
-	out, err := config.SSHConfigPath()
+	out, err := paths.SSHConfigPath()
 	if err != nil {
 		return "", err
 	}
@@ -102,7 +103,7 @@ func Install(l *config.Loaded) error {
 // Uninstall removes the Include block from ~/.ssh/config and deletes the
 // generated file. The user's other ssh config content is never touched.
 func Uninstall() error {
-	out, _ := config.SSHConfigPath()
+	out, _ := paths.SSHConfigPath()
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return err

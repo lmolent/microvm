@@ -21,7 +21,7 @@ import (
 	"sync"
 	"time"
 
-	"microvm/internal/config"
+	"microvm/internal/paths"
 )
 
 // DefaultFragment is compiled into every guest kernel build.
@@ -149,7 +149,7 @@ func missingDeps(m []Dep) []string {
 // kernel.org/releases.json (cached for 12h). Falls back to a pinned version
 // when offline.
 func LatestStable(logf func(string, ...any)) (string, error) {
-	cache := filepath.Join(config.CacheDir(), "releases.json")
+	cache := filepath.Join(paths.CacheDir(), "releases.json")
 	data, err := os.ReadFile(cache)
 	if err != nil || stale(cache, releasesCacheTTL) {
 		url := "https://www.kernel.org/releases.json"
@@ -258,7 +258,7 @@ type Spec struct {
 
 // Path returns the cache directory for the built kernel of this spec.
 func cachePath(version, hash string) string {
-	return filepath.Join(config.CacheDir(), fmt.Sprintf("kernel-%s-%s", version, hash[:12]))
+	return filepath.Join(paths.CacheDir(), fmt.Sprintf("kernel-%s-%s", version, hash[:12]))
 }
 
 func hashOf(version, content string) string {
@@ -318,7 +318,7 @@ func Build(version, fragmentFile, extraFragment string, logf func(string, ...any
 		return "", err
 	}
 
-	srcDir := filepath.Join(config.CacheDir(), "src", "linux-"+version)
+	srcDir := filepath.Join(paths.CacheDir(), "src", "linux-"+version)
 	if err := ensureSource(version, srcDir, logf); err != nil {
 		return "", err
 	}
@@ -358,7 +358,7 @@ func ensureSource(version, srcDir string, logf func(string, ...any)) error {
 	if _, err := os.Stat(marker); err == nil {
 		return nil
 	}
-	tarball := filepath.Join(config.CacheDir(), "downloads", "linux-"+version+".tar.xz")
+	tarball := filepath.Join(paths.CacheDir(), "downloads", "linux-"+version+".tar.xz")
 	url := fmt.Sprintf("https://cdn.kernel.org/pub/linux/kernel/v%s.x/linux-%s.tar.xz",
 		majorOf(version), version)
 	if _, err := os.Stat(tarball); err != nil {
@@ -605,7 +605,7 @@ type Cached struct {
 }
 
 func CachedKernels() ([]Cached, error) {
-	root := config.CacheDir()
+	root := paths.CacheDir()
 	entries, err := os.ReadDir(root)
 	if err != nil {
 		return nil, nil

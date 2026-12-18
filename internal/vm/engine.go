@@ -15,6 +15,7 @@ import (
 	"microvm/internal/config"
 	"microvm/internal/image"
 	"microvm/internal/kernel"
+	"microvm/internal/paths"
 	"microvm/internal/qemu"
 )
 
@@ -40,7 +41,7 @@ type Engine struct {
 
 // StatePath returns the persisted state file for a VM.
 func StatePath(name string) string {
-	return filepath.Join(config.VMStateDir(name), "state.json")
+	return filepath.Join(paths.VMStateDir(name), "state.json")
 }
 
 // LoadState reads the VM state (nil when absent).
@@ -57,7 +58,7 @@ func LoadState(name string) *State {
 }
 
 func saveState(s *State) error {
-	dir := config.VMStateDir(s.Name)
+	dir := paths.VMStateDir(s.Name)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
@@ -147,7 +148,7 @@ func (e *Engine) Start(name string, opt StartOptions) (*State, error) {
 
 	// state dir + bootstrap keys (0700: the dir holds QMP/serial sockets —
 	// another local user must not reach a guest console)
-	stateDir := config.VMStateDir(name)
+	stateDir := paths.VMStateDir(name)
 	if err := os.MkdirAll(stateDir, 0o700); err != nil {
 		return nil, err
 	}
@@ -203,7 +204,7 @@ func (e *Engine) Start(name string, opt StartOptions) (*State, error) {
 		}
 		shares = append(shares, qemu.Share{HostPath: vm.Shared, Tag: "hostshare"})
 	}
-	bootDir := config.BootstrapDir(name)
+	bootDir := paths.BootstrapDir(name)
 	if hasPubKeys(bootDir) || len(keys) > 0 {
 		// refresh bootstrap keys
 		os.RemoveAll(bootDir)
@@ -357,8 +358,8 @@ func (e *Engine) Stop(name string) error {
 
 func cleanup(st *State) {
 	os.Remove(st.QMPPath)
-	os.Remove(filepath.Join(config.VMStateDir(st.Name), "serial.sock"))
-	os.Remove(filepath.Join(config.VMStateDir(st.Name), "qemu.pid"))
+	os.Remove(filepath.Join(paths.VMStateDir(st.Name), "serial.sock"))
+	os.Remove(filepath.Join(paths.VMStateDir(st.Name), "qemu.pid"))
 	os.Remove(StatePath(st.Name))
 }
 

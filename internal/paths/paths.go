@@ -1,4 +1,7 @@
-package config
+// Package paths resolves the XDG base directories microvm uses. It is a leaf
+// package (no microvm imports) so every layer can reach the cache/state/config
+// locations without depending on the config loader.
+package paths
 
 import (
 	"os"
@@ -44,4 +47,14 @@ func SSHConfigPath() (string, error) {
 		xdg = filepath.Join(home, ".config")
 	}
 	return filepath.Join(xdg, "microvm", "ssh_config"), nil
+}
+
+// GlobalConfig is the global config file path (~/.config/microvm/config.yaml).
+func GlobalConfig() string {
+	xdg := os.Getenv("XDG_CONFIG_HOME")
+	if xdg == "" {
+		home, _ := os.UserHomeDir()
+		xdg = filepath.Join(home, ".config")
+	}
+	return filepath.Join(xdg, "microvm", "config.yaml")
 }

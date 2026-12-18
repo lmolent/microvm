@@ -19,6 +19,8 @@ import (
 	"strings"
 
 	"gopkg.in/yaml.v3"
+
+	"microvm/internal/paths"
 )
 
 // Defaults applied when neither layer sets a value.
@@ -255,16 +257,6 @@ type VM struct {
 	Source   string // human provenance of the merged fields
 }
 
-// globalPath returns the global config path (~/.config/microvm/config.yaml).
-func GlobalPath() string {
-	xdg := os.Getenv("XDG_CONFIG_HOME")
-	if xdg == "" {
-		home, _ := os.UserHomeDir()
-		xdg = filepath.Join(home, ".config")
-	}
-	return filepath.Join(xdg, "microvm", "config.yaml")
-}
-
 // projectCandidates returns candidate project config files for dir.
 func ProjectCandidates(dir string) []string {
 	return []string{
@@ -280,7 +272,7 @@ func Load(projectDir string) (*Loaded, error) {
 		projectDir, _ = os.Getwd()
 	}
 	l := &Loaded{}
-	gp := GlobalPath()
+	gp := paths.GlobalConfig()
 	if _, err := os.Stat(gp); err == nil {
 		g, err := loadFile(gp)
 		if err != nil {

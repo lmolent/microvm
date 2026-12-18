@@ -22,6 +22,7 @@ import (
 	"microvm/internal/config"
 	"microvm/internal/image"
 	"microvm/internal/kernel"
+	"microvm/internal/paths"
 	"microvm/internal/qemu"
 	"microvm/internal/sshcfg"
 	"microvm/internal/vm"
@@ -335,7 +336,7 @@ func cmdImage(args []string) error {
 			built.RootfsTar, built.DiskImg, built.InitMode)
 		return nil
 	case "show":
-		root := filepath.Join(config.CacheDir(), "images")
+		root := filepath.Join(paths.CacheDir(), "images")
 		entries, err := os.ReadDir(root)
 		if err != nil || len(entries) == 0 {
 			fmt.Println("cached images: (none) — build with `microvm image build`")
@@ -651,7 +652,7 @@ func cmdShell(args []string) error {
 	if !st.Running() {
 		return fmt.Errorf("VM %q is not running — start it first", name)
 	}
-	sock := filepath.Join(config.VMStateDir(name), "serial.sock")
+	sock := filepath.Join(paths.VMStateDir(name), "serial.sock")
 	return attachConsole(sock)
 }
 
@@ -775,7 +776,7 @@ func cmdSSH(args []string) error {
 		if err != nil {
 			return err
 		}
-		boot := config.BootstrapDir(name)
+		boot := paths.BootstrapDir(name)
 		if err := os.MkdirAll(boot, 0o755); err != nil {
 			return err
 		}
@@ -921,7 +922,7 @@ func cmdRun(args []string) error {
   stop:     microvm stop %s
 `, *name, st.PID, st.SSHPort, *name)
 	if *console {
-		sock := filepath.Join(config.VMStateDir(*name), "serial.sock")
+		sock := filepath.Join(paths.VMStateDir(*name), "serial.sock")
 		return attachConsole(sock)
 	}
 	return nil

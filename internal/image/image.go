@@ -19,7 +19,7 @@ import (
 	"sort"
 	"strings"
 
-	"microvm/internal/config"
+	"microvm/internal/paths"
 	"microvm/templates"
 )
 
@@ -179,7 +179,7 @@ func Ensure(spec Spec) (*Built, error) {
 		spec.HostUID, spec.HostGID, prov, initSh, netStart, udhcpc, dockerfile)
 	hash := hex.EncodeToString(h.Sum(nil))[:16]
 
-	dir := filepath.Join(config.CacheDir(), "images", hash)
+	dir := filepath.Join(paths.CacheDir(), "images", hash)
 	metaPath := filepath.Join(dir, "meta.json")
 	if !spec.ForceBuild {
 		if b, err := os.ReadFile(metaPath); err == nil {
@@ -206,7 +206,7 @@ func buildProvisioned(rt *runtimeCmd, spec Spec, dir, hash, tmpl string,
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
-	ctx := filepath.Join(config.CacheDir(), "build", hash)
+	ctx := filepath.Join(paths.CacheDir(), "build", hash)
 	if err := os.MkdirAll(ctx, 0o700); err != nil {
 		return nil, err
 	}
