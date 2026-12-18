@@ -22,7 +22,6 @@ type Launch struct {
 	Name         string // unique instance name ("microvm-<vm>"); shown as -name
 	Kernel       string // bzImage path
 	Append       string // kernel command line
-	CmdLine      string // alternate: pre-computed command line (unused when empty)
 	Machine      string // microvm | q35
 	CPU          string // host (default)
 	CPUs         int
@@ -120,9 +119,6 @@ func BuildArgs(l Launch) ([]string, error) {
 		args = append(args, "-append", l.Append)
 	}
 	args = append(args, "-no-reboot")
-	if l.NoReboot {
-		args = append(args, "-no-shutdown")
-	}
 
 	// root disk
 	args = append(args,

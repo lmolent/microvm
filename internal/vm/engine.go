@@ -30,7 +30,6 @@ type State struct {
 	Kernel    string    `json:"kernel_version"`
 	MemMode   string    `json:"mem_mode"`
 	SSHUser   string    `json:"ssh_user"`
-	SSHBinds  []string  `json:"-"`
 }
 
 // Engine ties configs to build/run machinery.
@@ -214,11 +213,18 @@ func (e *Engine) Start(name string, opt StartOptions) (*State, error) {
 		appendCmd += " systemd.unit=multi-user.target"
 	}
 
+	// machine fallback: microvm machine may be missing on old QEMU builds
+	machine := vm.Machine
+	if machine == "microvm" && !qemu.SupportedMachine("microvm") {
+		logf("warning: QEMU has no 'microvm' machine type; falling back to q35")
+		machine = "q35"
+	}
+
 	launch := qemu.Launch{
 		Name:       "microvm-" + name,
 		Kernel:     kernelPath,
 		Append:     appendCmd,
-		Machine:    vm.Machine,
+		Machine:    machine,
 		CPUs:       vm.CPUs,
 		Mem:        vm.Mem,
 		MaxMem:     vm.MaxMem,

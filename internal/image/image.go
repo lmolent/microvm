@@ -14,7 +14,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strings"
 
@@ -140,17 +139,10 @@ func Ensure(spec Spec) (*Built, error) {
 	}
 
 	// pull/update base when asked or when absent
-	exists, err := rt.out("image", "exists", base)
-	_ = exists
-	if err != nil || spec.Pull || spec.Prebuilt != "" {
-		if !imageExists(rt, base) {
-			logf("pulling base image %s ...", base)
-			if err := rt.run(logf, false, "pull", base); err != nil {
-				return nil, fmt.Errorf("pull %s: %w", base, err)
-			}
-		} else if spec.Pull || spec.Prebuilt != "" {
-			logf("refreshing base image %s ...", base)
-			rt.run(logf, false, "pull", base) // best-effort refresh
+	if !imageExists(rt, base) || spec.Pull || spec.Prebuilt != "" {
+		logf("pulling base image %s ...", base)
+		if err := rt.run(logf, false, "pull", base); err != nil {
+			return nil, fmt.Errorf("pull %s: %w", base, err)
 		}
 	}
 	baseID, err := rt.out("image", "inspect", "--format", "{{.Id}}", base)
@@ -403,6 +395,3 @@ func dirSize(root string) (int64, error) {
 	})
 	return total, err
 }
-
-// NumProcs is exported for reuse (build jobs).
-func NumProcs() int { return runtime.NumCPU() }

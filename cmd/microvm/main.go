@@ -332,6 +332,32 @@ type keyList []string
 func (k *keyList) String() string     { return strings.Join(*k, ",") }
 func (k *keyList) Set(v string) error { *k = append(*k, v); return nil }
 
+type forwardList []string
+
+func (f *forwardList) String() string     { return strings.Join(*f, ",") }
+func (f *forwardList) Set(v string) error { *f = append(*f, v); return nil }
+
+// parseForward parses "8080:80" or "8080:80/udp".
+func parseForward(s string) (config.Forward, error) {
+	core, proto := s, "tcp"
+	if i := strings.IndexByte(s, '/'); i >= 0 {
+		core, proto = s[:i], s[i+1:]
+	}
+	parts := strings.SplitN(core, ":", 2)
+	if len(parts) != 2 {
+		return config.Forward{}, fmt.Errorf("forward %q: want host:guest[/proto]", s)
+	}
+	h, err1 := strconv.Atoi(strings.TrimSpace(parts[0]))
+	g, err2 := strconv.Atoi(strings.TrimSpace(parts[1]))
+	if err1 != nil || err2 != nil {
+		return config.Forward{}, fmt.Errorf("forward %q: ports must be numbers", s)
+	}
+	if proto != "tcp" && proto != "udp" {
+		return config.Forward{}, fmt.Errorf("forward %q: proto must be tcp or udp", s)
+	}
+	return config.Forward{Host: h, Guest: g, Proto: proto}, nil
+}
+
 func or(s, def string) string {
 	if s == "" {
 		return def
@@ -800,6 +826,8 @@ func cmdRun(args []string) error {
 	shared := fs.String("shared", "", "host dir to mount RW at guest:/workspace")
 	sshKey := fs.String("ssh-key", "", "pubkey file for ssh access")
 	sshUser := fs.String("ssh-user", "guest", "guest user")
+	var fwdFlags forwardList
+	fs.Var(&fwdFlags, "forward", "host:guest[/proto] port forward (repeatable)")
 	console := fs.Bool("console", false, "attach the serial console after boot (foreground)")
 	timeFlag := fs.Bool("time", false, "print boot timing")
 	pull := fs.Bool("pull", false, "re-pull base image")
@@ -815,14 +843,16 @@ func cmdRun(args []string) error {
 	if err != nil {
 		return err
 	}
-	var forwards []config.Forward
-	sshPort := 0
-	if *sshUser != "" && *shared != "" || true {
-		// allocate later via start pool; leave 0 = auto
-		_ = sshPort
-	}
 	m := int(mem)
 	mm := int(maxMem)
+	var forwards []config.Forward
+	for _, f := range fwdFlags {
+		parsed, err := parseForward(f)
+		if err != nil {
+			return err
+		}
+		forwards = append(forwards, parsed)
+	}
 	spec := config.Spec{
 		Base: *from, Image: *prebuilt, CPUs: cpus,
 		Mem: m2s(m), MaxMem: m2s(mm),
@@ -842,9 +872,6 @@ func cmdRun(args []string) error {
 		e.Loaded.Project = &config.File{Path: "(ad-hoc run)", VMs: map[string]config.Spec{}}
 	}
 	e.Loaded.Project.VMs[*name] = spec
-	if old, ok := e.Loaded.Project.VMs["__orig__"]; ok {
-		_ = old
-	}
 	st, err := e.Start(*name, vm.StartOptions{
 		Pull: *pull, RebuildImage: *rebuild, Time: *timeFlag,
 	})

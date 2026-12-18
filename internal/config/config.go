@@ -35,21 +35,20 @@ const (
 
 // Spec is a (possibly partial) VM definition.
 type Spec struct {
-	Base     string         `yaml:"base"`
-	Image    string         `yaml:"image"`
-	CPUs     *int           `yaml:"cpus"`
-	Mem      *Size          `yaml:"mem"`
-	MaxMem   *Size          `yaml:"max_mem"`
-	Shared   *string        `yaml:"shared"`
-	Forwards []Forward      `yaml:"forwards"`
-	SSH      *SSHSpec       `yaml:"ssh"`
-	VPN      *string        `yaml:"vpn"`
-	Init     *string        `yaml:"init"`
-	Kernel   *KernelSpec    `yaml:"kernel"`
-	Machine  *string        `yaml:"machine"`
-	MemMode  *string        `yaml:"memory_mode"` // balloon | virtio-mem
-	Restart  *string        `yaml:"restart"`
-	Extra    map[string]any `yaml:"-"` // captured unknown keys (warnings)
+	Base     string      `yaml:"base"`
+	Image    string      `yaml:"image"`
+	CPUs     *int        `yaml:"cpus"`
+	Mem      *Size       `yaml:"mem"`
+	MaxMem   *Size       `yaml:"max_mem"`
+	Shared   *string     `yaml:"shared"`
+	Forwards []Forward   `yaml:"forwards"`
+	SSH      *SSHSpec    `yaml:"ssh"`
+	VPN      *string     `yaml:"vpn"`
+	Init     *string     `yaml:"init"`
+	Kernel   *KernelSpec `yaml:"kernel"`
+	Machine  *string     `yaml:"machine"`
+	MemMode  *string     `yaml:"memory_mode"` // balloon | virtio-mem
+	Restart  *string     `yaml:"restart"`
 }
 
 // SSHSpec configures ssh access to the VM.
