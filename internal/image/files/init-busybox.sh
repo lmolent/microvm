@@ -57,7 +57,7 @@ if [ -x /usr/local/sbin/microvm-net-start ]; then
 fi
 
 # --- serial console ---
-busybox getty ttyS0 linux >/dev/console 2>&1 &
+busybox getty ttyS0 >/dev/console 2>&1 &
 
 echo "MICROVM_READY init=busybox user=$GUEST"
 

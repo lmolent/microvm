@@ -30,7 +30,7 @@ func Dial(path string, timeout time.Duration) (*Client, error) {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	c := &Client{conn: conn}
+	c := &Client{conn: conn, dec: json.NewDecoder(conn)}
 	// read the Greeting
 	greeting, err := c.recv()
 	if err != nil {
@@ -87,9 +87,6 @@ func (c *Client) Call(cmd string, args map[string]any) (map[string]any, error) {
 	b = append(b, '\n')
 	if _, err := c.conn.Write(b); err != nil {
 		return nil, err
-	}
-	if c.dec == nil {
-		c.dec = json.NewDecoder(c.conn)
 	}
 	return c.recv()
 }

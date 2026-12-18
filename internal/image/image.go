@@ -165,9 +165,17 @@ func Ensure(spec Spec) (*Built, error) {
 
 	keys := append([]string(nil), spec.SSHKeys...)
 	sort.Strings(keys)
+	dockerfile := fmt.Sprintf("FROM %s\n"+
+		"COPY provision.sh /usr/local/sbin/microvm-provision\n"+
+		"COPY init /init\n"+
+		"COPY microvm-net-start /usr/local/sbin/microvm-net-start\n"+
+		"COPY ssh-keys.txt /etc/microvm/ssh-keys.txt\n"+
+		"COPY options /etc/microvm/options\n"+
+		"CMD [\"/usr/local/sbin/microvm-provision\"]\n", base)
 	h := sha256.New()
-	fmt.Fprintf(h, "%s\x00%s\x00%s\x00%s\x00%s\x00%d\x00%s\x00%s\x00%s\n",
-		apiVersion, baseID, spec.VPN, spec.SSHUser, strings.Join(keys, "\n"), 0, prov, initSh, netStart)
+	fmt.Fprintf(h, "%s\x00%s\x00%s\x00%s\x00%s\x00%d\x00%s\x00%s\x00%s\x00%s\n",
+		apiVersion, baseID, spec.VPN, spec.SSHUser, strings.Join(keys, "\n"), 0,
+		prov, initSh, netStart, dockerfile)
 	hash := hex.EncodeToString(h.Sum(nil))[:16]
 
 	dir := filepath.Join(config.CacheDir(), "images", hash)
@@ -189,7 +197,7 @@ func Ensure(spec Spec) (*Built, error) {
 		// export only: image is expected to already contain rootfs + init + ssh
 		return exportPrebuilt(rt, spec, dir, baseID, logf)
 	}
-	return buildProvisioned(rt, spec, dir, hash, baseID, prov, initSh, netStart, logf)
+	return buildProvisioned(rt, spec, dir, hash, baseID, prov, initSh, netStart, dockerfile, logf)
 }
 
 func imageExists(rt *runtimeCmd, tag string) bool {
@@ -203,7 +211,7 @@ func fileExists(p string) bool {
 }
 
 func buildProvisioned(rt *runtimeCmd, spec Spec, dir, hash, baseID string,
-	prov, initSh, netStart []byte, logf func(string, ...any)) (*Built, error) {
+	prov, initSh, netStart []byte, dockerfile string, logf func(string, ...any)) (*Built, error) {
 
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
@@ -232,12 +240,6 @@ func buildProvisioned(rt *runtimeCmd, spec Spec, dir, hash, baseID string,
 	options := fmt.Sprintf("BASE=%q\nVPN=%q\nGUEST_USER=%q\n", spec.Base, spec.VPN, spec.SSHUser)
 	writeCtx("options", []byte(options), 0o644)
 
-	dockerfile := fmt.Sprintf("FROM %s\n"+
-		"COPY provision.sh /usr/local/sbin/microvm-provision\n"+
-		"COPY init /init\n"+
-		"COPY microvm-net-start /usr/local/sbin/microvm-net-start\n"+
-		"COPY ssh-keys.txt /etc/microvm/ssh-keys.txt\n"+
-		"COPY options /etc/microvm/options\n", spec.Base)
 	if w := writeCtx("Dockerfile", []byte(dockerfile), 0o644); w == "" {
 		return nil, fmt.Errorf("cannot write Dockerfile")
 	}
