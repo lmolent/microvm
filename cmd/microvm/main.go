@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -100,7 +101,11 @@ commands:
   list                  list configured VMs and their state
   status <vm>           VM state, QMP info, ssh/console access info
   logs <vm> [-n N]      tail the guest serial console (Ctrl-C to stop)
-  shell <vm>            attach the serial console (Ctrl-] to detach)
+  shell [vm]            attach the serial console (Ctrl-] to detach); starts
+                        the VM if needed. Without a name: project mode — the
+                        project's VM (or an ad-hoc VM named after this
+                        directory), with this directory mounted at
+                        guest:/workspace
   balloon <vm> <bytes>  set virtio-balloon size (QMP; bigger = guest gives memory)
   balloon <vm> stats    show balloon statistics
   ssh config-install    add Include ~/.config/microvm/ssh_config to ~/.ssh/config
@@ -565,24 +570,113 @@ func followFile(path string, tailLines int) error {
 	return nil
 }
 
+// cmdShell attaches to a VM's serial console.
+//
+// With a VM name: attach if it is running, otherwise start it from the config
+// and attach. Without a name (project mode): use the project config — the
+// single defined VM if there is exactly one, an error listing the names if
+// there are several, or an ad-hoc VM named after the current directory if
+// there is no project config. When starting from a project, the current
+// directory is mounted as the shared dir (unless one is already configured),
+// so "cd project && microvm shell" is a one-command dev workflow.
 func cmdShell(args []string) error {
 	fs := flag.NewFlagSet("shell", flag.ContinueOnError)
+	timeFlag := fs.Bool("time", false, "print boot timing when starting")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	name, err := requireVM(fs.Args())
+	e, err := newEngine(true)
 	if err != nil {
 		return err
 	}
-	st := vm.LoadState(name)
-	if st == nil {
-		return fmt.Errorf("VM %q: no such VM", name)
-	}
-	if !st.Running() {
-		return fmt.Errorf("VM %q is not running — start it first", name)
+	name, err := resolveShellVM(e, fs.Args())
+	if err != nil {
+		return err
 	}
 	sock := filepath.Join(paths.VMStateDir(name), "serial.sock")
+	if st := vm.LoadState(name); st != nil && st.Running() {
+		return attachConsole(sock)
+	}
+	st, err := e.Start(name, vm.StartOptions{Time: *timeFlag})
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(os.Stderr, "VM %q started (ssh: microvm ssh %s, port %d)\n", name, name, st.SSHPort)
 	return attachConsole(sock)
+}
+
+// resolveShellVM decides which VM `shell` attaches to. In project mode (no
+// name) it picks the project's single VM or falls back to an ad-hoc VM named
+// after the current directory, and ensures the current directory is mounted
+// as the shared dir when the VM would be started.
+func resolveShellVM(e *vm.Engine, args []string) (string, error) {
+	if len(args) > 0 {
+		name := args[0]
+		if !vmDefined(e, name) && !vm.LoadState(name).Running() {
+			return "", fmt.Errorf("VM %q is not defined in any config — see `microvm list`", name)
+		}
+		return name, nil
+	}
+	if e.Loaded.Project != nil && len(e.Loaded.Project.VMs) > 1 {
+		names := make([]string, 0, len(e.Loaded.Project.VMs))
+		for n := range e.Loaded.Project.VMs {
+			names = append(names, n)
+		}
+		sort.Strings(names)
+		return "", fmt.Errorf("project config defines %d VMs — pick one: microvm shell %s", len(names), strings.Join(names, "|"))
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		return "", err
+	}
+	name := ""
+	if e.Loaded.Project != nil && len(e.Loaded.Project.VMs) == 1 {
+		for n := range e.Loaded.Project.VMs {
+			name = n
+		}
+	} else {
+		name = filepath.Base(cwd)
+		if name == "" || name == "." || name == string(filepath.Separator) {
+			return "", fmt.Errorf("cannot derive a VM name from directory %q", cwd)
+		}
+	}
+	// dev workflow: mount the project dir into the guest unless a shared
+	// dir is already configured
+	v, err := e.Loaded.Merge(name)
+	if err != nil {
+		return "", err
+	}
+	if v.Shared == "" {
+		setShared(e, name, cwd)
+	}
+	return name, nil
+}
+
+// vmDefined reports whether name is defined in either config file.
+func vmDefined(e *vm.Engine, name string) bool {
+	for _, f := range []*config.File{e.Loaded.Project, e.Loaded.Global} {
+		if f == nil {
+			continue
+		}
+		if _, ok := f.VMs[name]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// setShared records a project-level shared-dir override for name, preserving
+// any other fields already set in the project config.
+func setShared(e *vm.Engine, name, dir string) {
+	if e.Loaded.Project == nil {
+		e.Loaded.Project = &config.File{Path: "(shell)", VMs: map[string]config.Spec{}}
+	}
+	sp, ok := e.Loaded.Project.VMs[name]
+	if !ok {
+		sp = config.Spec{}
+	}
+	sp.Shared = &dir
+	e.Loaded.Project.VMs[name] = sp
 }
 
 // attachConsole bridges stdin/stdout (raw) with the QEMU serial socket.

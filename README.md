@@ -162,6 +162,22 @@ Ctrl-]). `microvm logs <vm>` tails the console log. The busybox init prints
 `MICROVM_READY` and starts getty+sshd; `init: auto` picks systemd when the base
 image provides it.
 
+### One-command dev workflow
+
+`microvm shell` with **no name** is project mode: it uses the single VM defined
+in `./microvm.yaml` (or an ad-hoc VM named after the current directory when
+there is no project config), starts it if needed, and mounts the current
+directory at `guest:/workspace` (unless a shared dir is already configured).
+So this is the whole workflow:
+
+```bash
+cd myproject
+microvm shell        # boot (if needed) + drop into a console with . mounted
+```
+
+With several VMs in the project config, name the one you want:
+`microvm shell <vm>`.
+
 ## Runtime notes
 
 - Uses `podman` when available, else a working `docker` (a broken
