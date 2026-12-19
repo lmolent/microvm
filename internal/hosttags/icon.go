@@ -111,9 +111,10 @@ func cutPrefixTrimmed(line, key string) (string, bool) {
 	return "", false
 }
 
-// themeBases lists the directories scanned for installed icon themes beyond
-// hicolor (XDG data icons, ~/.icons, system icon directories).
-func themeBases(dataHome string) []string {
+// themeRoots lists installed icon theme directories beyond hicolor (XDG data
+// icons, ~/.icons, system icon directories) — the fallback pool for icons
+// hicolor doesn't carry.
+func themeRoots(dataHome string) []string {
 	bases := []string{
 		filepath.Join(dataHome, "icons"),
 		"/usr/share/icons",
@@ -122,28 +123,8 @@ func themeBases(dataHome string) []string {
 	if h, err := os.UserHomeDir(); err == nil {
 		bases = append(bases, filepath.Join(h, ".icons"))
 	}
-	return bases
-}
-
-// locateIconSrc resolves an icon name to the first source file present in the
-// installed themes, probing sizes largest-first. Returns "" when nothing can
-// be found or stamped — the caller then falls back to naming the plain icon.
-func locateIconSrc(icon, dataHome string) string {
-	// explicit user override wins only if already an existing file path
-	if strings.HasPrefix(icon, "/") || strings.HasPrefix(icon, "./") || strings.HasPrefix(icon, "../") {
-		if st, err := os.Stat(icon); err == nil && !st.IsDir() {
-			return icon
-		}
-	}
-	exts := iconSearchExts
-	roots := []string{
-		filepath.Join(dataHome, "icons", "hicolor"),
-		"/usr/share/icons/hicolor",
-		"/usr/local/share/icons/hicolor",
-	}
-	// other installed themes (Yaru, Adwaita, …) may hold the only copy of an
-	// icon; probe them after hicolor.
-	for _, base := range themeBases(dataHome) {
+	var roots []string
+	for _, base := range bases {
 		themes, err := os.ReadDir(base)
 		if err != nil {
 			continue
@@ -155,12 +136,37 @@ func locateIconSrc(icon, dataHome string) string {
 			roots = append(roots, filepath.Join(base, t.Name()))
 		}
 	}
-	for _, size := range sizeSearch {
-		for _, ext := range exts {
-			for _, root := range roots {
-				p := filepath.Join(root, size, "apps", icon+"."+ext)
-				if st, err := os.Stat(p); err == nil && !st.IsDir() {
-					return p
+	return roots
+}
+
+// locateIconSrc resolves an icon name to the first source file present in the
+// installed themes, probing sizes largest-first. hicolor is searched
+// completely before any other theme: it is the fallback theme every icon
+// should live in, and its scalable SVG is the crispest stamp source. Only
+// icons missing from hicolor fall through to other themes (Yaru, Adwaita,
+// …), which may hold the only copy. Returns "" when nothing can be found or
+// stamped — the caller then falls back to naming the plain icon.
+func locateIconSrc(icon, dataHome string) string {
+	// explicit user override wins only if already an existing file path
+	if strings.HasPrefix(icon, "/") || strings.HasPrefix(icon, "./") || strings.HasPrefix(icon, "../") {
+		if st, err := os.Stat(icon); err == nil && !st.IsDir() {
+			return icon
+		}
+	}
+	exts := iconSearchExts
+	hicolor := []string{
+		filepath.Join(dataHome, "icons", "hicolor"),
+		"/usr/share/icons/hicolor",
+		"/usr/local/share/icons/hicolor",
+	}
+	for _, roots := range [][]string{hicolor, themeRoots(dataHome)} {
+		for _, size := range sizeSearch {
+			for _, ext := range exts {
+				for _, root := range roots {
+					p := filepath.Join(root, size, "apps", icon+"."+ext)
+					if st, err := os.Stat(p); err == nil && !st.IsDir() {
+						return p
+					}
 				}
 			}
 		}
