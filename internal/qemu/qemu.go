@@ -45,6 +45,7 @@ type Launch struct {
 	NoReboot     bool
 	GPU          bool // gui profile: virtio-gpu (3D via host virglrenderer)
 	Audio        bool // gui profile: Intel HDA sound card -> host audio
+	AudioCapture bool // gui profile: microphone capture (hda-duplex); false = playback only (hda-output)
 	VsockCID     int  // gui profile: vsock guest CID (0 = no vsock device)
 }
 
@@ -191,13 +192,19 @@ func BuildArgs(l Launch) ([]string, error) {
 		if machine == "q35" {
 			hda = "ich9-intel-hda"
 		}
-		// hda-duplex: guest playback + capture. The host microphone is opened
-		// by QEMU only while a guest app is actively recording (on-demand) —
-		// it is not held for the VM's lifetime when nothing records.
+		// Codec choice: hda-output is playback-only — the default, so no capture
+		// stream is created and the host shows no microphone indicator.
+		// audio_capture: true switches to hda-duplex, which adds a microphone
+		// capture stream for the guest (the host mic indicator then lights for
+		// the VM's lifetime, even while idle — a GNOME false positive).
+		codec := "hda-output"
+		if l.AudioCapture {
+			codec = "hda-duplex"
+		}
 		args = append(args,
 			"-audiodev", "pipewire,id=snd0",
 			"-device", hda,
-			"-device", "hda-duplex,audiodev=snd0",
+			"-device", codec+",audiodev=snd0",
 		)
 	}
 	// vsock: transport between guest and host for waypipe (GUI display

@@ -226,7 +226,13 @@ What you get:
   uses Vulkan; without the Venus bits Mesa silently falls back to software
   (`lavapipe`/`llvmpipe`).
 - **Sound:** an Intel HDA card routed to the host audio server (PipeWire) via
-  QEMU's `-audiodev pipewire`.
+  QEMU's `-audiodev pipewire`. By default it is **playback only**
+  (`hda-output`) — no capture stream is created, so the host microphone
+  indicator stays off. Set `audio_capture: true` to give the guest a
+  microphone (switches to `hda-duplex`); note the host mic indicator then
+  lights for the VM's whole lifetime, because GNOME counts the connected
+  capture stream even while it is idle (a false positive — nothing is being
+  recorded until a guest app actually captures).
 - **Display:** a single Wayland app runs in the VM and its window appears on
   your host desktop — the VM itself stays headless (no QEMU window).
 

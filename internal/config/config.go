@@ -38,24 +38,25 @@ const (
 
 // Spec is a (possibly partial) VM definition.
 type Spec struct {
-	Template    string      `yaml:"template"`
-	ImageURL    string      `yaml:"image_url"` // optional: download a prebuilt rootfs image from here
-	CPUs        *int        `yaml:"cpus"`
-	Mem         *Size       `yaml:"mem"`
-	MaxMem      *Size       `yaml:"max_mem"`
-	Shared      *string     `yaml:"shared"`
-	Forwards    []Forward   `yaml:"forwards"`
-	SSH         *SSHSpec    `yaml:"ssh"`
-	VPN         *string     `yaml:"vpn"`
-	Init        *string     `yaml:"init"`
-	Apps        []AppSpec   `yaml:"apps"` // gui: launcher apps auto-tagged on the host
-	Kernel      *KernelSpec `yaml:"kernel"`
-	Machine     *string     `yaml:"machine"`
-	MemMode     *string     `yaml:"memory_mode"`  // balloon | virtio-mem
-	GUI         *bool       `yaml:"gui"`          // gui profile: virtio-gpu + sound + GUI kernel
-	WindowColor *string     `yaml:"window_color"` // gui: per-VM headerbar tint (palette name or #hex)
-	GroupApps   *bool       `yaml:"group_apps"`   // gui: group this VM's launchers in an app-grid folder (default true)
-	Restart     *string     `yaml:"restart"`
+	Template     string      `yaml:"template"`
+	ImageURL     string      `yaml:"image_url"` // optional: download a prebuilt rootfs image from here
+	CPUs         *int        `yaml:"cpus"`
+	Mem          *Size       `yaml:"mem"`
+	MaxMem       *Size       `yaml:"max_mem"`
+	Shared       *string     `yaml:"shared"`
+	Forwards     []Forward   `yaml:"forwards"`
+	SSH          *SSHSpec    `yaml:"ssh"`
+	VPN          *string     `yaml:"vpn"`
+	Init         *string     `yaml:"init"`
+	Apps         []AppSpec   `yaml:"apps"` // gui: launcher apps auto-tagged on the host
+	Kernel       *KernelSpec `yaml:"kernel"`
+	Machine      *string     `yaml:"machine"`
+	MemMode      *string     `yaml:"memory_mode"`   // balloon | virtio-mem
+	GUI          *bool       `yaml:"gui"`           // gui profile: virtio-gpu + sound + GUI kernel
+	WindowColor  *string     `yaml:"window_color"`  // gui: per-VM headerbar tint (palette name or #hex)
+	GroupApps    *bool       `yaml:"group_apps"`    // gui: group this VM's launchers in an app-grid folder (default true)
+	AudioCapture *bool       `yaml:"audio_capture"` // gui: microphone capture (hda-duplex); default false = playback only (hda-output, no host mic indicator)
+	Restart      *string     `yaml:"restart"`
 }
 
 // AppSpec names a guest app whose launcher microvm creates on the host.
@@ -307,25 +308,26 @@ type Loaded struct {
 type VM struct {
 	Name string
 	// Effective definition
-	Template    string
-	ImageURL    string
-	CPUs        int
-	Mem         int64
-	MaxMem      int64
-	Shared      string // resolved absolute host path ("" = none)
-	Forwards    []Forward
-	SSH         SSHSpec
-	VPN         string
-	Init        string // auto|busybox|systemd|/path
-	Kernel      KernelSpec
-	Machine     string
-	MemMode     string    // balloon | virtio-mem
-	GUI         bool      // gui profile: virtio-gpu + sound + GUI kernel variant
-	WindowColor string    // resolved CSS headerbar tint ("") when window_color set
-	Apps        []AppSpec // visible host launchers created for guest apps
-	GroupApps   bool      // gui: group this VM's launchers in an app-grid folder
-	Restart     string    // "" (never)|on-failure
-	Source      string    // human provenance of the merged fields
+	Template     string
+	ImageURL     string
+	CPUs         int
+	Mem          int64
+	MaxMem       int64
+	Shared       string // resolved absolute host path ("" = none)
+	Forwards     []Forward
+	SSH          SSHSpec
+	VPN          string
+	Init         string // auto|busybox|systemd|/path
+	Kernel       KernelSpec
+	Machine      string
+	MemMode      string    // balloon | virtio-mem
+	GUI          bool      // gui profile: virtio-gpu + sound + GUI kernel variant
+	WindowColor  string    // resolved CSS headerbar tint ("") when window_color set
+	Apps         []AppSpec // visible host launchers created for guest apps
+	GroupApps    bool      // gui: group this VM's launchers in an app-grid folder
+	AudioCapture bool      // gui: microphone capture enabled (hda-duplex); false = playback only (hda-output)
+	Restart      string    // "" (never)|on-failure
+	Source       string    // human provenance of the merged fields
 }
 
 // projectCandidates returns candidate project config files for dir.
@@ -452,7 +454,7 @@ func specKeys() map[string]bool {
 		"template": true, "image_url": true, "cpus": true, "mem": true, "max_mem": true,
 		"shared": true, "forwards": true, "ssh": true, "vpn": true, "init": true,
 		"kernel": true, "machine": true, "memory_mode": true, "restart": true,
-		"gui": true, "window_color": true, "apps": true, "group_apps": true,
+		"gui": true, "window_color": true, "apps": true, "group_apps": true, "audio_capture": true,
 	}
 }
 
@@ -497,6 +499,10 @@ func (f *File) collectWarnings() {
 				f.Warnings = append(f.Warnings,
 					fmt.Sprintf("VM %q: window_color set but gui is off — the headerbar tint needs a GUI VM", name))
 			}
+		}
+		if vm.AudioCapture != nil && *vm.AudioCapture && (vm.GUI == nil || !*vm.GUI) {
+			f.Warnings = append(f.Warnings,
+				fmt.Sprintf("VM %q: audio_capture set but gui is off — microphone capture needs a GUI VM", name))
 		}
 	}
 	if f.Defaults.VPN != nil {
@@ -614,6 +620,9 @@ func (l *Loaded) Merge(name string) (*VM, error) {
 	if spec.GroupApps != nil {
 		vm.GroupApps = *spec.GroupApps
 	}
+	if spec.AudioCapture != nil {
+		vm.AudioCapture = *spec.AudioCapture
+	}
 	vm.Apps = spec.Apps
 	for i := range vm.SSH.Keys {
 		p, err := ExpandPath(vm.SSH.Keys[i])
@@ -688,6 +697,9 @@ func mergeSpec(dst *Spec, src Spec) {
 	}
 	if src.GroupApps != nil {
 		dst.GroupApps = src.GroupApps
+	}
+	if src.AudioCapture != nil {
+		dst.AudioCapture = src.AudioCapture
 	}
 }
 
