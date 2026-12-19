@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 )
 
 // quote renders a value for the desktop Exec= field: paths with spaces or
@@ -40,14 +41,32 @@ func stampIcon(color, icon, id, dataHome, magick, iconBase string, warn func(str
 		return "", false, false
 	}
 	wrote := false
+	// The sizes are independent renders: run them concurrently so stamping
+	// one icon costs roughly a single magick invocation, not eleven.
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	var firstErr error
 	for _, size := range stampSizes {
-		out := filepath.Join(iconBase, fmt.Sprintf("%dx%d", size, size), "apps", id+".png")
-		w, err := renderStamp(magick, src, color, size, out)
-		if err != nil {
-			warn("hosttags: stamping %q failed: %v", icon, err)
-			return "", false, false
-		}
-		wrote = wrote || w
+		wg.Add(1)
+		go func(size int) {
+			defer wg.Done()
+			out := filepath.Join(iconBase, fmt.Sprintf("%dx%d", size, size), "apps", id+".png")
+			w, err := renderStamp(magick, src, color, size, out)
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+				return
+			}
+			wrote = wrote || w
+		}(size)
+	}
+	wg.Wait()
+	if firstErr != nil {
+		warn("hosttags: stamping %q failed: %v", icon, firstErr)
+		return "", false, false
 	}
 	return id, true, wrote
 }

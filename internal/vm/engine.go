@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -273,6 +274,31 @@ func (e *Engine) Start(name string, opt StartOptions) (*State, error) {
 		return nil, e.diagFailure(launch, err)
 	}
 
+	// Host-side launcher/icon assets don't depend on the guest: generate them
+	// concurrently with boot and join before returning, so start pays
+	// max(boot, assets) instead of boot + assets. The deferred join also
+	// covers the error paths below — the CLI exits right after Start returns,
+	// so the sync must never outlive the call.
+	var assets sync.WaitGroup
+	if vm.GUI && len(vm.Apps) > 0 {
+		exe, _ := os.Executable()
+		if exe == "" {
+			exe = "microvm"
+		}
+		projectDir := ""
+		if e.Loaded.Project != nil {
+			projectDir = filepath.Dir(e.Loaded.Project.Path)
+		}
+		assets.Add(1)
+		go func() {
+			defer assets.Done()
+			hosttags.Sync(name, vm.WindowColor, vm.Apps, exe, projectDir, func(f string, a ...any) {
+				logf(f, a...)
+			})
+		}()
+		defer assets.Wait()
+	}
+
 	st := &State{
 		Name:      name,
 		PID:       -1, // real pid discovered below via qemu -pidfile
@@ -320,22 +346,6 @@ func (e *Engine) Start(name string, opt StartOptions) (*State, error) {
 	// (qmp.sock allows poweroff/injection, serial.sock gives a guest shell).
 	os.Chmod(qmpPath, 0o600)           //nolint:errcheck
 	os.Chmod(launch.SerialSock, 0o600) //nolint:errcheck
-
-	// Visible host launchers for the VM's GUI apps (best effort — warnings
-	// only; a missing icon or tool must never fail the start).
-	if vm.GUI && len(vm.Apps) > 0 {
-		exe, _ := os.Executable()
-		if exe == "" {
-			exe = "microvm"
-		}
-		projectDir := ""
-		if e.Loaded.Project != nil {
-			projectDir = filepath.Dir(e.Loaded.Project.Path)
-		}
-		hosttags.Sync(name, vm.WindowColor, vm.Apps, exe, projectDir, func(f string, a ...any) {
-			logf(f, a...)
-		})
-	}
 
 	if opt.Time {
 		logf("boot: QMP ready in %v", time.Since(t0).Round(time.Millisecond))
