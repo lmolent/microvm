@@ -195,7 +195,7 @@ func BuildArgs(l Launch) ([]string, error) {
 	if l.PidFile != "" {
 		args = append(args, "-pidfile", l.PidFile)
 	}
-	args = append(args, "-display", "none", "-daemonize")
+	args = append(args, "-vga", "none", "-display", "none", "-daemonize")
 	return args, nil
 }
 

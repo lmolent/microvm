@@ -40,6 +40,22 @@ CONFIG_KEYBOARD_ATKBD=n
 CONFIG_VGA_ARB=n
 CONFIG_VGA_CONSOLE=n
 CONFIG_DRM=n
+# headless virtio-only guest: drop subsystems nothing here can use. Each one
+# only adds boot-time init/probing work (and kernel size → slower decompress).
+# NOTE: keep INPUT/EVDEV — acpid reads the power button from /dev/input.
+CONFIG_SND=n
+CONFIG_SOUND=n
+CONFIG_USB=n
+CONFIG_WLAN=n
+CONFIG_CFG80211=n
+CONFIG_E100=n
+CONFIG_E1000=n
+CONFIG_E1000E=n
+CONFIG_SKY2=n
+CONFIG_MD_AUTODETECT=n
+# NB: kernel compression stays gzip (defconfig default). LZ4/ZSTD decompress
+# faster but need their host tool (lz4/zstd) to build the kernel — not worth a
+# new build dependency for ~50ms. Revisit only if that tool becomes standard.
 # keep the build lean & fast (no modules / BTF / debug info; objtool still runs
 # for mitigations support — requires libelf-dev on the host)
 CONFIG_STACK_VALIDATION=n

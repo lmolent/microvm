@@ -200,7 +200,11 @@ func (e *Engine) Start(name string, opt StartOptions) (*State, error) {
 	}
 
 	// kernel cmdline
-	appendCmd := "console=ttyS0 rw root=/dev/vda panic=-1"
+	// loglevel=4: print emerg..err to the console but suppress the info/notice
+	// bulk (~15KB) that dominates serial output during boot. init still echoes
+	// MICROVM_READY; panics always print. raid autodetect is off via
+	// CONFIG_MD_AUTODETECT=n.
+	appendCmd := "console=ttyS0 rw root=/dev/vda panic=-1 loglevel=4"
 	if kernelInit != "" {
 		appendCmd += " " + kernelInit
 	}

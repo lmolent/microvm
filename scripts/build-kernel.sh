@@ -115,28 +115,26 @@ if [ ! -f "$SRC/.microvm-src-ok" ]; then
 fi
 
 # --- configure (defconfig + fragment) ---------------------------------------
+# Always reconfigure from the fragment. It costs seconds next to the compile,
+# and trusting a stamp alone once reused a stale .config that never had the
+# fragment applied — silently producing an untrimmed kernel.
 CFG="$SRC/.config"
 FRAG="$SRC/.microvm-fragment"
 { cat "$FRAGMENT_FILE"; if [ -n "$EXTRA" ]; then cat "$EXTRA"; fi; } > "$FRAG"
-FRAGHASH=$(sha256sum "$FRAG" | cut -d' ' -f1)
-STAMP="$SRC/.microvm-fragment-hash"
-if [ ! -f "$CFG" ] || [ "$(cat "$STAMP" 2>/dev/null)" != "$FRAGHASH" ]; then
-    log "configuring kernel (defconfig + fragment)..."
-    make -C "$SRC" defconfig >/dev/null || fail "make defconfig failed"
-    SYMS="$SRC/.microvm-syms"
-    grep -E '^CONFIG_.*=[yn]$' "$FRAG" | sort > "$SYMS"
-    while IFS= read -r line; do
-        name=$(printf '%s' "$line" | cut -d= -f1 | sed 's/^CONFIG_//')
-        case "$line" in
-            *=n) flag="--disable" ;;
-            *)   flag="--enable" ;;
-        esac
-        ( cd "$SRC" && ./scripts/config --file .config "$flag" "$name" ) \
-            || fail "scripts/config $flag $name failed"
-    done < "$SYMS"
-    make -C "$SRC" olddefconfig >/dev/null || fail "make olddefconfig failed"
-    printf '%s' "$FRAGHASH" > "$STAMP"
-fi
+log "configuring kernel (defconfig + fragment)..."
+make -C "$SRC" defconfig >/dev/null || fail "make defconfig failed"
+SYMS="$SRC/.microvm-syms"
+grep -E '^CONFIG_.*=[yn]$' "$FRAG" | sort > "$SYMS"
+while IFS= read -r line; do
+    name=$(printf '%s' "$line" | cut -d= -f1 | sed 's/^CONFIG_//')
+    case "$line" in
+        *=n) flag="--disable" ;;
+        *)   flag="--enable" ;;
+    esac
+    ( cd "$SRC" && ./scripts/config --file .config "$flag" "$name" ) \
+        || fail "scripts/config $flag $name failed"
+done < "$SYMS"
+make -C "$SRC" olddefconfig >/dev/null || fail "make olddefconfig failed"
 
 # --- build -------------------------------------------------------------------
 JOBS=$(nproc 2>/dev/null || echo 4)
