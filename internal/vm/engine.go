@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"microvm/internal/config"
+	"microvm/internal/hosttags"
 	"microvm/internal/image"
 	"microvm/internal/kernel"
 	"microvm/internal/paths"
@@ -219,6 +220,13 @@ func (e *Engine) Start(name string, opt StartOptions) (*State, error) {
 		// uses the requested memory and can hand it back reliably.
 		appendCmd += " memhp_default_state=online_movable"
 	}
+	if vm.GUI && vm.WindowColor != "" {
+		// Per-VM headerbar tint for GUI VMs: the guest init reads this param
+		// off the cmdline and seeds the GTK user stylesheet. Resolved to a
+		// palette name or hex only (never contains spaces) so it survives the
+		// cmdline word-split; empty/invalid colors never reach here.
+		appendCmd += " microvm.window_color=" + vm.WindowColor
+	}
 
 	// machine fallback: microvm machine may be missing on old QEMU builds
 	machine := vm.Machine
@@ -312,6 +320,22 @@ func (e *Engine) Start(name string, opt StartOptions) (*State, error) {
 	// (qmp.sock allows poweroff/injection, serial.sock gives a guest shell).
 	os.Chmod(qmpPath, 0o600)           //nolint:errcheck
 	os.Chmod(launch.SerialSock, 0o600) //nolint:errcheck
+
+	// Visible host launchers for the VM's GUI apps (best effort — warnings
+	// only; a missing icon or tool must never fail the start).
+	if vm.GUI && len(vm.Apps) > 0 {
+		exe, _ := os.Executable()
+		if exe == "" {
+			exe = "microvm"
+		}
+		projectDir := ""
+		if e.Loaded.Project != nil {
+			projectDir = filepath.Dir(e.Loaded.Project.Path)
+		}
+		hosttags.Sync(name, vm.WindowColor, vm.Apps, exe, projectDir, func(f string, a ...any) {
+			logf(f, a...)
+		})
+	}
 
 	if opt.Time {
 		logf("boot: QMP ready in %v", time.Since(t0).Round(time.Millisecond))

@@ -38,21 +38,100 @@ const (
 
 // Spec is a (possibly partial) VM definition.
 type Spec struct {
-	Template string      `yaml:"template"`
-	ImageURL string      `yaml:"image_url"` // optional: download a prebuilt rootfs image from here
-	CPUs     *int        `yaml:"cpus"`
-	Mem      *Size       `yaml:"mem"`
-	MaxMem   *Size       `yaml:"max_mem"`
-	Shared   *string     `yaml:"shared"`
-	Forwards []Forward   `yaml:"forwards"`
-	SSH      *SSHSpec    `yaml:"ssh"`
-	VPN      *string     `yaml:"vpn"`
-	Init     *string     `yaml:"init"`
-	Kernel   *KernelSpec `yaml:"kernel"`
-	Machine  *string     `yaml:"machine"`
-	MemMode  *string     `yaml:"memory_mode"` // balloon | virtio-mem
-	GUI      *bool       `yaml:"gui"`         // gui profile: virtio-gpu + sound + GUI kernel
-	Restart  *string     `yaml:"restart"`
+	Template    string      `yaml:"template"`
+	ImageURL    string      `yaml:"image_url"` // optional: download a prebuilt rootfs image from here
+	CPUs        *int        `yaml:"cpus"`
+	Mem         *Size       `yaml:"mem"`
+	MaxMem      *Size       `yaml:"max_mem"`
+	Shared      *string     `yaml:"shared"`
+	Forwards    []Forward   `yaml:"forwards"`
+	SSH         *SSHSpec    `yaml:"ssh"`
+	VPN         *string     `yaml:"vpn"`
+	Init        *string     `yaml:"init"`
+	Apps        []AppSpec   `yaml:"apps"` // gui: launcher apps auto-tagged on the host
+	Kernel      *KernelSpec `yaml:"kernel"`
+	Machine     *string     `yaml:"machine"`
+	MemMode     *string     `yaml:"memory_mode"`  // balloon | virtio-mem
+	GUI         *bool       `yaml:"gui"`          // gui profile: virtio-gpu + sound + GUI kernel
+	WindowColor *string     `yaml:"window_color"` // gui: per-VM headerbar tint (palette name or #hex)
+	Restart     *string     `yaml:"restart"`
+}
+
+// AppSpec names a guest app whose launcher microvm creates on the host.
+// Accepts a shorthand string ("gnome-calculator") or a mapping to override
+// the WM_CLASS the guest window presents on the host (usually the binary
+// basename) and/or the host icon name ("org.gnome.Calculator").
+type AppSpec struct {
+	Name    string // guest app (binary basename; WM_CLASS defaults to it)
+	WMClass string // host WM_CLASS override ("") — what waypipe presents
+	Icon    string // host icon name override ("") — resolved automatically
+}
+
+func (a *AppSpec) UnmarshalYAML(n *yaml.Node) error {
+	if n.Kind == yaml.ScalarNode {
+		var s string
+		if err := n.Decode(&s); err != nil {
+			return err
+		}
+		a.Name = s
+		return nil
+	}
+	var m struct {
+		Name    string `yaml:"name"`
+		WMClass string `yaml:"wm_class"`
+		Icon    string `yaml:"icon"`
+	}
+	if err := n.Decode(&m); err != nil {
+		return err
+	}
+	*a = AppSpec{Name: m.Name, WMClass: m.WMClass, Icon: m.Icon}
+	return nil
+}
+
+// WindowColorNames maps friendly per-VM names to Qubes-style headerbar colors,
+// so each VM's windows are visually attributable like in Qubes.
+var WindowColorNames = map[string]string{
+	"red":     "#c01c28",
+	"green":   "#26a269",
+	"blue":    "#1a5fb4",
+	"yellow":  "#e5a50a",
+	"orange":  "#e66100",
+	"magenta": "#9141ac",
+	"cyan":    "#1a7c8e",
+	"brown":   "#865e32",
+	"black":   "#3d3846",
+}
+
+// ResolveWindowColor normalizes a window_color setting to a safe CSS color to
+// write into the guest's GTK config and pass to the kernel on the command line.
+// Accepted forms: a name from WindowColorNames, or a "#rgb"/"#rrggbb" hex
+// literal. Anything else is rejected (ok=false) — values flow into a generated
+// CSS file and a boot parameter, so only these injection-proof forms pass. When
+// ok is false the returned string is "" (no tint applied).
+func ResolveWindowColor(raw string) (css string, ok bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", false
+	}
+	if c, found := WindowColorNames[strings.ToLower(s)]; found {
+		return c, true
+	}
+	if strings.HasPrefix(s, "#") && (len(s) == 4 || len(s) == 7) && isHexDigits(s[1:]) {
+		return s, true
+	}
+	return "", false
+}
+
+func isHexDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if !(r >= '0' && r <= '9' || r >= 'a' && r <= 'f' || r >= 'A' && r <= 'F') {
+			return false
+		}
+	}
+	return true
 }
 
 // SSHSpec configures ssh access to the VM.
@@ -227,22 +306,24 @@ type Loaded struct {
 type VM struct {
 	Name string
 	// Effective definition
-	Template string
-	ImageURL string
-	CPUs     int
-	Mem      int64
-	MaxMem   int64
-	Shared   string // resolved absolute host path ("" = none)
-	Forwards []Forward
-	SSH      SSHSpec
-	VPN      string
-	Init     string // auto|busybox|systemd|/path
-	Kernel   KernelSpec
-	Machine  string
-	MemMode  string // balloon | virtio-mem
-	GUI      bool   // gui profile: virtio-gpu + sound + GUI kernel variant
-	Restart  string // "" (never)|on-failure
-	Source   string // human provenance of the merged fields
+	Template    string
+	ImageURL    string
+	CPUs        int
+	Mem         int64
+	MaxMem      int64
+	Shared      string // resolved absolute host path ("" = none)
+	Forwards    []Forward
+	SSH         SSHSpec
+	VPN         string
+	Init        string // auto|busybox|systemd|/path
+	Kernel      KernelSpec
+	Machine     string
+	MemMode     string    // balloon | virtio-mem
+	GUI         bool      // gui profile: virtio-gpu + sound + GUI kernel variant
+	WindowColor string    // resolved CSS headerbar tint ("") when window_color set
+	Apps        []AppSpec // visible host launchers created for guest apps
+	Restart     string    // "" (never)|on-failure
+	Source      string    // human provenance of the merged fields
 }
 
 // projectCandidates returns candidate project config files for dir.
@@ -369,7 +450,7 @@ func specKeys() map[string]bool {
 		"template": true, "image_url": true, "cpus": true, "mem": true, "max_mem": true,
 		"shared": true, "forwards": true, "ssh": true, "vpn": true, "init": true,
 		"kernel": true, "machine": true, "memory_mode": true, "restart": true,
-		"gui": true,
+		"gui": true, "window_color": true, "apps": true,
 	}
 }
 
@@ -393,9 +474,27 @@ func (f *File) collectWarnings() {
 					fmt.Sprintf("VM %q: init %q is not auto|busybox|systemd nor an absolute path", name, i))
 			}
 		}
+		for _, a := range vm.Apps {
+			if strings.TrimSpace(a.Name) == "" {
+				f.Warnings = append(f.Warnings, fmt.Sprintf("VM %q: apps entry without a name (use a string like 'foot' or the name:/wm_class:/icon: keys)", name))
+			}
+		}
+		if len(vm.Apps) > 0 && (vm.GUI == nil || !*vm.GUI) {
+			f.Warnings = append(f.Warnings,
+				fmt.Sprintf("VM %q: apps are host GUI launchers — they need gui: true", name))
+		}
 		if vm.Restart != nil && *vm.Restart != "" && *vm.Restart != "on-failure" {
 			f.Warnings = append(f.Warnings,
 				fmt.Sprintf("VM %q: restart %q not supported yet (on-failure)", name, *vm.Restart))
+		}
+		if vm.WindowColor != nil {
+			if _, ok := ResolveWindowColor(*vm.WindowColor); !ok {
+				f.Warnings = append(f.Warnings,
+					fmt.Sprintf("VM %q: unknown window_color %q (use a name like 'red'/'blue'/… or a hex like '#e01b24')", name, *vm.WindowColor))
+			} else if vm.GUI == nil || !*vm.GUI {
+				f.Warnings = append(f.Warnings,
+					fmt.Sprintf("VM %q: window_color set but gui is off — the headerbar tint needs a GUI VM", name))
+			}
 		}
 	}
 	if f.Defaults.VPN != nil {
@@ -506,6 +605,10 @@ func (l *Loaded) Merge(name string) (*VM, error) {
 	if spec.GUI != nil {
 		vm.GUI = *spec.GUI
 	}
+	if spec.WindowColor != nil {
+		vm.WindowColor, _ = ResolveWindowColor(*spec.WindowColor)
+	}
+	vm.Apps = spec.Apps
 	for i := range vm.SSH.Keys {
 		p, err := ExpandPath(vm.SSH.Keys[i])
 		if err != nil {
@@ -565,11 +668,17 @@ func mergeSpec(dst *Spec, src Spec) {
 	if src.MemMode != nil {
 		dst.MemMode = src.MemMode
 	}
+	if src.Apps != nil {
+		dst.Apps = src.Apps
+	}
 	if src.Restart != nil {
 		dst.Restart = src.Restart
 	}
 	if src.GUI != nil {
 		dst.GUI = src.GUI
+	}
+	if src.WindowColor != nil {
+		dst.WindowColor = src.WindowColor
 	}
 }
 

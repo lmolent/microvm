@@ -213,25 +213,110 @@ minimal and fast):
 
 ```bash
 make kernel-gui    # guest kernel: virtio-gpu + Intel HDA sound
-make image-gui     # guest image: Mesa, waypipe, ALSA
+make image-gui     # guest image: Mesa (GL + Vulkan/Venus), waypipe, ALSA
 ```
 
 What you get:
 
-- **3D acceleration (virgl):** a `virtio-gpu` device whose 3D rendering is done
-  by the host's `virglrenderer` on your real GPU. Guest Mesa reports
-  `virgl (… radeonsi …)` — verified on an AMD/radeonsi host.
+- **GPU acceleration:** a `virtio-gpu` device — **OpenGL** via virgl and
+  **Vulkan via Venus** (`venus=on,blob=on,hostmem` on the device), so rendering
+  runs on your real host GPU (`virglrenderer` → `radv`/…). Verified: the guest
+  enumerates the host's AMD Radeon as an `INTEGRATED_GPU` Vulkan device through
+  Venus. This is required for GTK apps — GTK 4.16+ dropped its GL renderer and
+  uses Vulkan; without the Venus bits Mesa silently falls back to software
+  (`lavapipe`/`llvmpipe`).
 - **Sound:** an Intel HDA card routed to the host audio server (PipeWire) via
   QEMU's `-audiodev pipewire`.
-- **Display:** the image ships `waypipe` to forward a single Wayland app to the
-  host compositor; the VM itself stays headless (no QEMU window).
+- **Display:** a single Wayland app runs in the VM and its window appears on
+  your host desktop — the VM itself stays headless (no QEMU window).
+
+Running a GUI app:
+
+```bash
+microvm start dev
+microvm gui dev -- foot        # foot window shows up on the host desktop
+```
+
+`microvm gui <vm> -- <app>` forwards the app with [waypipe](https://waypipe.pages.freedesktop.org/)
+over **vsock** (a QEMU `vhost-vsock` device, one per GUI VM): the host runs
+`waypipe client` (renders the window), the guest runs `waypipe server <app>`
+(launches the app). SSH is only used to launch the guest side — the display
+data never goes through SSH. The app's window is a native window on your host;
+closing it exits the app.
+
+Host requirements (one-time):
+
+```bash
+sudo apt install waypipe            # the waypipe client
+sudo modprobe vhost_vsock           # vsock host transport
+# give your user access to the vsock device (or add a udev rule):
+sudo setfacl -m u:$USER:rw /dev/vhost-vsock
+```
+
+#### Per-VM window color
+
+Qubes tints each VM's window decorations so you can tell at a glance which VM
+a window belongs to. `window_color` does the same here: it colors the CSD
+titlebar (headerbar) of every app that VM launches.
+
+```yaml
+vms:
+  dev:
+    gui: true
+    window_color: red       # a name, or a hex like "#e01b24"
+```
+
+Names (`red green blue yellow orange magenta cyan brown black`) map to fixed
+colors; any `#rgb`/`#rrggbb` passes through. The resolved color is passed on the
+kernel command line (`microvm.window_color=…`) and the busybox init writes it to
+the guest user's `~/.config/gtk-4.0/gtk.css`, so the tint applies to all that
+VM's GTK apps automatically. It is applied per-boot, not baked: the shared
+rootfs image holds no color, so each instance tints itself from its own config.
+Requires `gui: true` (the tint needs a GTK desktop to matter).
+
+#### App launchers (`apps:`)
+
+A window forwarded over waypipe reaches your compositor as an anonymous
+surface — mutter knows it only by its `WM_CLASS` (the guest app's app id) and
+implements no icon protocol, so without help such windows never group and show
+a generic icon. The `apps:` list fixes this the supported way: at VM start,
+microvm generates a visible launcher for each app in your user session
+(`$XDG_DATA_HOME/applications/microvm-<vm>-<app>.desktop` plus a wrapper
+script), so the app appears in the GNOME app grid and clicking it boots the VM
+(if needed) and runs `microvm gui <vm> -- <app>`:
+
+```yaml
+vms:
+  dev:
+    gui: true
+    window_color: red
+    apps:
+      - gnome-calculator              # shorthand: the guest binary name
+      - name: foot                    # full form with overrides
+        wm_class: foot                # host WM_CLASS to match (default: name)
+        icon: org.gnome.foot          # host icon name (default: auto-detected)
+```
+
+Icon names resolve automatically: microvm looks for an installed host
+`.desktop` whose `Exec` launches the same binary and uses its `Icon`. When
+`window_color` is set and ImageMagick is installed, the icon is additionally
+stamped with a corner dot in the VM color (written under your user icon theme
+as `microvm-<vm>-<app>`) — the Qubes-style cue of which VM owns which window.
+Everything is generated under `$XDG_DATA_HOME` only (never root), is
+content-diffed (unchanged launchers are not rewritten), and launchers of apps
+removed from the config are pruned automatically. Failures (no matching icon,
+missing ImageMagick) degrade to warnings — they never fail VM start.
 
 Notes:
 
-- busybox guests have no udev, so init makes `/dev/dri/*` and `/dev/snd/*`
-  accessible to the guest user (an isolated single-user microVM).
+- busybox guests have no udev, so init makes `/dev/dri/*`, `/dev/snd/*` and
+  `/dev/vsock` accessible to the guest user (an isolated single-user microVM).
 - The GUI kernel needs `CONFIG_SND_HDA_GENERIC` — QEMU's emulated HDA codec
-  (vendor `0x1af4`) is matched by the generic codec parser.
+  (vendor `0x1af4`) is matched by the generic codec parser — plus the vsock
+  drivers (`CONFIG_VSOCKETS`, `CONFIG_VIRTIO_VSOCKETS`).
+- The guest needs `waypipe` too (the GUI image ships it). vsock ports below
+  1024 are privileged, so each VM's waypipe port is derived from its vsock CID
+  (`CID + 1024`); CIDs are unique per running VM.
 
 ## Runtime notes
 

@@ -144,6 +144,24 @@ if [ -d /dev/snd ]; then
 fi
 [ -e /dev/vsock ] && chmod 666 /dev/vsock 2>/dev/null || true
 
+# --- GUI: per-VM headerbar tint (window_color) --------------------------------
+# microvm passes the resolved CSS color of this VM (window_color config → a
+# "microvm.window_color=..." kernel cmdline param). Seed the guest user's GTK
+# stylesheet so CSD titlebars (headerbars) render tinted — the Qubes-style cue
+# for which VM a window belongs to. Apps launched by the GUI user read this at
+# startup. Written each boot from the cmdline value (per-VM, not baked, since
+# the rootfs image is shared across instances). No-op without window_color.
+_wc_color=$(busybox sed -n 's/.*microvm\.window_color=\([^ ]*\).*/\1/p' /proc/cmdline 2>/dev/null | busybox head -n1)
+if [ -n "$_wc_color" ] && [ -n "$GUEST" ] && [ -d "/home/$GUEST" ]; then
+  _wc_uid=$(id -u "$GUEST" 2>/dev/null)
+  _wc_gid=$(id -g "$GUEST" 2>/dev/null)
+  _gtk_dir="/home/$GUEST/.config/gtk-4.0"
+  busybox mkdir -p "$_gtk_dir" 2>/dev/null || true
+  printf 'headerbar {\n  background-color: %s;\n  background-image: none;\n}\n' "$_wc_color" >"$_gtk_dir/gtk.css"
+  [ -n "$_wc_uid" ] && busybox chown -R "$_wc_uid:$_wc_gid" "/home/$GUEST/.config" 2>/dev/null || true
+  echo "[init] window_color headerbar tint: $_wc_color"
+fi
+
 # --- serial console ---
 busybox getty 115200 ttyS0 >/dev/console 2>&1 &
 
