@@ -881,8 +881,19 @@ const vsockPortOffset = 1024
 // runtime socket; init creates /run/user/<uid> and the guest uid matches the
 // host uid (see provision.sh).
 func cmdGUI(args []string) error {
+	// --no-gpu blocks waypipe's DMABUF (GPU-memory) transfers, falling back to
+	// shared memory. Needed for apps rendering through virtio-gpu Venus: their
+	// dmabuf format modifiers are rejected by waypipe's Vulkan import
+	// (ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT), which kills the
+	// Wayland connection. The guest still renders on the GPU (Venus); only the
+	// host transfer path changes from zero-copy dmabuf to a shm copy.
+	noGPU := false
+	if len(args) > 0 && args[0] == "--no-gpu" {
+		noGPU = true
+		args = args[1:]
+	}
 	if len(args) < 1 {
-		return fmt.Errorf("usage: microvm gui <vm> -- <app> [args...]")
+		return fmt.Errorf("usage: microvm gui [--no-gpu] <vm> -- <app> [args...]")
 	}
 	name := args[0]
 	rest := args[1:]
@@ -911,7 +922,11 @@ func cmdGUI(args []string) error {
 		return err
 	}
 	defer os.Remove(clientLog.Name()) //nolint:errcheck
-	client := exec.Command("waypipe", "--vsock", "-s", strconv.Itoa(port), "client")
+	clientArgs := []string{"--vsock", "-s", strconv.Itoa(port)}
+	if noGPU {
+		clientArgs = append(clientArgs, "--no-gpu")
+	}
+	client := exec.Command("waypipe", append(clientArgs, "client")...)
 	client.Stdout, client.Stderr = clientLog, clientLog
 	if err := client.Start(); err != nil {
 		clientLog.Close() //nolint:errcheck
@@ -947,8 +962,12 @@ func cmdGUI(args []string) error {
 	for i, a := range app {
 		quoted[i] = shellQuote(a)
 	}
-	remote := fmt.Sprintf("XDG_RUNTIME_DIR=/run/user/%d waypipe --vsock -s 2:%d server %s",
-		os.Getuid(), port, strings.Join(quoted, " "))
+	gpuArg := ""
+	if noGPU {
+		gpuArg = "--no-gpu "
+	}
+	remote := fmt.Sprintf("XDG_RUNTIME_DIR=/run/user/%d waypipe --vsock -s 2:%d %sserver %s",
+		os.Getuid(), port, gpuArg, strings.Join(quoted, " "))
 	sshArgs = append(sshArgs, conn.User+"@"+conn.Host, remote)
 
 	guest := exec.Command("ssh", sshArgs...)
