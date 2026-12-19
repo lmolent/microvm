@@ -51,6 +51,7 @@ type Spec struct {
 	Kernel   *KernelSpec `yaml:"kernel"`
 	Machine  *string     `yaml:"machine"`
 	MemMode  *string     `yaml:"memory_mode"` // balloon | virtio-mem
+	GUI      *bool       `yaml:"gui"`         // gui profile: virtio-gpu + sound + GUI kernel
 	Restart  *string     `yaml:"restart"`
 }
 
@@ -239,6 +240,7 @@ type VM struct {
 	Kernel   KernelSpec
 	Machine  string
 	MemMode  string // balloon | virtio-mem
+	GUI      bool   // gui profile: virtio-gpu + sound + GUI kernel variant
 	Restart  string // "" (never)|on-failure
 	Source   string // human provenance of the merged fields
 }
@@ -367,6 +369,7 @@ func specKeys() map[string]bool {
 		"template": true, "image_url": true, "cpus": true, "mem": true, "max_mem": true,
 		"shared": true, "forwards": true, "ssh": true, "vpn": true, "init": true,
 		"kernel": true, "machine": true, "memory_mode": true, "restart": true,
+		"gui": true,
 	}
 }
 
@@ -500,6 +503,9 @@ func (l *Loaded) Merge(name string) (*VM, error) {
 	if spec.Restart != nil {
 		vm.Restart = *spec.Restart
 	}
+	if spec.GUI != nil {
+		vm.GUI = *spec.GUI
+	}
 	for i := range vm.SSH.Keys {
 		p, err := ExpandPath(vm.SSH.Keys[i])
 		if err != nil {
@@ -561,6 +567,9 @@ func mergeSpec(dst *Spec, src Spec) {
 	}
 	if src.Restart != nil {
 		dst.Restart = src.Restart
+	}
+	if src.GUI != nil {
+		dst.GUI = src.GUI
 	}
 }
 

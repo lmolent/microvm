@@ -43,6 +43,8 @@ type Launch struct {
 	PidFile      string // qemu writes its pid here (-pidfile)
 	ConsoleStdio bool   // foreground mode: serial on stdio
 	NoReboot     bool
+	GPU          bool // gui profile: virtio-gpu (3D via host virglrenderer)
+	Audio        bool // gui profile: Intel HDA sound card -> host audio
 }
 
 // sizeArg formats a byte count using an explicit unit suffix. QEMU's machine
@@ -173,6 +175,25 @@ func BuildArgs(l Launch) ([]string, error) {
 		args = append(args, "-device", dev("virtio-balloon-device", "virtio-balloon-pci")+",free-page-reporting=on")
 	}
 
+	// GUI profile: virtio-gpu with GL (virgl 3D, rendered by the host's
+	// virglrenderer) and an Intel HDA sound card routed to the host audio
+	// server. The GL variant of virtio-gpu is a separate device (there is no
+	// `gl=` property on the base device); q35 uses the ICH9 HDA controller.
+	if l.GPU {
+		args = append(args, "-device", dev("virtio-gpu-gl-device", "virtio-gpu-gl-pci"))
+	}
+	if l.Audio {
+		hda := "intel-hda"
+		if machine == "q35" {
+			hda = "ich9-intel-hda"
+		}
+		args = append(args,
+			"-audiodev", "pipewire,id=snd0",
+			"-device", hda,
+			"-device", "hda-duplex,audiodev=snd0",
+		)
+	}
+
 	// serial console
 	switch {
 	case l.ConsoleStdio:
@@ -195,7 +216,14 @@ func BuildArgs(l Launch) ([]string, error) {
 	if l.PidFile != "" {
 		args = append(args, "-pidfile", l.PidFile)
 	}
-	args = append(args, "-vga", "none", "-display", "none", "-daemonize")
+	// GUI profile needs a GL-capable display backend for virtio-gpu-gl (virgl
+	// 3D). egl-headless provides EGL/GL with no window; the app itself is
+	// displayed separately (waypipe / VNC), not through QEMU's local display.
+	display := "none"
+	if l.GPU {
+		display = "egl-headless,gl=on"
+	}
+	args = append(args, "-vga", "none", "-display", display, "-daemonize")
 	return args, nil
 }
 

@@ -116,6 +116,19 @@ if [ -x /usr/sbin/acpid ]; then
   fi
 fi
 
+# --- GUI: DRM + sound device access -----------------------------------------
+# busybox guests have no udev, so devtmpfs leaves /dev/dri/* and /dev/snd/*
+# as root:root 600 — Mesa can't reach virtio-gpu (silent llvmpipe fallback, no
+# virgl 3D) and ALSA can't open the sound card ("cannot find card"). The guest
+# is an isolated single-user microVM, so make these nodes accessible. No-op for
+# headless VMs (no virtio-gpu / sound card → no such devices).
+if [ -d /dev/dri ]; then
+  chmod 666 /dev/dri/* 2>/dev/null || true
+fi
+if [ -d /dev/snd ]; then
+  chmod 666 /dev/snd/* 2>/dev/null || true
+fi
+
 # --- serial console ---
 busybox getty 115200 ttyS0 >/dev/console 2>&1 &
 

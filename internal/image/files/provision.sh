@@ -194,6 +194,19 @@ else
   log "no mise tarball provided — skipping mise install"
 fi
 
+# --- GUI profile packages ----------------------------------------------------
+# gui: true images bake in the userspace a GUI guest needs on top of the GUI
+# kernel (DRM_VIRTIO_GPU + SND_HDA): Mesa for virtio-gpu/virgl 3D, waypipe for
+# single-app display forwarding, ALSA for audio to the emulated HDA card.
+if [ -n "${GUI:-}" ]; then
+  log "installing GUI profile packages"
+  case "$PM" in
+    apt) install_pkgs libgl1-mesa-dri libegl1 libgles2 mesa-utils waypipe libasound2 alsa-utils ;;
+    apk) install_pkgs mesa-dri-gallium mesa-utils waypipe alsa-utils alsa-lib || log "WARNING: some alpine GUI packages unavailable" ;;
+    dnf) install_pkgs mesa-dri-drivers waypipe alsa-utils alsa-lib || log "WARNING: some GUI packages unavailable" ;;
+  esac
+fi
+
 # --- ssh keys ---------------------------------------------------------------
 if [ -s /etc/microvm/ssh-keys.txt ]; then
   SSHDIR="/home/$GUEST_USER/.ssh"

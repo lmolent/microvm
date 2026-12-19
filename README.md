@@ -197,6 +197,42 @@ mise install            # installs the tools from mise.toml (needs network)
   `scripts/build-image.sh` detects source changes via a source hash and
   rebuilds automatically.
 
+### GUI applications
+
+`gui: true` gives a VM hardware-accelerated graphics and sound:
+
+```yaml
+vms:
+  dev:
+    template: debian
+    gui: true
+```
+
+Build the GUI artifacts once (separate cache entries — headless VMs stay
+minimal and fast):
+
+```bash
+make kernel-gui    # guest kernel: virtio-gpu + Intel HDA sound
+make image-gui     # guest image: Mesa, waypipe, ALSA
+```
+
+What you get:
+
+- **3D acceleration (virgl):** a `virtio-gpu` device whose 3D rendering is done
+  by the host's `virglrenderer` on your real GPU. Guest Mesa reports
+  `virgl (… radeonsi …)` — verified on an AMD/radeonsi host.
+- **Sound:** an Intel HDA card routed to the host audio server (PipeWire) via
+  QEMU's `-audiodev pipewire`.
+- **Display:** the image ships `waypipe` to forward a single Wayland app to the
+  host compositor; the VM itself stays headless (no QEMU window).
+
+Notes:
+
+- busybox guests have no udev, so init makes `/dev/dri/*` and `/dev/snd/*`
+  accessible to the guest user (an isolated single-user microVM).
+- The GUI kernel needs `CONFIG_SND_HDA_GENERIC` — QEMU's emulated HDA codec
+  (vendor `0x1af4`) is matched by the generic codec parser.
+
 ## Runtime notes
 
 - Uses `podman` when available, else a working `docker` (a broken

@@ -20,9 +20,11 @@ VERSION  ?= latest
 FRAGMENT ?=
 TEMPLATE ?= debian
 VPN      ?= none
-USER     ?= guest
+# GUEST_USER (not USER): the environment's USER would leak in and `?=` would
+# not override it, building the image under the host user instead of "guest".
+GUEST_USER ?= guest
 
-.PHONY: all build install kernel image e2e test vet clean
+.PHONY: all build install kernel kernel-gui image image-gui e2e test vet clean
 
 all: build
 
@@ -40,9 +42,17 @@ install: build
 kernel:
 	./scripts/build-kernel.sh $(VERSION) $(FRAGMENT)
 
-## image: zbuilduje guest image do cache (TEMPLATE= VPN= USER=)
+## kernel-gui: zbuilduje GUI guest kernel (virtio-gpu + HDA sound) do cache
+kernel-gui:
+	./scripts/build-kernel.sh $(VERSION) internal/kernel/kernel-gui.fragment
+
+## image: zbuilduje guest image do cache (TEMPLATE= VPN= GUEST_USER=)
 image:
-	./scripts/build-image.sh $(TEMPLATE) $(VPN) $(USER) $(shell id -u) $(shell id -g)
+	./scripts/build-image.sh $(TEMPLATE) $(VPN) $(GUEST_USER) $(shell id -u) $(shell id -g)
+
+## image-gui: zbuilduje GUI image variantu (GUI balíky, väčší disk) do cache
+image-gui:
+	GUI=1 ./scripts/build-image.sh $(TEMPLATE) $(VPN) $(GUEST_USER) $(shell id -u) $(shell id -g)
 
 ## e2e: spustí end-to-end smoke test
 e2e: build

@@ -103,7 +103,7 @@ func (e *Engine) Start(name string, opt StartOptions) (*State, error) {
 		extraFrag = p
 	}
 	t0 := time.Now()
-	kernelPath, err := kernel.Ensure(vm.Kernel.Version, extraFrag, vm.Kernel.URL, logf)
+	kernelPath, err := kernel.Ensure(vm.Kernel.Version, extraFrag, vm.GUI, vm.Kernel.URL, logf)
 	if err != nil {
 		return nil, err
 	}
@@ -119,6 +119,7 @@ func (e *Engine) Start(name string, opt StartOptions) (*State, error) {
 		SSHUser:  vm.SSH.User,
 		HostUID:  os.Getuid(),
 		ImageURL: vm.ImageURL,
+		GUI:      vm.GUI,
 		Logf:     logf,
 	})
 	if err != nil {
@@ -241,6 +242,8 @@ func (e *Engine) Start(name string, opt StartOptions) (*State, error) {
 		SerialSock: filepath.Join(stateDir, "serial.sock"),
 		QMPPath:    qmpPath,
 		PidFile:    pidFile,
+		GPU:        vm.GUI,
+		Audio:      vm.GUI,
 	}
 	if launch.SerialSock != "" {
 		os.Remove(launch.SerialSock)

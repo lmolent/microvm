@@ -1,0 +1,26 @@
+# microvm GUI kernel overlay — applied ON TOP of kernel.fragment (headless).
+#
+# The `gui: true` profile builds the kernel as: kernel.fragment + this file,
+# so the =y entries here override the headless fragment's =n (fragments are
+# concatenated and applied in sorted order; =y sorts after =n and wins).
+#
+# Enables what a GUI guest needs that the headless kernel drops:
+#   - virtio-gpu (+ KMS): the virtual GPU; 3D (virgl) is rendered by the HOST's
+#     virglrenderer, the guest just needs the virtio-gpu DRM driver.
+#   - Intel HDA sound: QEMU's -device intel-hda + hda-duplex.
+#
+# Build with: make kernel-gui
+#   (scripts/build-kernel.sh <version> internal/kernel/kernel-gui.fragment)
+CONFIG_DRM=y
+CONFIG_DRM_VIRTIO_GPU=y
+CONFIG_DRM_VIRTIO_GPU_KMS=y
+CONFIG_SOUND=y
+CONFIG_SND=y
+CONFIG_SND_HDA_INTEL=y
+CONFIG_SND_HDA_ACPI=y
+# generic HD-audio codec parser — QEMU's emulated HDA codec (vendor 0x1af4)
+# is matched by the generic parser; without it the controller finds the codec
+# on the link but cannot configure it ("Cannot probe codecs").
+CONFIG_SND_HDA_GENERIC=y
+CONFIG_SND_PCM=y
+CONFIG_SND_TIMER=y

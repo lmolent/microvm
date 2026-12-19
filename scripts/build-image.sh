@@ -28,6 +28,9 @@ GUEST_USER="${3:-guest}"
 HOST_UID="${4:-$(id -u)}"
 HOST_GID="${5:-$(id -g)}"
 KEYS="${6:-}"
+# GUI=1 builds the gui-profile image variant (GUI packages baked in, separate
+# cache entry). Mirrors the `gui: true` VM config and image.Spec.GUI.
+GUI="${GUI:-}"
 
 log()  { echo "[build-image] $*"; }
 fail() { echo "[build-image] ERROR: $*" >&2; exit 1; }
@@ -38,6 +41,7 @@ command -v podman >/dev/null 2>&1 || fail "podman is required to build images"
 # --- cache + build context locations ----------------------------------------
 san() { printf '%s' "$1" | tr -c 'a-zA-Z0-9._-' '-'; }
 NAME_TAG="$(san "$TEMPLATE")-$(san "$VPN")-$(san "$GUEST_USER")-$HOST_UID"
+[ -n "$GUI" ] && NAME_TAG="$NAME_TAG-gui"
 DIR="$CACHE/images/$NAME_TAG"
 META="$DIR/meta.json"
 ROOTFS="$DIR/rootfs.tar"
@@ -85,6 +89,7 @@ GUEST_USER="$GUEST_USER"
 HOST_UID=$HOST_UID
 HOST_GID=$HOST_GID
 MISE_VERSION="$MISE_VERSION"
+GUI="$GUI"
 EOF
 
 # --- mise artifact (downloaded + checksum-verified here, on the host) --------

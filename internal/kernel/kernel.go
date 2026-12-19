@@ -32,6 +32,13 @@ import (
 //go:embed kernel.fragment
 var defaultFragment []byte
 
+// guiFragment is the GUI overlay (kernel-gui.fragment), concatenated on top of
+// defaultFragment for the `gui: true` profile. Embedded only to hash the cache
+// path; scripts/build-kernel.sh builds the GUI kernel with the same file.
+//
+//go:embed kernel-gui.fragment
+var guiFragment []byte
+
 // pinnedFallbackVersion is used when releases.json cannot be fetched. It is a
 // current LTS (longterm) release; keep it in the LTS line tracked by
 // kernel.version.
@@ -74,8 +81,11 @@ func hashOf(version, content string) string {
 // fragment file), finding it in the cache or downloading it from url. It never
 // builds; when neither is available it points the user at `make kernel`.
 //
+// gui adds the embedded GUI overlay (kernel-gui.fragment) on top of the base
+// fragment, selecting the GUI kernel variant.
+//
 // url may contain a {version} placeholder. An empty url disables downloading.
-func Ensure(version, extraFragment, url string, logf func(string, ...any)) (string, error) {
+func Ensure(version, extraFragment string, gui bool, url string, logf func(string, ...any)) (string, error) {
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
@@ -87,12 +97,15 @@ func Ensure(version, extraFragment, url string, logf func(string, ...any)) (stri
 		version = v
 	}
 	content := ""
+	if gui {
+		content += string(guiFragment)
+	}
 	if extraFragment != "" {
 		b, err := os.ReadFile(extraFragment)
 		if err != nil {
 			return "", fmt.Errorf("extra fragment %s: %w", extraFragment, err)
 		}
-		content = string(b)
+		content += string(b)
 	}
 	hash := hashOf(version, content)
 	dir := cachePath(version, hash)

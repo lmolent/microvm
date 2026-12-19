@@ -24,6 +24,7 @@ type Spec struct {
 	SSHUser  string // guest user name (default guest)
 	HostUID  int    // host user uid — part of the cache identity
 	ImageURL string // optional: download a prebuilt rootfs.img from here
+	GUI      bool   // gui profile: GUI packages baked in (separate cache entry)
 	Logf     func(string, ...any)
 }
 
@@ -42,9 +43,12 @@ type Built struct {
 
 // cacheDir computes the image cache directory. Must match scripts/build-image.sh:
 //
-//	<cache>/images/<template>-<vpn>-<user>-<uid>/
+//	<cache>/images/<template>-<vpn>-<user>-<uid>[-gui]/
 func cacheDir(spec Spec) string {
 	name := fmt.Sprintf("%s-%s-%s-%d", san(spec.Template), san(spec.VPN), san(spec.SSHUser), spec.HostUID)
+	if spec.GUI {
+		name += "-gui"
+	}
 	return filepath.Join(paths.CacheDir(), "images", name)
 }
 
