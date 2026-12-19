@@ -28,28 +28,28 @@ func wrapperPath(binDir, id string) string {
 
 // stampIcon renders every standard hicolor size of the resolved icon with a
 // corner dot in the VM color, writing them under the user icon theme as the
-// private asset name. Returns the stamped icon name (== id) when at least one
-// size was written or already present, and false when stamping is impossible
-// (no source file, magick failure) — the caller then keeps the plain icon.
-func stampIcon(color, icon, id, name, dataHome, magick, iconBase string, warn func(string, ...any)) (string, bool) {
+// private asset name. Returns the stamped icon name (== id) and true when the
+// stamp is in place, false when stamping is impossible (no source file,
+// magick failure) — the caller then keeps the plain icon. wrote reports
+// whether any file actually changed on disk; that is what triggers the
+// icon-cache refresh, so unchanged starts stay quiet.
+func stampIcon(color, icon, id, dataHome, magick, iconBase string, warn func(string, ...any)) (string, bool, bool) {
 	src := locateIconSrc(icon, dataHome)
 	if src == "" {
 		warn("hosttags: VM icon %q has no installed file to stamp — plain icon kept", icon)
-		return "", false
+		return "", false, false
 	}
 	wrote := false
 	for _, size := range stampSizes {
 		out := filepath.Join(iconBase, fmt.Sprintf("%dx%d", size, size), "apps", id+".png")
-		if err := renderStamp(magick, src, color, size, out); err != nil {
+		w, err := renderStamp(magick, src, color, size, out)
+		if err != nil {
 			warn("hosttags: stamping %q failed: %v", icon, err)
-			return "", false
+			return "", false, false
 		}
-		wrote = true
+		wrote = wrote || w
 	}
-	if !wrote {
-		return "", false
-	}
-	return id, true
+	return id, true, wrote
 }
 
 // stampSizes are the hicolor sizes emitted for a color-dotted icon: taskbar,
@@ -61,7 +61,8 @@ var stampSizes = []int{16, 22, 24, 32, 36, 40, 48, 64, 72, 96, 128}
 // in the bottom-right corner. The render goes to a buffer and is compared
 // byte-for-byte with what is already on disk, so an unchanged icon (and an
 // unchanged color) is never rewritten — while a changed window_color, source
-// icon, or renderer always yields a fresh stamp.
+// icon, or renderer always yields a fresh stamp. Returns whether anything was
+// written.
 //
 // Two ImageMagick quirks are handled explicitly:
 //   - `-background none` must precede the source and the output forced through
@@ -70,7 +71,7 @@ var stampSizes = []int{16, 22, 24, 32, 36, 40, 48, 64, 72, 96, 128}
 //   - `-strip` drops the date:create/modify/timestamp tEXt chunks ImageMagick
 //     embeds by default — those carry a per-run timestamp, which would make
 //     the bytes differ on every run and defeat the idempotence check below.
-func renderStamp(magick, src, color string, size int, out string) error {
+func renderStamp(magick, src, color string, size int, out string) (bool, error) {
 	// A polished badge rather than a bare blob: a solid color dot ringed by a
 	// thin white border, lifted by a soft drop shadow and given a glossy
 	// highlight, inset slightly from the corner so it reads as a deliberate
@@ -138,15 +139,15 @@ func renderStamp(magick, src, color string, size int, out string) error {
 	cmd.Stdout = &img
 	cmd.Stderr = &errb
 	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("%s: %s", strings.TrimSpace(errb.String()), err)
+		return false, fmt.Errorf("%s: %s", strings.TrimSpace(errb.String()), err)
 	}
 	if old, err := os.ReadFile(out); err == nil && bytes.Equal(old, img.Bytes()) {
-		return nil // identical stamp already on disk
+		return false, nil // identical stamp already on disk
 	}
 	if err := os.MkdirAll(filepath.Dir(out), 0o755); err != nil {
-		return err
+		return false, err
 	}
-	return os.WriteFile(out, img.Bytes(), 0o644)
+	return true, os.WriteFile(out, img.Bytes(), 0o644)
 }
 
 // prune removes this VM's generated launchers and wrapper scripts whose apps

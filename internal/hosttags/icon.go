@@ -111,6 +111,20 @@ func cutPrefixTrimmed(line, key string) (string, bool) {
 	return "", false
 }
 
+// themeBases lists the directories scanned for installed icon themes beyond
+// hicolor (XDG data icons, ~/.icons, system icon directories).
+func themeBases(dataHome string) []string {
+	bases := []string{
+		filepath.Join(dataHome, "icons"),
+		"/usr/share/icons",
+		"/usr/local/share/icons",
+	}
+	if h, err := os.UserHomeDir(); err == nil {
+		bases = append(bases, filepath.Join(h, ".icons"))
+	}
+	return bases
+}
+
 // locateIconSrc resolves an icon name to the first source file present in the
 // installed themes, probing sizes largest-first. Returns "" when nothing can
 // be found or stamped — the caller then falls back to naming the plain icon.
@@ -126,6 +140,20 @@ func locateIconSrc(icon, dataHome string) string {
 		filepath.Join(dataHome, "icons", "hicolor"),
 		"/usr/share/icons/hicolor",
 		"/usr/local/share/icons/hicolor",
+	}
+	// other installed themes (Yaru, Adwaita, …) may hold the only copy of an
+	// icon; probe them after hicolor.
+	for _, base := range themeBases(dataHome) {
+		themes, err := os.ReadDir(base)
+		if err != nil {
+			continue
+		}
+		for _, t := range themes {
+			if !t.IsDir() || t.Name() == "hicolor" || t.Name() == "default" {
+				continue
+			}
+			roots = append(roots, filepath.Join(base, t.Name()))
+		}
 	}
 	for _, size := range sizeSearch {
 		for _, ext := range exts {
