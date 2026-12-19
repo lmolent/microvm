@@ -66,6 +66,8 @@ func main() {
 		err = cmdBalloon(args)
 	case "ssh":
 		err = cmdSSH(args)
+	case "gui":
+		err = cmdGUI(args)
 	case "run":
 		err = cmdRun(args)
 	case "version", "--version":
@@ -111,6 +113,8 @@ commands:
   ssh config-install    add Include ~/.config/microvm/ssh_config to ~/.ssh/config
   ssh config-uninstall  remove it again
   ssh <vm> [-- cmd..]   ssh into a running VM (or pass a command after --)
+  gui <vm> -- <app..>   run a GUI app in a running (gui: true) VM and show its
+                        window on the host Wayland desktop (via waypipe + vsock)
   run [flags]           ad-hoc VM without config (see: microvm run --help)
   version               print version
 
@@ -858,6 +862,126 @@ func liveHint(name string) string {
 		return " (VM is running: the key applies after restart, or add it manually via `microvm ssh " + name + "`)"
 	}
 	return ""
+}
+
+// vsockPortOffset maps a VM's vsock CID to the waypipe vsock port the host
+// client listens on. vsock ports below 1024 are privileged (the kernel requires
+// CAP_NET_BIND_SERVICE), so the offset keeps every GUI VM's port unprivileged.
+// CIDs are unique among running VMs, so the derived ports are too.
+const vsockPortOffset = 1024
+
+// cmdGUI runs a GUI application inside a running VM and displays its window on
+// the host Wayland desktop. Transport is waypipe over vsock (no SSH data path):
+//
+//	host:  waypipe --vsock -s <cid+1024> client   (listens, renders windows)
+//	guest: waypipe --vsock -s 2:<cid+1024> server <app>  (runs the app)
+//
+// SSH is used only to launch the guest-side server (one command, then the app
+// runs independently of SSH). The guest needs XDG_RUNTIME_DIR for waypipe's
+// runtime socket; init creates /run/user/<uid> and the guest uid matches the
+// host uid (see provision.sh).
+func cmdGUI(args []string) error {
+	if len(args) < 1 {
+		return fmt.Errorf("usage: microvm gui <vm> -- <app> [args...]")
+	}
+	name := args[0]
+	rest := args[1:]
+	sep := indexOf(rest, "--")
+	if sep < 0 || sep == len(rest)-1 {
+		return fmt.Errorf("usage: microvm gui <vm> -- <app> [args...]")
+	}
+	app := rest[sep+1:]
+
+	st := vm.LoadState(name)
+	if st == nil || !st.Running() {
+		return fmt.Errorf("VM %q is not running — start it first: microvm start %s", name, name)
+	}
+	if st.VsockCID == 0 {
+		return fmt.Errorf("VM %q has no vsock device — it must use the gui profile (gui: true); restart it", name)
+	}
+	port := st.VsockCID + vsockPortOffset
+
+	// host side: waypipe client. Capture its output so a bind/display failure
+	// is reported instead of hanging until the guest side times out.
+	if _, err := exec.LookPath("waypipe"); err != nil {
+		return fmt.Errorf("waypipe not found on the host — install it (e.g. sudo apt install waypipe)")
+	}
+	clientLog, err := os.CreateTemp("", "microvm-gui-client-*.log")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(clientLog.Name()) //nolint:errcheck
+	client := exec.Command("waypipe", "--vsock", "-s", strconv.Itoa(port), "client")
+	client.Stdout, client.Stderr = clientLog, clientLog
+	if err := client.Start(); err != nil {
+		clientLog.Close() //nolint:errcheck
+		return fmt.Errorf("start waypipe client: %w", err)
+	}
+	clientDone := make(chan error, 1)
+	go func() { clientDone <- client.Wait() }()
+
+	// guest side: launch the waypipe server (runs the app) over ssh. The ssh
+	// handshake takes far longer than the client needs to bind its vsock port,
+	// so no explicit wait is needed before the guest connects.
+	e, err := newEngine(false)
+	if err != nil {
+		client.Process.Kill() //nolint:errcheck
+		<-clientDone
+		return err
+	}
+	conn, err := sshcfg.ResolveConn(e.Loaded, name)
+	if err != nil {
+		client.Process.Kill() //nolint:errcheck
+		<-clientDone
+		return err
+	}
+	sshArgs := []string{
+		"-p", strconv.Itoa(conn.Port),
+		"-o", "StrictHostKeyChecking=accept-new",
+		"-o", "UserKnownHostsFile=/dev/null",
+	}
+	for _, id := range conn.Identity {
+		sshArgs = append(sshArgs, "-i", id)
+	}
+	quoted := make([]string, len(app))
+	for i, a := range app {
+		quoted[i] = shellQuote(a)
+	}
+	remote := fmt.Sprintf("XDG_RUNTIME_DIR=/run/user/%d waypipe --vsock -s 2:%d server %s",
+		os.Getuid(), port, strings.Join(quoted, " "))
+	sshArgs = append(sshArgs, conn.User+"@"+conn.Host, remote)
+
+	guest := exec.Command("ssh", sshArgs...)
+	guest.Stdin, guest.Stdout, guest.Stderr = os.Stdin, os.Stdout, os.Stderr
+	guestErr := guest.Run()
+
+	// The app is gone. If the host client is still running, stop it. If it had
+	// already exited on its own, surface its output — it failed to bind the
+	// vsock port or reach the display (e.g. no Wayland session).
+	select {
+	case clientErr := <-clientDone:
+		clientLog.Close() //nolint:errcheck
+		b, _ := os.ReadFile(clientLog.Name())
+		return fmt.Errorf("waypipe client failed (vsock port %d): %v\n%s", port, clientErr, strings.TrimSpace(string(b)))
+	default:
+		client.Process.Kill() //nolint:errcheck
+		<-clientDone
+		clientLog.Close() //nolint:errcheck
+	}
+
+	if guestErr != nil {
+		var ee *exec.ExitError
+		if errors.As(guestErr, &ee) && ee.ExitCode() != 0 {
+			return fmt.Errorf("guest app exited with code %d (is waypipe installed in the guest?)", ee.ExitCode())
+		}
+		return guestErr
+	}
+	return nil
+}
+
+// shellQuote single-quotes s for safe inclusion in a POSIX shell command.
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 func indexOf(sl []string, s string) int {

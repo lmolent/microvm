@@ -31,8 +31,8 @@ type Launch struct {
 	Machine      string // microvm | q35
 	CPU          string // host (default)
 	CPUs         int
-	Mem          int64 // starting guest RAM (bytes)
-	MaxMem       int64 // memory backend size / virtio-mem total (bytes)
+	Mem          int64  // starting guest RAM (bytes)
+	MaxMem       int64  // memory backend size / virtio-mem total (bytes)
 	MemMode      string // balloon | virtio-mem
 	Disk         string // rootfs ext4 image
 	Forwards     []PortForward
@@ -45,6 +45,7 @@ type Launch struct {
 	NoReboot     bool
 	GPU          bool // gui profile: virtio-gpu (3D via host virglrenderer)
 	Audio        bool // gui profile: Intel HDA sound card -> host audio
+	VsockCID     int  // gui profile: vsock guest CID (0 = no vsock device)
 }
 
 // sizeArg formats a byte count using an explicit unit suffix. QEMU's machine
@@ -175,23 +176,36 @@ func BuildArgs(l Launch) ([]string, error) {
 		args = append(args, "-device", dev("virtio-balloon-device", "virtio-balloon-pci")+",free-page-reporting=on")
 	}
 
-	// GUI profile: virtio-gpu with GL (virgl 3D, rendered by the host's
-	// virglrenderer) and an Intel HDA sound card routed to the host audio
-	// server. The GL variant of virtio-gpu is a separate device (there is no
-	// `gl=` property on the base device); q35 uses the ICH9 HDA controller.
+	// GUI profile: virtio-gpu with virgl (OpenGL 3D) and venus (Vulkan
+	// pass-through) backends, both rendered by the host's virglrenderer on the
+	// real GPU. GTK4 dropped its GL renderer (needs Vulkan ≥), so venus is what
+	// gives hardware-accelerated GTK rendering in the guest. Venus and GL
+	// host-memory sharing (blob resources) require the virtio-gpu host memory
+	// window (`hostmem`); q35 uses the ICH9 HDA controller for audio.
 	if l.GPU {
-		args = append(args, "-device", dev("virtio-gpu-gl-device", "virtio-gpu-gl-pci"))
+		args = append(args, "-device",
+			dev("virtio-gpu-gl-device", "virtio-gpu-gl-pci")+",venus=on,blob=on,hostmem="+gpuHostMem(l))
 	}
 	if l.Audio {
 		hda := "intel-hda"
 		if machine == "q35" {
 			hda = "ich9-intel-hda"
 		}
+		// hda-duplex: guest playback + capture. The host microphone is opened
+		// by QEMU only while a guest app is actively recording (on-demand) —
+		// it is not held for the VM's lifetime when nothing records.
 		args = append(args,
 			"-audiodev", "pipewire,id=snd0",
 			"-device", hda,
 			"-device", "hda-duplex,audiodev=snd0",
 		)
+	}
+	// vsock: transport between guest and host for waypipe (GUI display
+	// forwarding). The guest connects to the host (CID 2); the host side
+	// listens on a vsock port (see the gui helper).
+	if l.VsockCID > 0 {
+		args = append(args, "-device",
+			dev("vhost-vsock-device", "vhost-vsock-pci")+fmt.Sprintf(",guest-cid=%d", l.VsockCID))
 	}
 
 	// serial console
@@ -247,6 +261,12 @@ func max(a, b int) int {
 		return a
 	}
 	return b
+}
+
+// gpuHostMem sizes the virtio-gpu host memory window (venus/blob shared GPU
+// resources) from the guest memory ceiling, clamped to the documented 256M-8G.
+func gpuHostMem(l Launch) string {
+	return sizeArg(min64(max64(l.MaxMem, 256<<20), 8<<30))
 }
 
 func max64(a, b int64) int64 {

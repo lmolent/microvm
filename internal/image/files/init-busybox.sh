@@ -87,6 +87,19 @@ if [ -n "$GUEST" ] && [ -d "/home/$GUEST" ]; then
   fi
 fi
 
+# --- XDG_RUNTIME_DIR for the guest user -------------------------------------
+# busybox guests have no logind/pam to create /run/user/<uid>. waypipe (GUI
+# display forwarding) needs XDG_RUNTIME_DIR for its runtime socket. Create the
+# directory; `microvm gui` points waypipe at it via XDG_RUNTIME_DIR.
+if [ -n "$GUEST" ]; then
+  GUEST_UID=$(id -u "$GUEST" 2>/dev/null)
+  if [ -n "$GUEST_UID" ]; then
+    mkdir -p "/run/user/$GUEST_UID"
+    chown "$GUEST_UID:$GUEST_UID" "/run/user/$GUEST_UID"
+    chmod 700 "/run/user/$GUEST_UID"
+  fi
+fi
+
 # --- sshd ---
 if command -v ssh-keygen >/dev/null 2>&1; then
   ssh-keygen -A >/dev/null 2>&1
@@ -116,18 +129,20 @@ if [ -x /usr/sbin/acpid ]; then
   fi
 fi
 
-# --- GUI: DRM + sound device access -----------------------------------------
-# busybox guests have no udev, so devtmpfs leaves /dev/dri/* and /dev/snd/*
-# as root:root 600 — Mesa can't reach virtio-gpu (silent llvmpipe fallback, no
-# virgl 3D) and ALSA can't open the sound card ("cannot find card"). The guest
-# is an isolated single-user microVM, so make these nodes accessible. No-op for
-# headless VMs (no virtio-gpu / sound card → no such devices).
+# --- GUI: DRM + sound + vsock device access ---------------------------------
+# busybox guests have no udev, so devtmpfs leaves /dev/dri/*, /dev/snd/* and
+# /dev/vsock as root:root 600 — Mesa can't reach virtio-gpu (silent llvmpipe
+# fallback, no virgl 3D), ALSA can't open the sound card ("cannot find card")
+# and waypipe can't open the vsock transport. The guest is an isolated
+# single-user microVM, so make these nodes accessible. No-op for headless VMs
+# (no virtio-gpu / sound card / vsock → no such devices).
 if [ -d /dev/dri ]; then
   chmod 666 /dev/dri/* 2>/dev/null || true
 fi
 if [ -d /dev/snd ]; then
   chmod 666 /dev/snd/* 2>/dev/null || true
 fi
+[ -e /dev/vsock ] && chmod 666 /dev/vsock 2>/dev/null || true
 
 # --- serial console ---
 busybox getty 115200 ttyS0 >/dev/console 2>&1 &

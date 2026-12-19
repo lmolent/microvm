@@ -78,6 +78,19 @@ esac
 : "${HOST_UID:=1000}"
 : "${HOST_GID:=1000}"
 
+# Base images may ship a default account already owning HOST_UID (Ubuntu ships
+# "ubuntu"). microvm creates GUEST_USER on HOST_UID (owner-match makes the RW
+# 9p share work). Two accounts on one uid make login resolve ambiguously
+# (getpwuid returns whichever comes first in passwd) and NOPASSWD sudo miss,
+# breaking both shell login and sudo. Remove the foreign account first so
+# GUEST_USER owns HOST_UID unambiguously.
+_uid_owner=$(getent passwd "$HOST_UID" 2>/dev/null | cut -d: -f1)
+if [ -n "$_uid_owner" ] && [ "$_uid_owner" != "$GUEST_USER" ]; then
+  log "removing base-image account '$_uid_owner' (collides with HOST_UID $HOST_UID)"
+  userdel -r "$_uid_owner" >/dev/null 2>&1 || true
+  groupdel "$_uid_owner" >/dev/null 2>&1 || true
+fi
+
 if ! id -u "$GUEST_USER" >/dev/null 2>&1; then
   case "$PM" in
     apk) adduser -D -u "$HOST_UID" -s /bin/sh "$GUEST_USER" >/dev/null 2>&1 || \
@@ -105,6 +118,16 @@ chown -R "$HOST_UID:$HOST_GID" "/home/$GUEST_USER"
 chmod 755 "/home/$GUEST_USER"
 # allow console (getty) login without a password; ssh stays key-only
 passwd -d "$GUEST_USER" >/dev/null 2>&1 || true
+
+# audio group: /dev/snd/timer and /dev/snd/seq are root:audio, and ALSA's
+# default dmix/dsnoop opens the timer for BOTH playback and capture — without
+# membership the guest user gets "Permission denied" and all audio breaks.
+# (init's `chmod 666 /dev/snd/*` misses these two nodes; they are populated
+# after init runs.)
+if ! getent group audio >/dev/null 2>&1; then
+  groupadd audio 2>/dev/null || addgroup audio 2>/dev/null || true
+fi
+usermod -aG audio "$GUEST_USER" 2>/dev/null || addgroup "$GUEST_USER" audio 2>/dev/null || true
 
 # --- sudo ---------------------------------------------------------------------
 # The guest user may use sudo inside the VM (KVM isolation makes this safe;
@@ -201,9 +224,17 @@ fi
 if [ -n "${GUI:-}" ]; then
   log "installing GUI profile packages"
   case "$PM" in
-    apt) install_pkgs libgl1-mesa-dri libegl1 libgles2 mesa-utils waypipe libasound2 alsa-utils ;;
+    # ALSA runtime library: alsa-utils pulls in the right variant (libasound2
+    # on Debian, libasound2t64 on Ubuntu 24.04+ after the t64 transition), so
+    # naming it explicitly would break distro-independence.
+    # mesa-vulkan-drivers brings the Vulkan loader plus the virtio-gpu Venus
+    # and lavapipe ICDs — the path GTK4 uses for hardware-accelerated rendering
+    # (Venus runs the guest's Vulkan on the host GPU through QEMU). Without it
+    # the guest silently falls back to software (lavapipe/llvmpipe). Alpine has
+    # no matching meta package, so its Vulkan/Venus path is not baked.
+    apt) install_pkgs libgl1-mesa-dri libegl1 libgles2 mesa-utils waypipe alsa-utils mesa-vulkan-drivers ;;
     apk) install_pkgs mesa-dri-gallium mesa-utils waypipe alsa-utils alsa-lib || log "WARNING: some alpine GUI packages unavailable" ;;
-    dnf) install_pkgs mesa-dri-drivers waypipe alsa-utils alsa-lib || log "WARNING: some GUI packages unavailable" ;;
+    dnf) install_pkgs mesa-dri-drivers waypipe alsa-utils alsa-lib mesa-vulkan-drivers || log "WARNING: some GUI packages unavailable" ;;
   esac
 fi
 

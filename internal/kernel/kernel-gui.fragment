@@ -8,12 +8,17 @@
 #   - virtio-gpu (+ KMS): the virtual GPU; 3D (virgl) is rendered by the HOST's
 #     virglrenderer, the guest just needs the virtio-gpu DRM driver.
 #   - Intel HDA sound: QEMU's -device intel-hda + hda-duplex.
+#   - vsock: transport for waypipe (GUI display forwarding); the guest runs
+#     `waypipe --vsock server <app>` and connects to the host (CID 2).
 #
 # Build with: make kernel-gui
 #   (scripts/build-kernel.sh <version> internal/kernel/kernel-gui.fragment)
 CONFIG_DRM=y
 CONFIG_DRM_VIRTIO_GPU=y
 CONFIG_DRM_VIRTIO_GPU_KMS=y
+CONFIG_VSOCKETS=y
+CONFIG_VIRTIO_VSOCKETS=y
+CONFIG_VIRTIO_VSOCKETS_COMMON=y
 CONFIG_SOUND=y
 CONFIG_SND=y
 CONFIG_SND_HDA_INTEL=y

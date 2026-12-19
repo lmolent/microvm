@@ -25,6 +25,7 @@ type State struct {
 	PID       int       `json:"pid"`
 	StartedAt time.Time `json:"started_at"`
 	SSHPort   int       `json:"ssh_port"`
+	VsockCID  int       `json:"vsock_cid"`
 	QMPPath   string    `json:"qmp_path"`
 	SerialLog string    `json:"serial_log"`
 	InitMode  string    `json:"init_mode"`
@@ -226,6 +227,17 @@ func (e *Engine) Start(name string, opt StartOptions) (*State, error) {
 		machine = "q35"
 	}
 
+	// GUI profile: vsock guest CID (waypipe display transport). CIDs must be
+	// unique among running VMs; 0/1/2 are reserved (hypervisor/local/host).
+	vsockCID := 0
+	if vm.GUI {
+		cid, err := allocVsockCID()
+		if err != nil {
+			return nil, err
+		}
+		vsockCID = cid
+	}
+
 	launch := qemu.Launch{
 		Name:       "microvm-" + name,
 		Kernel:     kernelPath,
@@ -244,6 +256,7 @@ func (e *Engine) Start(name string, opt StartOptions) (*State, error) {
 		PidFile:    pidFile,
 		GPU:        vm.GUI,
 		Audio:      vm.GUI,
+		VsockCID:   vsockCID,
 	}
 	if launch.SerialSock != "" {
 		os.Remove(launch.SerialSock)
@@ -257,6 +270,7 @@ func (e *Engine) Start(name string, opt StartOptions) (*State, error) {
 		PID:       -1, // real pid discovered below via qemu -pidfile
 		StartedAt: time.Now(),
 		SSHPort:   sshPort,
+		VsockCID:  vsockCID,
 		QMPPath:   qmpPath,
 		SerialLog: serialLog,
 		InitMode:  initMode,
@@ -296,7 +310,7 @@ func (e *Engine) Start(name string, opt StartOptions) (*State, error) {
 
 	// QEMU creates its unix sockets world-accessible; tighten to owner-only
 	// (qmp.sock allows poweroff/injection, serial.sock gives a guest shell).
-	os.Chmod(qmpPath, 0o600)          //nolint:errcheck
+	os.Chmod(qmpPath, 0o600)           //nolint:errcheck
 	os.Chmod(launch.SerialSock, 0o600) //nolint:errcheck
 
 	if opt.Time {
@@ -436,6 +450,26 @@ func portFree(p int) bool {
 	}
 	ln.Close()
 	return true
+}
+
+// allocVsockCID picks a vsock guest CID not used by any other running VM.
+// CIDs 0-2 are reserved (hypervisor, local, host); guests start at 3.
+func allocVsockCID() (int, error) {
+	used := map[int]bool{}
+	entries, err := os.ReadDir(paths.StateDir())
+	if err == nil {
+		for _, ent := range entries {
+			if st := LoadState(ent.Name()); st.Running() && st.VsockCID > 0 {
+				used[st.VsockCID] = true
+			}
+		}
+	}
+	for cid := 3; cid < 3+200; cid++ {
+		if !used[cid] {
+			return cid, nil
+		}
+	}
+	return 0, fmt.Errorf("no free vsock CID in range 3-%d", 3+200)
 }
 
 // readPidFile reads a pid from a qemu -pidfile.
