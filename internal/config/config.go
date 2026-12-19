@@ -54,6 +54,7 @@ type Spec struct {
 	MemMode     *string     `yaml:"memory_mode"`  // balloon | virtio-mem
 	GUI         *bool       `yaml:"gui"`          // gui profile: virtio-gpu + sound + GUI kernel
 	WindowColor *string     `yaml:"window_color"` // gui: per-VM headerbar tint (palette name or #hex)
+	GroupApps   *bool       `yaml:"group_apps"`   // gui: group this VM's launchers in an app-grid folder (default true)
 	Restart     *string     `yaml:"restart"`
 }
 
@@ -322,6 +323,7 @@ type VM struct {
 	GUI         bool      // gui profile: virtio-gpu + sound + GUI kernel variant
 	WindowColor string    // resolved CSS headerbar tint ("") when window_color set
 	Apps        []AppSpec // visible host launchers created for guest apps
+	GroupApps   bool      // gui: group this VM's launchers in an app-grid folder
 	Restart     string    // "" (never)|on-failure
 	Source      string    // human provenance of the merged fields
 }
@@ -450,7 +452,7 @@ func specKeys() map[string]bool {
 		"template": true, "image_url": true, "cpus": true, "mem": true, "max_mem": true,
 		"shared": true, "forwards": true, "ssh": true, "vpn": true, "init": true,
 		"kernel": true, "machine": true, "memory_mode": true, "restart": true,
-		"gui": true, "window_color": true, "apps": true,
+		"gui": true, "window_color": true, "apps": true, "group_apps": true,
 	}
 }
 
@@ -537,13 +539,14 @@ func (l *Loaded) VMNames() []string {
 func (l *Loaded) Merge(name string) (*VM, error) {
 	// base defaults
 	spec := Spec{
-		Template: DefaultTemplate,
-		CPUs:     intPtr(DefaultCPUs),
-		Mem:      sizePtr(DefaultMem),
-		MaxMem:   sizePtr(DefaultMaxMem),
-		SSH:      &SSHSpec{User: DefaultUser},
-		VPN:      strPtr(DefaultVPN),
-		Init:     strPtr(DefaultInit),
+		Template:  DefaultTemplate,
+		CPUs:      intPtr(DefaultCPUs),
+		Mem:       sizePtr(DefaultMem),
+		MaxMem:    sizePtr(DefaultMaxMem),
+		SSH:       &SSHSpec{User: DefaultUser},
+		VPN:       strPtr(DefaultVPN),
+		Init:      strPtr(DefaultInit),
+		GroupApps: boolPtr(true),
 	}
 	for _, f := range []*File{l.Global, l.Project} {
 		if f != nil {
@@ -607,6 +610,9 @@ func (l *Loaded) Merge(name string) (*VM, error) {
 	}
 	if spec.WindowColor != nil {
 		vm.WindowColor, _ = ResolveWindowColor(*spec.WindowColor)
+	}
+	if spec.GroupApps != nil {
+		vm.GroupApps = *spec.GroupApps
 	}
 	vm.Apps = spec.Apps
 	for i := range vm.SSH.Keys {
@@ -680,6 +686,9 @@ func mergeSpec(dst *Spec, src Spec) {
 	if src.WindowColor != nil {
 		dst.WindowColor = src.WindowColor
 	}
+	if src.GroupApps != nil {
+		dst.GroupApps = src.GroupApps
+	}
 }
 
 func validate(name string, s *Spec) error {
@@ -743,3 +752,4 @@ func ExpandPath(p string) (string, error) {
 func intPtr(v int) *int       { return &v }
 func sizePtr(v int64) *Size   { s := Size(v); return &s }
 func strPtr(v string) *string { return &v }
+func boolPtr(v bool) *bool    { return &v }

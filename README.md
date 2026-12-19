@@ -307,6 +307,32 @@ content-diffed (unchanged launchers are not rewritten), and launchers of apps
 removed from the config are pruned automatically. Failures (no matching icon,
 missing ImageMagick) degrade to warnings — they never fail VM start.
 
+#### Per-VM app folder (`group_apps:`)
+
+When a VM has launchers, microvm also collects them into their own GNOME app
+grid folder — Qubes-style, so each VM's apps are grouped and attributable at a
+glance. The folder is named after the VM and, when `window_color` is set,
+prefixed with a colored-dot emoji matching it (e.g. `🔴 dev`). This uses GNOME's
+own `org.gnome.desktop.app-folders` GSettings — the same storage the
+drag-and-drop grid folders use — so no extension is required. Only microvm's
+namespaced folder (`microvm-<vm>`) is ever created or modified; your own folders
+are left untouched. Set `group_apps: false` to keep the launchers loose in the
+grid instead:
+
+```yaml
+vms:
+  dev:
+    gui: true
+    window_color: red
+    group_apps: false # default: true
+    apps:
+      - gnome-calculator
+```
+
+Folder management is best-effort and reversible: a missing `gsettings` or a
+failed write degrades to a warning (never a start failure), and turning
+`group_apps` off (or removing the VM's apps) removes microvm's folder again.
+
 Notes:
 
 - busybox guests have no udev, so init makes `/dev/dri/*`, `/dev/snd/*` and

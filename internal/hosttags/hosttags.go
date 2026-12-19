@@ -40,14 +40,24 @@ const launcherPrefix = "microvm-"
 
 // Sync creates the visible launcher entries (plus color-stamped icons) for
 // one VM's configured apps. vmName identifies the VM namespace, color is the
-// resolved window color ("" skips stamping), apps come from the merged config,
-// projectDir is the directory of the project config defining the VM ("" when
-// the VM comes from the global config — launchers then need no cd), and warn
-// receives non-fatal diagnostics. It never aborts — VM start must not fail
+// resolved window color ("" skips stamping), group toggles the Qubes-style
+// app-grid folder that collects the VM's launchers, apps come from the merged
+// config, projectDir is the directory of the project config defining the VM (""
+// when the VM comes from the global config — launchers then need no cd), and
+// warn receives non-fatal diagnostics. It never aborts — VM start must not fail
 // because of missing desktop tools or unknown icons. It runs synchronously:
 // the CLI may exit right after start returns, so a backgrounded sync would be
 // killed mid-write.
-func Sync(vmName, color string, apps []config.AppSpec, exePath, projectDir string, warn func(string, ...any)) {
+func Sync(vmName, color string, group bool, apps []config.AppSpec, exePath, projectDir string, warn func(string, ...any)) {
+	// Best-effort by contract: a panic anywhere in launcher/icon/folder
+	// generation must never take down VM start. Sync runs in a goroutine
+	// alongside boot, where an unrecovered panic would crash the whole
+	// process — so recover and degrade to a warning.
+	defer func() {
+		if r := recover(); r != nil {
+			warn("hosttags: VM %q: launcher sync panicked (ignored): %v", vmName, r)
+		}
+	}()
 	if vmName == "" || len(apps) == 0 {
 		return
 	}
@@ -72,6 +82,7 @@ func Sync(vmName, color string, apps []config.AppSpec, exePath, projectDir strin
 	}
 
 	wanted := make(map[string]bool, len(apps))
+	var appIDs []string
 	changed := false
 	for _, app := range apps {
 		name := strings.TrimSpace(app.Name)
@@ -82,6 +93,7 @@ func Sync(vmName, color string, apps []config.AppSpec, exePath, projectDir strin
 		base := baseName(name)
 		id := assetID(vmName, base)
 		wanted[id] = true
+		appIDs = append(appIDs, id)
 
 		// resolve the icon name: explicit `icon:` wins, else probe installed
 		// host .desktop files launched via the same binary name.
@@ -122,6 +134,10 @@ func Sync(vmName, color string, apps []config.AppSpec, exePath, projectDir strin
 			changed = true
 		}
 	}
+
+	// Qubes-style grouping: collect this VM's launchers into their own
+	// app-grid folder (namespaced, reversible, best-effort).
+	syncAppFolder(vmName, color, appIDs, group, warn)
 
 	// stale cleanup inside this VM's namespace (apps removed/renamed)
 	removed, perr := prune(vmPrefix, [][2]string{{"desktop", desk}, {"script", bin}}, wanted)

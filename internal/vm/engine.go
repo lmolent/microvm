@@ -292,7 +292,7 @@ func (e *Engine) Start(name string, opt StartOptions) (*State, error) {
 		assets.Add(1)
 		go func() {
 			defer assets.Done()
-			hosttags.Sync(name, vm.WindowColor, vm.Apps, exe, projectDir, func(f string, a ...any) {
+			hosttags.Sync(name, vm.WindowColor, vm.GroupApps, vm.Apps, exe, projectDir, func(f string, a ...any) {
 				logf(f, a...)
 			})
 		}()
