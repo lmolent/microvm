@@ -8,6 +8,14 @@
       "depNameTemplate": "linux-kernel-lts",
       "datasourceTemplate": "custom.kernel-lts",
       "versioningTemplate": "loose"
+    },
+    {
+      "customType": "regex",
+      "managerFilePatterns": ["/^mise\\.version$/"],
+      "matchStrings": ["(?<currentValue>\\d+\\.\\d+\\.\\d+)"],
+      "depNameTemplate": "jdx/mise",
+      "datasourceTemplate": "github-releases",
+      "versioningTemplate": "loose"
     }
   ],
   "customDatasources": {
@@ -21,9 +29,31 @@
   },
   "packageRules": [
     {
-      "description": "Track only patch releases within the pinned LTS line (6.18.y). Moving to a new LTS line is a deliberate, human-initiated change: bump `allowedVersions` and `kernel.version` together after testing.",
+      "description": "Track only patch releases within the pinned LTS line (6.18.y). Moving to a new LTS line is a deliberate, human-initiated change: bump `allowedVersions` and `kernel.version` together after testing. Kernel bumps stay manual: they need a full kernel rebuild, which CI does not run on PRs.",
       "matchPackageNames": ["linux-kernel-lts"],
-      "allowedVersions": "/^6\\.18\\.\\d+$/"
+      "allowedVersions": "/^6\\.18\\.\\d+$/",
+      "automerge": false
+    },
+    {
+      "description": "Go module dependencies: patch updates automerge once CI is green; minor and major stay as PRs for review.",
+      "matchManagers": ["gomod"],
+      "matchUpdateTypes": ["patch"],
+      "groupName": "go dependencies (patch)",
+      "automerge": true
+    },
+    {
+      "description": "GitHub Actions: patch updates automerge once CI is green.",
+      "matchManagers": ["github-actions"],
+      "matchUpdateTypes": ["patch"],
+      "groupName": "github actions (patch)",
+      "automerge": true
+    },
+    {
+      "description": "mise version pin: patch updates automerge; the image build verifies the mise tarball against its published SHA256SUMS.",
+      "matchPackageNames": ["jdx/mise"],
+      "matchUpdateTypes": ["patch"],
+      "groupName": "mise (patch)",
+      "automerge": true
     }
   ]
 }

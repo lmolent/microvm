@@ -39,6 +39,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Install build dependencies
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq gcc make flex bison bc xz-utils libssl-dev libelf-dev podman qemu-utils
       - name: Build kernel
         env:
           KERNEL_VERSION: ${{ inputs.kernel_version }}
@@ -85,6 +87,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Install build dependencies
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq podman qemu-utils
       - name: Build base image
         run: |
           set -eu
