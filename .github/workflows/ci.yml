@@ -41,6 +41,39 @@ jobs:
         run: |
           for f in scripts/*.sh; do bash -n "$f" || exit 1; done
 
+  # Kernel rebuild gate for Renovate kernel LTS patch PRs (automerged
+  # only when this job is green). Runs only when kernel inputs change.
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      kernel: ${{ steps.filter.outputs.kernel }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            kernel:
+              - 'kernel.version'
+              - 'kernel.sha256'
+              - 'scripts/build-kernel.sh'
+              - 'internal/kernel/**'
+
+  kernel:
+    needs: changes
+    if: needs.changes.outputs.kernel == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq gcc make flex bison bc xz-utils libssl-dev libelf-dev
+      - name: Build kernel (verifies kernel.sha256 pin)
+        run: ./scripts/build-kernel.sh
+
   real-tests:
     # Needs /dev/kvm: only runs on a self-hosted runner, only when
     # explicitly requested via workflow_dispatch.
