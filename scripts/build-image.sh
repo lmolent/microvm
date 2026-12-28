@@ -235,7 +235,7 @@ FS_UUID=$(printf '%s-%s-%s-%s-%s' "$(printf '%s' "$SRC_HASH" | cut -c1-8)" \
     "$(printf '%s' "$SRC_HASH" | cut -c13-16)" \
     "$(printf '%s' "$SRC_HASH" | cut -c17-20)" \
     "$(printf '%s' "$SRC_HASH" | cut -c21-32)")
-podman unshare mkfs.ext4 -q -F -U "$FS_UUID" -E lazy_itable_init=1,lazy_journal_init=1,hash_seed="$SRC_HASH" -d "$EXTRACT" -L rootfs "$RAW" \
+podman unshare mkfs.ext4 -q -F -U "$FS_UUID" -E lazy_itable_init=1,lazy_journal_init=1 -d "$EXTRACT" -L rootfs "$RAW" \
     || fail "mkfs.ext4 failed"
 
 # --- compress to an immutable zstd qcow2 base --------------------------------
