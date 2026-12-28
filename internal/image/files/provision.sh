@@ -38,13 +38,48 @@ install_pkgs() {
   esac
 }
 
+# --- microvm-pkg: distro-agnostic package helper ------------------------------
+# Installed system-wide so layer builds (Phase 3) and runtime users can install
+# packages with one command across apt/apk/dnf. Cleans the package cache after
+# itself so qcow2 bases/layers stay small.
+cat > /usr/local/sbin/microvm-pkg <<'HELPER'
+#!/bin/sh
+# microvm-pkg — install packages with the detected manager, then clean caches.
+# Usage: microvm-pkg <package>...
+set -eu
+[ $# -gt 0 ] || { echo "usage: microvm-pkg <package>..." >&2; exit 2; }
+if command -v apt-get >/dev/null 2>&1; then
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update -qq
+  apt-get install -y -qq --no-install-recommends "$@" >/dev/null
+  apt-get clean
+  rm -rf /var/lib/apt/lists/*
+elif command -v apk >/dev/null 2>&1; then
+  apk add --no-cache "$@" >/dev/null
+elif command -v dnf >/dev/null 2>&1; then
+  dnf install -y "$@" >/dev/null 2>&1 || dnf install -y --best --allowerasing "$@" >/dev/null
+  dnf clean all
+elif command -v microdnf >/dev/null 2>&1; then
+  microdnf install -y "$@" >/dev/null 2>&1 || true
+  microdnf clean all
+else
+  echo "microvm-pkg: no supported package manager (apt/apk/dnf)" >&2
+  exit 1
+fi
+HELPER
+chmod 755 /usr/local/sbin/microvm-pkg
+log "microvm-pkg helper installed"
+
 # --- base packages ----------------------------------------------------------
+# curl + wget + python3: AI agents (opencode/agy) use them for web/API calls
+# from the bash tool, and they are the first thing anyone reaches for when
+# diagnosing guest network issues.
 case "$PM" in
-  apt) install_pkgs openssh-server busybox-static ca-certificates iproute2 sudo ;;
-  apk) install_pkgs openssh ca-certificates iproute2 sudo
+  apt) install_pkgs openssh-server busybox-static ca-certificates iproute2 sudo curl wget python3 bash ;;
+  apk) install_pkgs openssh ca-certificates iproute2 sudo curl wget python3 bash
        # busybox is preinstalled on alpine; ensure binary path we rely on
        [ -x /bin/busybox ] || fail "busybox missing at /bin/busybox" ;;
-  dnf) install_pkgs openssh-server busybox ca-certificates iproute sudo ;;
+  dnf) install_pkgs openssh-server busybox ca-certificates iproute sudo curl wget python3 bash ;;
 esac
 
 # acpid is only needed for busybox-init guests: systemd distros (which have
@@ -54,22 +89,25 @@ if [ ! -e /sbin/init ]; then
   install_pkgs acpid
 fi
 
-# --- VPN packages -----------------------------------------------------------
-case "${VPN:-none}" in
-  wg)
-    log "installing wireguard-tools"
-    install_pkgs wireguard-tools || fail "could not install wireguard-tools"
-    ;;
-  tailscale)
-    log "installing tailscale (official install script)"
-    install_pkgs curl ca-certificates gnupg || install_pkgs curl || true
-    if ! curl -fsSL --max-time 60 https://tailscale.com/install.sh -o /tmp/ts-install.sh; then
-      fail "could not download tailscale install script"
+# --- power management wrappers ------------------------------------------------
+# busybox-static ships no applet symlinks, and plain `busybox poweroff` (no
+# -f) asks PID 1 to shut down — which busybox init does not implement, so it
+# silently does nothing. Wrap the -f applets (after a sync) so interactive
+# `poweroff`/`reboot`/`halt` (and their sudo variants) actually work. Skipped
+# when the distro already provides them (systemd, alpine busybox symlinks).
+if [ -x /bin/busybox ]; then
+  for a in poweroff reboot halt; do
+    if [ ! -e "/sbin/$a" ]; then
+      printf '#!/bin/sh\nbusybox sync\nexec busybox %s -f "$@"\n' "$a" > "/sbin/$a"
+      chmod 755 "/sbin/$a"
     fi
-    sh /tmp/ts-install.sh >/dev/null 2>&1 || fail "tailscale install failed"
-    command -v tailscaled >/dev/null 2>&1 || fail "tailscaled not found after install"
-    ;;
-esac
+  done
+  log "power management wrappers installed (poweroff/reboot/halt)"
+fi
+
+# VPN clients (wireguard-tools, tailscale, openconnect) are built-in layers
+# stacked on this base at runtime — see internal/layer BuiltinVPNLayer — so
+# the base image stays VPN-free.
 
 # --- guest user -------------------------------------------------------------
 # Match the guest user to the host user's uid/gid so the RW 9p share works
@@ -91,12 +129,17 @@ if [ -n "$_uid_owner" ] && [ "$_uid_owner" != "$GUEST_USER" ]; then
   groupdel "$_uid_owner" >/dev/null 2>&1 || true
 fi
 
+# Default login shell: bash when present (installed above on every distro),
+# falling back to /bin/sh (busybox) if bash is somehow unavailable.
+GUEST_SHELL=/bin/sh
+[ -x /bin/bash ] && GUEST_SHELL=/bin/bash
+
 if ! id -u "$GUEST_USER" >/dev/null 2>&1; then
   case "$PM" in
-    apk) adduser -D -u "$HOST_UID" -s /bin/sh "$GUEST_USER" >/dev/null 2>&1 || \
-         adduser -D -s /bin/sh "$GUEST_USER" >/dev/null ;;
-    *)   useradd -u "$HOST_UID" -m -s /bin/sh "$GUEST_USER" 2>/dev/null || \
-         useradd -m -s /bin/sh "$GUEST_USER" ;;
+    apk) adduser -D -u "$HOST_UID" -s "$GUEST_SHELL" "$GUEST_USER" >/dev/null 2>&1 || \
+         adduser -D -s "$GUEST_SHELL" "$GUEST_USER" >/dev/null ;;
+    *)   useradd -u "$HOST_UID" -m -s "$GUEST_SHELL" "$GUEST_USER" 2>/dev/null || \
+         useradd -m -s "$GUEST_SHELL" "$GUEST_USER" ;;
   esac
   log "created user $GUEST_USER"
 fi
@@ -106,12 +149,11 @@ CUR_GID=$(id -g "$GUEST_USER")
 CUR_HOME=$(grep "^$GUEST_USER:" /etc/passwd | cut -d: -f6)
 CUR_SHELL=$(grep "^$GUEST_USER:" /etc/passwd | cut -d: -f7)
 if [ "$CUR_UID" != "$HOST_UID" ] || [ "$CUR_GID" != "$HOST_GID" ] || \
-   [ "$CUR_HOME" != "/home/$GUEST_USER" ] || \
-   [ "$CUR_SHELL" = "/sbin/nologin" ] || [ "$CUR_SHELL" = "/bin/false" ] || [ -z "$CUR_SHELL" ]; then
+   [ "$CUR_HOME" != "/home/$GUEST_USER" ] || [ "$CUR_SHELL" != "$GUEST_SHELL" ]; then
   grep -qE "^[^:]*:[^:]*:$HOST_GID:" /etc/group 2>/dev/null || \
     echo "$GUEST_USER:x:$HOST_GID:" >> /etc/group
-  sed -i "s|^$GUEST_USER:.*$|$GUEST_USER:x:$HOST_UID:$HOST_GID:$GUEST_USER:/home/$GUEST_USER:/bin/sh|" /etc/passwd
-  log "aligned $GUEST_USER to uid=$HOST_UID gid=$HOST_GID home=/home/$GUEST_USER shell=/bin/sh"
+  sed -i "s|^$GUEST_USER:.*$|$GUEST_USER:x:$HOST_UID:$HOST_GID:$GUEST_USER:/home/$GUEST_USER:$GUEST_SHELL|" /etc/passwd
+  log "aligned $GUEST_USER to uid=$HOST_UID gid=$HOST_GID home=/home/$GUEST_USER shell=$GUEST_SHELL"
 fi
 mkdir -p "/home/$GUEST_USER"
 chown -R "$HOST_UID:$HOST_GID" "/home/$GUEST_USER"
@@ -190,9 +232,10 @@ fi
 
 # --- mise (dev environment manager) -------------------------------------------
 # build-image.sh downloads the pinned release (mise.version at the repo root),
-# verifies its checksum and copies it in. Install it system-wide and put the
-# mise shims on PATH for every login shell, so tools installed from a project's
-# mise.toml (mounted at /workspace) just work.
+# verifies its checksum and copies it in. Installed system-wide with its DATA dir
+# at /opt/mise (root:sudo, group-writable + setgid) so toolchains are uid-
+# independent and `mise install` works for the guest user WITHOUT sudo. Tool
+# shims land in /opt/mise/shims on every login shell's PATH.
 if [ -f /tmp/microvm-mise.tar.gz ]; then
   rm -rf /tmp/mise-extract; mkdir -p /tmp/mise-extract
   tar -xzf /tmp/microvm-mise.tar.gz -C /tmp/mise-extract
@@ -200,19 +243,30 @@ if [ -f /tmp/microvm-mise.tar.gz ]; then
   chmod 755 /usr/local/bin/mise
   rm -rf /tmp/microvm-mise.tar.gz /tmp/mise-extract
   log "mise $(/usr/local/bin/mise --version 2>/dev/null | head -1) installed"
+  # system-wide data + config dirs: root:sudo, group rwx + setgid so anything the
+  # guest user (in sudo) creates stays group-writable and uid-independent
+  mkdir -p /opt/mise /etc/mise
+  chown -R root:sudo /opt/mise /etc/mise
+  chmod -R g+rwX /opt/mise /etc/mise
+  find /opt/mise /etc/mise -type d -exec chmod g+s {} + 2>/dev/null || true
   # the guest shell is /bin/sh (no `mise activate` for sh); the shims dir works
-  # in every shell and is populated by `mise install` inside the project
+  # in every login shell and is populated by `mise install`
   mkdir -p /etc/profile.d
   cat > /etc/profile.d/microvm-mise.sh <<'EOF'
-# microvm: mise tool shims (populated by `mise install` in the workspace)
+# microvm: system-wide mise — toolchains in /opt/mise, shims on PATH
+export MISE_DATA_DIR=/opt/mise
+export MISE_CONFIG_DIR=/etc/mise
+# shared download cache (9p from host ~/.cache/microvm/pkg-cache): toolchain
+# tarballs are fetched once and reused across VMs
+export MISE_CACHE_DIR=/var/cache/microvm/mise
 case ":$PATH:" in
-  *":$HOME/.local/share/mise/shims:"*) ;;
-  *) PATH="$HOME/.local/share/mise/shims:$PATH" ;;
+  *":/opt/mise/shims:"*) ;;
+  *) PATH="/opt/mise/shims:$PATH" ;;
 esac
 export PATH
 EOF
   chmod 644 /etc/profile.d/microvm-mise.sh
-  log "mise shims on PATH for login shells"
+  log "mise system-wide at /opt/mise (root:sudo 2775), shims on PATH for login shells"
 else
   log "no mise tarball provided — skipping mise install"
 fi
@@ -262,7 +316,6 @@ fi
 # --- workspace + record mode ------------------------------------------------
 mkdir -p /workspace
 echo "$GUEST_USER" >/etc/microvm/user
-echo "${VPN:-none}" >/etc/microvm/vpn
 
 # --- init mode --------------------------------------------------------------
 # Use systemd only when the base is a real systemd distro that the kernel can

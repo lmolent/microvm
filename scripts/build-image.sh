@@ -5,15 +5,19 @@
 # *finds* the result (or downloads a prebuilt one). Kept out of the Go binary
 # on purpose.
 #
-# Usage: build-image.sh [TEMPLATE] [VPN] [USER] [UID] [GID] [KEYS_FILE]
+# Usage: build-image.sh [TEMPLATE] [USER] [UID] [GID] [KEYS_FILE]
 #   TEMPLATE   debian | ubuntu | alpine | <custom>   (default debian)
-#   VPN        none | wg | tailscale                 (default none)
 #   USER       guest user name                       (default guest)
-#   UID/GID    host uid/gid the guest user matches   (default: invoking user)
+#   UID/GID    (deprecated, ignored) the image is uid-independent: the guest
+#              user is created at a fixed uid 1000 and remapped to the host uid
+#              at boot via the microvm.uid= kernel cmdline param.
 #   KEYS_FILE  optional pubkey file baked into the image (else boot-injected)
 #
+# VPN clients are layers stacked on this base at runtime, so the base is
+# VPN-free and there is exactly one cache entry per template/user/gui.
+#
 # Cache layout (matches what the microvm binary computes):
-#   ~/.cache/microvm/images/<template>-<vpn>-<user>-<uid>/rootfs.img + meta.json
+#   ~/.cache/microvm/images/<template>-<user>[-gui]/base-<hash12>.qcow2 + meta.json
 # Delete that directory to force a rebuild.
 set -eu
 
@@ -23,31 +27,47 @@ TEMPLATES="$REPO_ROOT/templates"
 CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/microvm"
 
 TEMPLATE="${1:-debian}"
-VPN="${2:-none}"
-GUEST_USER="${3:-guest}"
-HOST_UID="${4:-$(id -u)}"
-HOST_GID="${5:-$(id -g)}"
-KEYS="${6:-}"
+GUEST_USER="${2:-guest}"
+HOST_UID="${3:-$(id -u)}"
+HOST_GID="${4:-$(id -g)}"
+KEYS="${5:-}"
 # GUI=1 builds the gui-profile image variant (GUI packages baked in, separate
 # cache entry). Mirrors the `gui: true` VM config and image.Spec.GUI.
 GUI="${GUI:-}"
+# Virtual disk size of the base image. The ext4 filesystem is created at this
+# size but the qcow2 only allocates the clusters actually used (sparse), so a
+# generous ceiling costs nothing on disk. Per-VM `disk:` config can grow the
+# overlay further (online resize2fs at boot).
+BASE_DISK_SIZE="${BASE_DISK_SIZE:-20G}"
 
 log()  { echo "[build-image] $*"; }
 fail() { echo "[build-image] ERROR: $*" >&2; exit 1; }
 
 command -v podman >/dev/null 2>&1 || fail "podman is required to build images"
+command -v qemu-img >/dev/null 2>&1 || fail "qemu-img is required to build images (qemu-utils)"
 [ -d "$FILES" ] || fail "missing $FILES"
 
 # --- cache + build context locations ----------------------------------------
 san() { printf '%s' "$1" | tr -c 'a-zA-Z0-9._-' '-'; }
-NAME_TAG="$(san "$TEMPLATE")-$(san "$VPN")-$(san "$GUEST_USER")-$HOST_UID"
+# UID-independent cache identity: the guest user is created at a fixed uid (1000)
+# and remapped to the host uid at boot (microvm.uid= cmdline), so one cached image
+# serves every host user. The username stays in the key (it is baked into the image).
+NAME_TAG="$(san "$TEMPLATE")-$(san "$GUEST_USER")"
 [ -n "$GUI" ] && NAME_TAG="$NAME_TAG-gui"
 DIR="$CACHE/images/$NAME_TAG"
 META="$DIR/meta.json"
-ROOTFS="$DIR/rootfs.tar"
-IMG="$DIR/rootfs.img"
+ROOTFS="$DIR/rootfs.tar"          # transient: podman export, deleted after conversion
 CTX="$CACHE/build/$NAME_TAG"
 EXTRACT="$DIR-extract"
+
+# Parse BASE_DISK_SIZE (e.g. 20G) into bytes for truncate + meta.json.
+case "$BASE_DISK_SIZE" in
+    *G|*g) VSIZE=$(( ${BASE_DISK_SIZE%[Gg]} * 1024 * 1024 * 1024 )) ;;
+    *M|*m) VSIZE=$(( ${BASE_DISK_SIZE%[Mm]} * 1024 * 1024 )) ;;
+    *K|*k) VSIZE=$(( ${BASE_DISK_SIZE%[Kk]} * 1024 )) ;;
+    *)     VSIZE="$BASE_DISK_SIZE" ;;
+esac
+[ "$VSIZE" -gt 0 ] 2>/dev/null || fail "invalid BASE_DISK_SIZE '$BASE_DISK_SIZE'"
 
 # --- resolve template (user > system > repo) --------------------------------
 TMPL=""
@@ -84,10 +104,7 @@ fi
 
 cat > "$CTX/options" <<EOF
 TEMPLATE="$TEMPLATE"
-VPN="$VPN"
 GUEST_USER="$GUEST_USER"
-HOST_UID=$HOST_UID
-HOST_GID=$HOST_GID
 MISE_VERSION="$MISE_VERSION"
 GUI="$GUI"
 EOF
@@ -124,8 +141,19 @@ EOF
     if [ -n "$MISE_VERSION" ]; then
         printf 'COPY mise.tar.gz /tmp/microvm-mise.tar.gz\n'
     fi
+    # apt cache mounts speed up rebuilds: persist downloaded .deb archives and
+    # package lists across builds (buildah supports --mount=type=cache). apk
+    # templates use `apk add --no-cache` (lean images, nothing to cache), so no
+    # mount there. dnf is not a current template; left unmounted.
+    case "$TEMPLATE" in
+        debian|ubuntu)
+            printf 'RUN --mount=type=cache,target=/var/cache/apt --mount=type=cache,target=/var/lib/apt/lists /usr/local/sbin/microvm-provision\n'
+            ;;
+        *)
+            printf 'RUN /usr/local/sbin/microvm-provision\n'
+            ;;
+    esac
     cat <<'EOF'
-RUN /usr/local/sbin/microvm-provision
 COPY init /init
 COPY microvm-net-start /usr/local/sbin/microvm-net-start
 COPY udhcpc-default.script /usr/share/udhcpc/default.script
@@ -137,11 +165,16 @@ EOF
 SRC_HASH=$(cat "$CTX/Containerfile" "$CTX/provision.sh" "$CTX/init" \
                 "$CTX/microvm-net-start" "$CTX/udhcpc-default.script" "$CTX/options" \
              | sha256sum | cut -d' ' -f1)
-if [ -f "$META" ] && [ -f "$IMG" ]; then
+HASH12=$(printf '%s' "$SRC_HASH" | cut -c1-12)
+# Content-addressed, immutable base image. Old base-<oldhash>.qcow2 files are
+# NEVER overwritten or deleted here: existing VMs keep a disk.qcow2 whose
+# backing_file points at them, so a rebuild must not corrupt running/stopped VMs.
+BASE="$DIR/base-$HASH12.qcow2"
+if [ -f "$META" ] && [ -f "$BASE" ]; then
     OLD_HASH=$(sed -n 's/.*"SourceHash": "\([a-f0-9]*\)".*/\1/p' "$META" 2>/dev/null || true)
     if [ "$OLD_HASH" = "$SRC_HASH" ]; then
-        log "cache hit: $DIR"
-        echo "$IMG"
+        log "cache hit: $BASE"
+        echo "$BASE"
         exit 0
     fi
     log "source changed ($OLD_HASH -> $SRC_HASH), rebuilding"
@@ -155,12 +188,14 @@ podman build -t "$TAG" -f "$CTX/Containerfile" "$CTX" || fail "podman build fail
 # --- create + export (never started) ----------------------------------------
 mkdir -p "$DIR"
 CNAME="microvm-exp-$$"
+RAW="$DIR/rootfs-raw.img"   # transient: ext4 before qcow2 conversion
 cleanup() {
     podman rm -f "$CNAME" >/dev/null 2>&1 || true
     podman rmi "$TAG" >/dev/null 2>&1 || true
     # extracted files can be owned by uids unmapped on the host; remove them
     # as namespace root so cleanup does not leave permission-denied litter
     podman unshare rm -rf "$EXTRACT" >/dev/null 2>&1 || rm -rf "$EXTRACT" >/dev/null 2>&1 || true
+    rm -f "$RAW"
 }
 trap cleanup EXIT
 
@@ -175,35 +210,50 @@ INIT_MODE=$(tar -xf "$ROOTFS" -O etc/microvm/init-mode 2>/dev/null \
 INIT_MODE=$(printf '%s' "$INIT_MODE" | tr -d '[:space:]')
 [ -n "$INIT_MODE" ] || INIT_MODE=busybox
 
-# --- ext4 disk image (root-owned via podman unshare) ------------------------
-# Always rebuilt: we only get here on a cache miss or a source change, and a
-# stale rootfs.img from a previous build must never survive into the new one.
-rm -f "$IMG"
+# --- ext4 raw image at the virtual ceiling (root-owned via podman unshare) ---
+# lazy_itable_init/lazy_journal_init keep mkfs fast on a large sparse image;
+# the untouched regions stay zero and compress away in the qcow2 step.
 rm -rf "$EXTRACT" 2>/dev/null || true
 mkdir -p "$EXTRACT"
 log "extracting rootfs..."
 podman unshare tar -xf "$ROOTFS" -C "$EXTRACT" || fail "extract rootfs failed"
-# size: 1.5x used + 256M, min 512M, rounded to MiB (du may warn on a few
-# container-uid files it cannot stat; the estimate has ample headroom)
-USED=$(du -sb "$EXTRACT" 2>/dev/null | cut -f1 || echo 0)
-SIZE=$(( USED + USED / 2 + 256 * 1024 * 1024 ))
-[ "$SIZE" -lt $(( 512 * 1024 * 1024 )) ] && SIZE=$(( 512 * 1024 * 1024 ))
-SIZE=$(( (SIZE + (1 << 20) - 1) / (1 << 20) * (1 << 20) ))
-log "creating ext4 disk ($(( SIZE / 1024 / 1024 )) MB)..."
-truncate -s "$SIZE" "$IMG"
-podman unshare mkfs.ext4 -q -F -d "$EXTRACT" -L rootfs "$IMG" || fail "mkfs.ext4 failed"
+log "creating ext4 raw disk ($(( VSIZE / 1024 / 1024 )) MB virtual)..."
+truncate -s "$VSIZE" "$RAW"
+podman unshare mkfs.ext4 -q -F -E lazy_itable_init=1,lazy_journal_init=1 -d "$EXTRACT" -L rootfs "$RAW" \
+    || fail "mkfs.ext4 failed"
+
+# --- compress to an immutable zstd qcow2 base --------------------------------
+# -c enables cluster compression; compression_type=zstd gives the best ratio
+# (a Debian rootfs lands around 5-6x smaller than the raw image). The base is
+# marked read-only (0444): VMs write only through their own disk.qcow2 overlay.
+log "converting to compressed qcow2 base..."
+if [ -f "$BASE" ] && qemu-img check "$BASE" >/dev/null 2>&1; then
+    # Complete base from an interrupted build (no meta.json yet): reuse it —
+    # layer overlays may already point at it, and a fresh mkfs would change
+    # its bytes under them.
+    log "reusing complete existing base $BASE"
+elif [ -f "$BASE" ]; then
+    rm -f "$BASE"  # incomplete/partial convert: qemu-img refuses to overwrite a read-only 0444 file
+    qemu-img convert -c -O qcow2 -o compression_type=zstd "$RAW" "$BASE" || fail "qemu-img convert failed"
+    chmod 0444 "$BASE"
+else
+    qemu-img convert -c -O qcow2 -o compression_type=zstd "$RAW" "$BASE" || fail "qemu-img convert failed"
+    chmod 0444 "$BASE"
+fi
+rm -f "$RAW" "$ROOTFS"   # transient artifacts; only the immutable base remains
 
 # --- meta.json (field names match the Go Built struct) ----------------------
 cat > "$META" <<EOF
 {
-  "RootfsTar": "$ROOTFS",
-  "DiskImg": "$IMG",
+  "RootfsTar": "",
+  "DiskImg": "$BASE",
   "InitMode": "$INIT_MODE",
   "CacheDir": "$DIR",
-  "BaseID": "",
+  "BaseID": "$HASH12",
   "Template": "$TEMPLATE",
-  "SourceHash": "$SRC_HASH"
+  "SourceHash": "$SRC_HASH",
+  "VirtualSize": $VSIZE
 }
 EOF
-log "image ready: $IMG (init=$INIT_MODE)"
-echo "$IMG"
+log "image ready: $BASE (init=$INIT_MODE, virtual=$(( VSIZE / 1024 / 1024 ))M)"
+echo "$BASE"

@@ -9,6 +9,10 @@ CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
 CONFIG_VIRTIO_BLK=y
 CONFIG_VIRTIO_NET=y
 CONFIG_VIRTIO_CONSOLE=y
+# virtiofs: high-performance shared-directory transport (faster than 9p for
+# large trees). FUSE_FS is the userspace-FUSE core virtiofs mounts through.
+CONFIG_VIRTIO_FS=y
+CONFIG_FUSE_FS=y
 CONFIG_VIRTIO_BALLOON=y
 CONFIG_VIRTIO_MEM=y
 CONFIG_MEMORY_HOTPLUG=y
@@ -27,6 +31,33 @@ CONFIG_DEVTMPFS=y
 CONFIG_DEVTMPFS_MOUNT=y
 CONFIG_TMPFS=y
 CONFIG_BLOCK=y
+# --- network performance: BBR congestion control + FQ/FQ_CODEL qdisc --------
+# BBR as the DEFAULT CC (better throughput/latency on WAN than cubic/reno).
+# DEFAULT_BBR is the Kconfig choice member that selects it — the derived
+# DEFAULT_TCP_CONG string then reads "bbr". (Setting DEFAULT_TCP_CONG="bbr"
+# directly does NOT stick: it is a derived string and olddefconfig re-resolves
+# the choice back to its DEFAULT_CUBIC member.) TCP_CONG_BBR enables the
+# algorithm; FQ/FQ_CODEL gives BBR accurate packet pacing. Mirrors the
+# sailor/nerdbox guest kernel. BBR's internal pacing works regardless of
+# qdisc; the guest eth0 selecting fq/fq_codel maximizes it.
+CONFIG_TCP_CONG_BBR=y
+CONFIG_DEFAULT_BBR=y
+CONFIG_NET_SCH_FQ=y
+CONFIG_NET_SCH_FQ_CODEL=y
+# --- scheduling: full tickless ----------------------------------------------
+# NO_HZ_FULL lets the tick stop on a CPU running a single task (less host
+# overhead, better latency). Without nohz_full= on the cmdline this behaves
+# ~like NO_HZ_IDLE; enabled to match the sailor kernel and allow future
+# per-VM nohz_full= opt-in.
+CONFIG_NO_HZ_FULL=y
+# --- pressure stall information (PSI) ---------------------------------------
+# /proc/pressure/{cpu,io,memory}; memory pressure feeds systemd-oomd in systemd
+# guests. Enabled at boot via psi=1 on the kernel cmdline (internal/vm/engine.go).
+CONFIG_PSI=y
+# --- expose the guest config for verification -------------------------------
+# `zcat /proc/config.gz` inside the guest; aids debugging what is built in.
+CONFIG_IKCONFIG=y
+CONFIG_IKCONFIG_PROC=y
 # headless guest: no local storage controllers, PS/2, or graphics. The rootfs is
 # virtio-blk and the console is the serial port, so these only add boot-time
 # probing delays (SATA link-down waits, i8042/VGA enumeration). Disabling them
@@ -62,3 +93,9 @@ CONFIG_STACK_VALIDATION=n
 CONFIG_DEBUG_INFO_NONE=y
 CONFIG_DEBUG_INFO_BTF=n
 CONFIG_MODULES=n
+
+# --- containers (rootless podman in the dev-essentials layer) ---------------
+# User namespaces let rootless podman create containers as the guest user;
+# veth pairs give them networking. Both are off in defconfig.
+CONFIG_USER_NS=y
+CONFIG_VETH=y

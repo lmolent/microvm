@@ -162,6 +162,32 @@ func Sync(vmName, color string, group bool, apps []config.AppSpec, exePath, proj
 	}
 }
 
+// Clean removes every host asset (launcher entry, wrapper script, stamped icon)
+// in the VM's namespace. Used by `microvm rm` so a removed VM leaves nothing
+// behind on the host desktop. Best-effort: never fails the caller.
+func Clean(vmName string, warn func(string, ...any)) {
+	if vmName == "" {
+		return
+	}
+	dataHome, err := userDataHome()
+	if err != nil {
+		return
+	}
+	vmPrefix := namespace(vmName)
+	desk := filepath.Join(dataHome, "applications")
+	bin := filepath.Join(dataHome, "microvm", "bin")
+	iconBase := filepath.Join(dataHome, "icons", "hicolor")
+	empty := map[string]bool{}
+	removed, _ := prune(vmPrefix, [][2]string{{"desktop", desk}, {"script", bin}}, empty)
+	if rm, _ := pruneIcons(vmPrefix, iconBase, empty); rm {
+		removed = true
+	}
+	if removed {
+		_ = exec.Command("update-desktop-database", desk).Run()
+		_ = exec.Command("gtk-update-icon-cache", "-f", "-t", iconBase).Run()
+	}
+}
+
 // launcherEntry renders the visible .desktop content. StartupWMClass carries
 // the host window identity so the shell attributes forwarded windows to it.
 func launcherEntry(wrapper, vmName, name, icon string, app config.AppSpec) string {

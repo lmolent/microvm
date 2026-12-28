@@ -6,6 +6,7 @@ package paths
 import (
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // CacheDir is the shared build cache: kernels, rootfs images. ~/.cache/microvm
@@ -28,33 +29,59 @@ func StateDir() string {
 	return filepath.Join(base, "microvm")
 }
 
+// ValidName reports whether name is a single path segment that cannot
+// escape its parent directory (no separators, no ".", "..", or leading "-").
+func ValidName(name string) bool {
+	return name != "" && name != "." && name != ".." && !strings.HasPrefix(name, "-") &&
+		!strings.ContainsAny(name, "/\\\x00")
+}
+
+// safeSegment returns name unchanged when safe, else a fixed placeholder
+// inside the parent dir — a last-resort defence so a hostile VM name
+// ("..", "../../etc") can never make VMStateDir/BootstrapDir escape.
+// Callers must validate names earlier (requireVM/validateName); this
+// only guarantees no path traversal through the filesystem helpers.
+func safeSegment(name string) string {
+	if ValidName(name) {
+		return name
+	}
+	return "_invalid"
+}
+
 // VMStateDir returns the per-VM runtime state directory.
-func VMStateDir(name string) string { return filepath.Join(StateDir(), name) }
+func VMStateDir(name string) string { return filepath.Join(StateDir(), safeSegment(name)) }
+
+// configHome is $XDG_CONFIG_HOME, falling back to ~/.config.
+func configHome() string {
+	if xdg := os.Getenv("XDG_CONFIG_HOME"); xdg != "" {
+		return xdg
+	}
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, ".config")
+}
 
 // BootstrapDir holds ssh public keys for runtime injection into a VM,
 // served read-only into the guest via 9p.
 func BootstrapDir(name string) string {
-	home, _ := os.UserHomeDir()
-	return filepath.Join(home, ".config", "microvm", "bootstrap", name)
+	return filepath.Join(configHome(), "microvm", "bootstrap", safeSegment(name))
 }
 
 // SSHConfigPath is the generated ssh_config included by ~/.ssh/config after
 // `microvm ssh config-install`.
 func SSHConfigPath() (string, error) {
-	xdg := os.Getenv("XDG_CONFIG_HOME")
-	if xdg == "" {
-		home, _ := os.UserHomeDir()
-		xdg = filepath.Join(home, ".config")
-	}
-	return filepath.Join(xdg, "microvm", "ssh_config"), nil
+	return filepath.Join(configHome(), "microvm", "ssh_config"), nil
 }
 
-// GlobalConfig is the global config file path (~/.config/microvm/config.yaml).
+// GlobalConfig is the global config file path
+// ($XDG_CONFIG_HOME/microvm/config.yaml, default ~/.config/...).
 func GlobalConfig() string {
-	xdg := os.Getenv("XDG_CONFIG_HOME")
-	if xdg == "" {
-		home, _ := os.UserHomeDir()
-		xdg = filepath.Join(home, ".config")
-	}
-	return filepath.Join(xdg, "microvm", "config.yaml")
+	return filepath.Join(configHome(), "microvm", "config.yaml")
+}
+
+// SecretsDir holds host-side agent secrets (mode 0600): global
+// ~/.config/microvm/secrets/<NAME>, plus VM-scoped secrets/vm/<name>/<NAME>
+// and group-scoped secrets/group/<name>/<NAME>. Values never enter the
+// guest except as session env for the variables the agent config asks for.
+func SecretsDir() string {
+	return filepath.Join(configHome(), "microvm", "secrets")
 }

@@ -2,7 +2,7 @@
 #
 #   make            zbuilduje binárku ./microvm
 #   make kernel     zbuilduje guest kernel   (VERSION=latest|6.12.60|... FRAGMENT=path)
-#   make image      zbuilduje guest image    (TEMPLATE=debian|ubuntu|alpine VPN=none USER=guest)
+#   make image      zbuilduje guest image    (TEMPLATE=debian|ubuntu|alpine USER=guest)
 #   make e2e        end-to-end smoke test
 #   make test       go vet + go test
 #   make install    build + install do ~/.local/bin
@@ -19,7 +19,6 @@ GO       ?= go
 VERSION  ?= latest
 FRAGMENT ?=
 TEMPLATE ?= debian
-VPN      ?= none
 # GUEST_USER (not USER): the environment's USER would leak in and `?=` would
 # not override it, building the image under the host user instead of "guest".
 GUEST_USER ?= guest
@@ -46,13 +45,13 @@ kernel:
 kernel-gui:
 	./scripts/build-kernel.sh $(VERSION) internal/kernel/kernel-gui.fragment
 
-## image: zbuilduje guest image do cache (TEMPLATE= VPN= GUEST_USER=)
+## image: zbuilduje guest image do cache (TEMPLATE= GUEST_USER=; VPN je vrstva)
 image:
-	./scripts/build-image.sh $(TEMPLATE) $(VPN) $(GUEST_USER) $(shell id -u) $(shell id -g)
+	./scripts/build-image.sh $(TEMPLATE) $(GUEST_USER) $(shell id -u) $(shell id -g)
 
 ## image-gui: zbuilduje GUI image variantu (GUI balíky, väčší disk) do cache
 image-gui:
-	GUI=1 ./scripts/build-image.sh $(TEMPLATE) $(VPN) $(GUEST_USER) $(shell id -u) $(shell id -g)
+	GUI=1 ./scripts/build-image.sh $(TEMPLATE) $(GUEST_USER) $(shell id -u) $(shell id -g)
 
 ## e2e: spustí end-to-end smoke test
 e2e: build

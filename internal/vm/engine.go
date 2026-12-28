@@ -3,10 +3,14 @@ package vm
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -17,9 +21,42 @@ import (
 	"microvm/internal/hosttags"
 	"microvm/internal/image"
 	"microvm/internal/kernel"
+	"microvm/internal/layer"
 	"microvm/internal/paths"
 	"microvm/internal/qemu"
+	"microvm/internal/virtiofs"
 )
+
+// sensitiveOverlap reports whether workspace is the host home or contains a
+// host directory that must stay out of the guest (microvm state/config/cache
+// and ~/.ssh credentials). Returns a human label for the overlap, or "".
+func sensitiveOverlap(workspace string) string {
+	ws, err := filepath.Abs(workspace)
+	if err != nil {
+		return ""
+	}
+	home, _ := os.UserHomeDir()
+	candidates := []struct{ path, label string }{
+		{paths.StateDir(), "microvm state dir"},
+		{filepath.Dir(paths.GlobalConfig()), "microvm config dir"},
+		{paths.CacheDir(), "microvm cache dir"},
+		{filepath.Join(home, ".ssh"), "ssh credential dir (~/.ssh)"},
+	}
+	// flag when workspace == candidate, workspace contains it, or vice versa
+	within := func(parent, child string) bool {
+		rel, err := filepath.Rel(parent, child)
+		return err == nil && (rel == "." || (!strings.HasPrefix(rel, "..") && !filepath.IsAbs(rel)))
+	}
+	for _, c := range candidates {
+		if c.path != "" && (within(ws, c.path) || within(c.path, ws)) {
+			return c.label + " " + c.path
+		}
+	}
+	if home != "" && ws == home {
+		return "host home directory"
+	}
+	return ""
+}
 
 // State is the persisted runtime state of a running (or last run) VM.
 type State struct {
@@ -87,14 +124,40 @@ type StartOptions struct {
 }
 
 // Start boots (or rebuilds+boots) a named VM.
-func (e *Engine) Start(name string, opt StartOptions) (*State, error) {
+func (e *Engine) Start(name string, opt StartOptions) (st *State, err error) {
 	logf := e.Logf
+	// Preflight: the only host runtime dependencies. Fail with an install
+	// hint before building layers or touching state.
+	for _, bin := range []string{"qemu-system-x86_64", "qemu-img"} {
+		if _, lerr := exec.LookPath(bin); lerr != nil {
+			return nil, fmt.Errorf("%s not found on PATH — install QEMU (e.g. `sudo apt install qemu-system qemu-utils`)", bin)
+		}
+	}
 	vm, err := e.Loaded.Merge(name)
 	if err != nil {
 		return nil, err
 	}
 	if st := LoadState(name); st.Running() {
 		return nil, fmt.Errorf("VM %q already running (pid %d) — stop it first or use another name", name, st.PID)
+	}
+	// Sensitive-workspace guard (Docker Sandboxes rejects these by default):
+	// a workspace that is the host home or contains microvm's state/config
+	// or the ssh credential dir would expose secrets and runtime state to
+	// the guest. Opt out explicitly with allow_sensitive: true.
+	if vm.Shared != "" && !vm.AllowSensitive {
+		if bad := sensitiveOverlap(vm.Shared); bad != "" {
+			return nil, fmt.Errorf("VM %q: workspace %s overlaps host %s — choose a narrower project directory, or set allow_sensitive: true", name, vm.Shared, bad)
+		}
+	}
+	// The shared dir must already exist: silently creating it here hid
+	// typos in `shared:` and bypassed `run --create` gating. Fail early,
+	// before kernel/layer builds.
+	if vm.Shared != "" {
+		if fi, err := os.Stat(vm.Shared); err != nil {
+			return nil, fmt.Errorf("VM %q: shared dir %s does not exist: %w (create it first, or pass --create to `microvm run`)", name, vm.Shared, err)
+		} else if !fi.IsDir() {
+			return nil, fmt.Errorf("VM %q: shared dir %s is not a directory", name, vm.Shared)
+		}
 	}
 	// kernel (found in cache or downloaded; never built here)
 	extraFrag := ""
@@ -106,27 +169,79 @@ func (e *Engine) Start(name string, opt StartOptions) (*State, error) {
 		extraFrag = p
 	}
 	t0 := time.Now()
-	kernelPath, err := kernel.Ensure(vm.Kernel.Version, extraFrag, vm.GUI, vm.Kernel.URL, logf)
+	kernelPath, err := kernel.Ensure(kernel.Opts{
+		Version: vm.Kernel.Version, ExtraFragment: extraFrag, GUI: vm.GUI,
+		URL: vm.Kernel.URL, Source: vm.Kernel.Source,
+		ArtifactsBase: e.Loaded.ArtifactsURL(), Logf: logf,
+	})
 	if err != nil {
 		return nil, err
 	}
 
-	// image (found in cache or downloaded; never built here)
-	keys, err := sshKeyContents(vm.SSH.Keys)
+	// SSH keys: auto-detect ~/.ssh/*.pub when none are configured.
+	keys := vm.SSH.Keys
+	if len(keys) == 0 {
+		if home, herr := os.UserHomeDir(); herr == nil {
+			if entries, rerr := os.ReadDir(filepath.Join(home, ".ssh")); rerr == nil {
+				for _, en := range entries {
+					if strings.HasSuffix(en.Name(), ".pub") {
+						keys = append(keys, filepath.Join(home, ".ssh", en.Name()))
+					}
+				}
+			}
+		}
+		if len(keys) == 0 {
+			logf("warning: no ssh public key found — pass --ssh-key <pub> for ssh access")
+		}
+	}
+	_, err = sshKeyContents(keys)
 	if err != nil {
 		return nil, err
 	}
+	// bootstrap writes key *contents* into keyN.pub files
+	keyContents, _ := sshKeyContents(keys)
+	keys = keyContents
+	// Resolve the base disk, then stack BuildSteps (templates, global,
+	// project) and the VPN layer on top of it.
 	built, err := image.Ensure(image.Spec{
-		Template: vm.Template,
-		VPN:      vm.VPN,
-		SSHUser:  vm.SSH.User,
-		HostUID:  os.Getuid(),
-		ImageURL: vm.ImageURL,
-		GUI:      vm.GUI,
-		Logf:     logf,
+		Template: vm.Base, SSHUser: vm.SSH.User,
+		HostUID: os.Getuid(), ImageURL: vm.ImageURL, GUI: vm.GUI,
+		ImageSource: vm.ImageSource, ArtifactsBase: e.Loaded.ArtifactsURL(),
+		Logf: logf,
 	})
 	if err != nil {
 		return nil, err
+	}
+	diskImg, topHash := built.DiskImg, built.BaseID
+	for _, step := range vm.BuildSteps {
+		top, th, err := layer.StackRecipe(step.Kind, step.Name, step.Spec, diskImg, topHash, kernelPath, logf)
+		if err != nil {
+			return nil, err
+		}
+		diskImg, topHash = top, th
+	}
+	if vm.VPN != "" && vm.VPN != "none" {
+		top, th, verr := layer.StackVPN(vm.VPN, diskImg, topHash, kernelPath, logf)
+		if verr != nil {
+			return nil, verr
+		}
+		diskImg, topHash = top, th
+	}
+	built.DiskImg = diskImg
+	_ = topHash
+
+	// Per-VM writable qcow2 overlay backed by the shared immutable base image:
+	// writes land in the overlay, the base is never touched, so many VMs share
+	// one base and rebuilds never corrupt existing VMs. Ephemeral VMs skip the
+	// overlay and run on a QEMU snapshot of the base (changes discarded on stop).
+	diskPath := built.DiskImg
+	snapshot := vm.Ephemeral
+	if !snapshot {
+		overlay, oerr := image.EnsureVMOverlay(name, built, vm.Disk, logf)
+		if oerr != nil {
+			return nil, oerr
+		}
+		diskPath = overlay
 	}
 
 	// init mode resolution
@@ -145,6 +260,27 @@ func (e *Engine) Start(name string, opt StartOptions) (*State, error) {
 	serialLog := filepath.Join(stateDir, "serial.log")
 	// fresh serial log
 	os.WriteFile(serialLog, nil, 0o600) //nolint:errcheck
+	// On any error after this point, never leave an orphaned virtiofsd or
+	// QEMU behind: kill the daemon / QEMU pid and drop the half-written state.
+	launched := false
+	defer func() {
+		if err == nil {
+			return
+		}
+		virtiofs.Stop(virtiofs.PidFile(stateDir))
+		if launched {
+			if pid := readPidFile(pidFile); pid > 0 {
+				if p, ferr := os.FindProcess(pid); ferr == nil {
+					_ = p.Kill()
+				}
+			} else if pid := findQEMUPID("microvm-" + name); pid > 0 {
+				if p, ferr := os.FindProcess(pid); ferr == nil {
+					_ = p.Kill()
+				}
+			}
+			os.Remove(StatePath(name))
+		}
+	}()
 
 	sshPort := int(vm.SSH.Port)
 	var forwards []qemu.PortForward
@@ -182,13 +318,48 @@ func (e *Engine) Start(name string, opt StartOptions) (*State, error) {
 
 	// shares
 	var shares []qemu.Share
+	var vfs *qemu.VirtioFS // virtiofs workspace share (nil = 9p)
+	shareDriver := "9p"
 	if vm.Shared != "" {
+		// Existence was checked in preflight; re-check cheaply so a dir
+		// removed mid-start still fails instead of sharing a bad path.
 		if fi, err := os.Stat(vm.Shared); err != nil || !fi.IsDir() {
-			if err := os.MkdirAll(vm.Shared, 0o755); err != nil {
-				return nil, fmt.Errorf("shared dir %s: %w", vm.Shared, err)
+			return nil, fmt.Errorf("VM %q: shared dir %s does not exist or is not a directory", name, vm.Shared)
+		}
+		// Workspace transport: virtiofs (vhost-user-fs served by a rootless
+		// virtiofsd — same uid as the host user, no 9p protocol overhead) when
+		// available, else virtio-9p. share_driver overrides: "9p" forces the
+		// legacy path, "virtiofs" fails hard when the daemon is missing,
+		// "auto" (default) picks virtiofs when installed.
+		driver := vm.ShareDriver
+		if driver == "" {
+			driver = "auto"
+		}
+		bin := ""
+		if driver != "9p" {
+			bin = virtiofs.Find()
+			if bin == "" && driver == "virtiofs" {
+				return nil, fmt.Errorf("VM %q: share_driver=virtiofs but virtiofsd not found "+
+					"(install virtiofsd, or set share_driver: 9p)", name)
 			}
 		}
-		shares = append(shares, qemu.Share{HostPath: vm.Shared, Tag: "hostshare"})
+		if bin != "" {
+			sock := virtiofs.SocketPath(stateDir)
+			pid, verr := virtiofs.Start(bin, vm.Shared, sock, filepath.Join(stateDir, "virtiofsd.log"))
+			if verr != nil {
+				return nil, fmt.Errorf("VM %q: %w", name, verr)
+			}
+			os.WriteFile(virtiofs.PidFile(stateDir), []byte(strconv.Itoa(pid)), 0o600) //nolint:errcheck
+			vfs = &qemu.VirtioFS{Socket: sock, Tag: "hostshare"}
+			shareDriver = "virtiofs"
+			logf("workspace share: virtiofs (virtiofsd pid %d)", pid)
+		} else {
+			shareDriver = "9p"
+			if driver == "auto" {
+				logf("workspace share: 9p (virtiofsd not found)")
+			}
+			shares = append(shares, qemu.Share{HostPath: vm.Shared, Tag: "hostshare"})
+		}
 	}
 	bootDir := paths.BootstrapDir(name)
 	if hasPubKeys(bootDir) || len(keys) > 0 {
@@ -202,13 +373,242 @@ func (e *Engine) Start(name string, opt StartOptions) (*State, error) {
 		}
 		shares = append(shares, qemu.Share{HostPath: bootDir, Tag: "hostbootstrap"})
 	}
+	// Shared package-download cache (mise toolchain tarballs, …) so repeated
+	// `mise install` across VMs downloads each toolchain only once. Mounted RW
+	// at /var/cache/microvm in the guest; MISE_CACHE_DIR points there (set in
+	// provision.sh's profile.d). Best-effort: created on demand, never fatal.
+	pkgCache := filepath.Join(paths.CacheDir(), "pkg-cache")
+	if err := os.MkdirAll(pkgCache, 0o755); err == nil {
+		shares = append(shares, qemu.Share{HostPath: pkgCache, Tag: "hostpkgcache"})
+	}
+	// VPN credentials share (hostvpn, read-only): WireGuard conf and/or a
+	// Tailscale auth key, staged into the state dir and mounted at
+	// /run/microvm-vpn in the guest for boot-time connect (see init). Keys
+	// never touch the image or layer artifacts.
+	if vm.VPN == "wg" && vm.VpnConf != "" {
+		if fi, err := os.Stat(vm.VpnConf); err != nil || fi.IsDir() {
+			return nil, fmt.Errorf("VM %q: vpn_conf %s is not a file", name, vm.VpnConf)
+		}
+		vpnDir := filepath.Join(stateDir, "vpn")
+		if err := os.MkdirAll(vpnDir, 0o700); err != nil {
+			return nil, err
+		}
+		data, err := os.ReadFile(vm.VpnConf)
+		if err != nil {
+			return nil, fmt.Errorf("VM %q: read vpn_conf: %w", name, err)
+		}
+		if err := os.WriteFile(filepath.Join(vpnDir, "wg0.conf"), data, 0o600); err != nil {
+			return nil, err
+		}
+		shares = append(shares, qemu.Share{HostPath: vpnDir, Tag: "hostvpn"})
+	} else if vm.VPN == "tailscale" && vm.TsAuthkey != "" {
+		vpnDir := filepath.Join(stateDir, "vpn")
+		if err := os.MkdirAll(vpnDir, 0o700); err != nil {
+			return nil, err
+		}
+		if err := os.WriteFile(filepath.Join(vpnDir, "ts-authkey"), []byte(vm.TsAuthkey), 0o600); err != nil {
+			return nil, err
+		}
+		shares = append(shares, qemu.Share{HostPath: vpnDir, Tag: "hostvpn"})
+	}
+	// Mounts: one list provisions everything into the guest — directory
+	// mounts (9p), host file copies, inline content and keyring
+	// credentials. Staged files go through the hostfiles share with a
+	// manifest; init copies each entry at every Start (file/keyring:
+	// 0600; inline: 0644). State is never synced back.
+	home, _ := os.UserHomeDir()
+	filesDir := filepath.Join(stateDir, "files")
+	var manifest []string
+	stage := func(guestPath string, data []byte, mode os.FileMode) error {
+		staged := fmt.Sprintf("file%d", len(manifest))
+		if err := stageFile(filesDir, staged, data, mode); err != nil {
+			return err
+		}
+		manifest = append(manifest, fmt.Sprintf("%s|%s|%04o", staged, expandGuestPath(guestPath, vm.SSH.User), mode.Perm()))
+		return nil
+	}
+	type dirMount struct{ host, to, mode string }
+	var dirMounts []dirMount
+	for _, m := range vm.Mounts {
+		switch {
+		case m.Inline != "":
+			if m.To == "" {
+				return nil, fmt.Errorf("VM %q: inline mount without to:", name)
+			}
+			perm := os.FileMode(0o644)
+			if m.Mode == "ro" {
+				perm = 0o444
+			}
+			if err := stage(m.To, []byte(m.Inline), perm); err != nil {
+				return nil, err
+			}
+		case m.Keyring != "":
+			if m.To == "" {
+				return nil, fmt.Errorf("VM %q: keyring mount without to:", name)
+			}
+			service, username, _ := strings.Cut(m.Keyring, "/")
+			fallback := ""
+			if strings.HasSuffix(username, "-unified") {
+				fallback = strings.TrimSuffix(username, "-unified")
+			}
+			doc, ok := readKeyringToken(service, username, fallback)
+			if !ok {
+				continue
+			}
+			if err := stage(m.To, doc, 0o600); err != nil {
+				return nil, err
+			}
+			if strings.HasSuffix(username, "-unified") {
+				alt := m.To + "-unified"
+				if strings.HasSuffix(m.To, "-unified") {
+					alt = strings.TrimSuffix(m.To, "-unified")
+				}
+				if err := stage(alt, doc, 0o600); err != nil {
+					return nil, err
+				}
+				if strings.Contains(m.To, "antigravity-cli/") {
+					if err := stage("~/.gemini/antigravity-unified-session", nil, 0o600); err != nil {
+						return nil, err
+					}
+				}
+			}
+		case m.Host != "":
+			hostPath := expandHostPath(m.Host, home)
+			if !filepath.IsAbs(hostPath) {
+				if p, xerr := config.ExpandPath(hostPath); xerr == nil {
+					hostPath = p
+				}
+			}
+			// Lstat (not Stat): a top-level symlink must not be
+			// silently followed — a symlink to a dir would stage
+			// nothing via WalkDir, and a symlink to a file could
+			// stage host credentials into the guest.
+			fi, statErr := os.Lstat(hostPath)
+			if statErr != nil {
+				if errors.Is(statErr, os.ErrNotExist) {
+					if m.Optional {
+						continue
+					}
+					return nil, fmt.Errorf("VM %q: mount %s: not found on host (append '?' or set optional: true if optional)", name, m.Host)
+				}
+				return nil, fmt.Errorf("VM %q: mount %s: %w", name, m.Host, statErr)
+			}
+			if fi.Mode()&os.ModeSymlink != 0 {
+				return nil, fmt.Errorf("VM %q: mount %s: symlinks are not mounted (point at the target directly)", name, m.Host)
+			}
+			// Guest target: explicit `to:`, the same ~/… path for home
+			// mounts, or /workspace/<basename> as a last resort.
+			guestTarget := m.EffectiveTo(vm.SharedAtHost)
+			if guestTarget == "" {
+				guestTarget = "/workspace/" + filepath.Base(hostPath)
+			}
+			if fi.IsDir() {
+				switch m.Mode {
+				case "", "rw", "ro":
+					mode := m.Mode
+					if mode == "" {
+						mode = "rw"
+					}
+					dirMounts = append(dirMounts, dirMount{host: hostPath, to: expandGuestPath(guestTarget, vm.SSH.User), mode: mode})
+				case "copy":
+					if err := filepath.WalkDir(hostPath, func(path string, d fs.DirEntry, err error) error {
+						if err != nil {
+							return err
+						}
+						// Never follow symlinks (a repo symlink could
+						// stage host credentials like ~/.ssh/id_rsa
+						// into the guest) and never block on
+						// non-regular files (FIFOs, devices, sockets).
+						// WalkDir reports DirEntry types via Lstat.
+						if d.IsDir() || !d.Type().IsRegular() {
+							return nil
+						}
+						rel, rerr := filepath.Rel(hostPath, path)
+						if rerr != nil {
+							return rerr
+						}
+						data, rerr := os.ReadFile(path)
+						if rerr != nil {
+							return rerr
+						}
+						perm := d.Type().Perm() | 0o200
+						return stage(filepath.Join(expandGuestPath(guestTarget, vm.SSH.User), rel), data, perm)
+					}); err != nil {
+						return nil, fmt.Errorf("VM %q: mount %s (copy dir): %w", name, m.Host, err)
+					}
+				default:
+					return nil, fmt.Errorf("VM %q: mount %s: unknown mode %q (want rw|ro|copy)", name, m.Host, m.Mode)
+				}
+			} else {
+				if !fi.Mode().IsRegular() {
+					return nil, fmt.Errorf("VM %q: mount %s: not a regular file (FIFO/device/socket are not mounted)", name, m.Host)
+				}
+				mode := m.Mode
+				if mode == "" {
+					mode = "copy"
+				}
+				if mode == "rw" {
+					return nil, fmt.Errorf("VM %q: mount %s: single file cannot use mode: rw (9p mounts directories only; use mode: copy or mode: ro)", name, m.Host)
+				}
+				data, rerr := os.ReadFile(hostPath)
+				if rerr != nil {
+					return nil, fmt.Errorf("VM %q: mount %s: %w", name, m.Host, rerr)
+				}
+				var perm os.FileMode
+				if mode == "ro" {
+					perm = 0o444
+					if fi.Mode()&0o111 != 0 {
+						perm = 0o555
+					}
+				} else {
+					perm = fi.Mode().Perm() | 0o200
+				}
+				if err := stage(guestTarget, data, perm); err != nil {
+					return nil, err
+				}
+			}
+		default:
+			return nil, fmt.Errorf("VM %q: mount has neither host, inline, nor keyring", name)
+		}
+	}
+	if len(manifest) > 0 {
+		if err := os.WriteFile(filepath.Join(filesDir, "manifest"), []byte(strings.Join(manifest, "\n")+"\n"), 0o600); err != nil {
+			return nil, err
+		}
+		shares = append(shares, qemu.Share{HostPath: filesDir, Tag: "hostfiles"})
+	}
+	// Extra workspaces (--mount HOST[:TARGET][:ro]): served over 9p (one fsdev
+	// each). The primary workspace may be virtiofs, but extras stay 9p to avoid
+	// spawning a virtiofsd per share. init mounts each at its target.
+	var mountParams []string
+	addDirMount := func(host, target, mode string) error {
+		if fi, err := os.Stat(host); err != nil || !fi.IsDir() {
+			return fmt.Errorf("mount %s: not a directory", host)
+		}
+		tag := fmt.Sprintf("extrashare%d", len(mountParams))
+		shares = append(shares, qemu.Share{HostPath: host, Tag: tag})
+		mountParams = append(mountParams, fmt.Sprintf("%s,%s,%s", tag, target, mode))
+		return nil
+	}
+	for i, dm := range dirMounts {
+		if err := addDirMount(dm.host, dm.to, dm.mode); err != nil {
+			return nil, fmt.Errorf("VM %q: mount %d: %w", name, i, err)
+		}
+	}
 
 	// kernel cmdline
 	// loglevel=4: print emerg..err to the console but suppress the info/notice
 	// bulk (~15KB) that dominates serial output during boot. init still echoes
 	// MICROVM_READY; panics always print. raid autodetect is off via
-	// CONFIG_MD_AUTODETECT=n.
-	appendCmd := "console=ttyS0 rw root=/dev/vda panic=-1 loglevel=4"
+	// CONFIG_MD_AUTODETECT=n. psi=1 turns on Pressure Stall Information
+	// (/proc/pressure/{cpu,io,memory}); the kernel carries CONFIG_PSI=y.
+	// rootflags=discard: continuous ext4 TRIM so freed blocks punch holes back
+	// into the host qcow2 overlay (elastic disk) instead of lingering as allocated.
+	// microvm.uid=<uid>:<gid>: the image bakes the guest user at a fixed uid
+	// (1000); init remaps it to the host user so the RW 9p share is owner-matched
+	// and one cached image serves every host uid.
+	appendCmd := "console=ttyS0 rw root=/dev/vda rootflags=discard panic=-1 loglevel=4 psi=1"
+	appendCmd += fmt.Sprintf(" microvm.uid=%d:%d", os.Getuid(), os.Getgid())
 	if kernelInit != "" {
 		appendCmd += " " + kernelInit
 	}
@@ -227,6 +627,37 @@ func (e *Engine) Start(name string, opt StartOptions) (*State, error) {
 		// palette name or hex only (never contains spaces) so it survives the
 		// cmdline word-split; empty/invalid colors never reach here.
 		appendCmd += " microvm.window_color=" + vm.WindowColor
+	}
+	if vm.Shared != "" && vm.SharedMode != "" && vm.SharedMode != "rw" {
+		// shared_mode ro|clone changes how the guest mounts the shared dir
+		// (ro mount, or ro-mount + local git clone). rw is the default and
+		// needs no cmdline param.
+		appendCmd += " microvm.shared_mode=" + vm.SharedMode
+	}
+	if vm.Shared != "" {
+		// transport the guest should prefer (virtiofs|9p); init falls back to
+		// the other when the device is absent.
+		appendCmd += " microvm.sharedriver=" + shareDriver
+	}
+	if vm.Shared != "" && vm.SharedAtHost {
+		// same-path mount: the guest mounts the shared dir at the
+		// host's absolute path (init reads microvm.workspace=). Paths with
+		// spaces are not supported (the kernel cmdline is space-delimited).
+		if strings.Contains(vm.Shared, " ") {
+			return nil, fmt.Errorf("VM %q: shared_at_host requires a workspace path without spaces (got %q)", name, vm.Shared)
+		}
+		appendCmd += " microvm.workspace=" + vm.Shared
+	}
+	if vm.VPN != "" && vm.VPN != "none" {
+		// VPN kind for boot-time connect in init (tools come from the VPN
+		// layer; credentials come via the hostvpn share when configured).
+		appendCmd += " microvm.vpn=" + vm.VPN
+	}
+	// VM name for guest-side identity (e.g. Tailscale hostname).
+	appendCmd += " microvm.name=" + name
+	for _, mp := range mountParams {
+		// extra workspace: TAG,TARGET,rw|ro (init mounts the 9p share)
+		appendCmd += " microvm.mount=" + mp
 	}
 
 	// machine fallback: microvm machine may be missing on old QEMU builds
@@ -256,9 +687,11 @@ func (e *Engine) Start(name string, opt StartOptions) (*State, error) {
 		Mem:          vm.Mem,
 		MaxMem:       vm.MaxMem,
 		MemMode:      vm.MemMode,
-		Disk:         built.DiskImg,
+		Disk:         diskPath,
+		Snapshot:     snapshot,
 		Forwards:     forwards,
 		Shares:       shares,
+		VirtioFS:     vfs,
 		SerialLog:    serialLog,
 		SerialSock:   filepath.Join(stateDir, "serial.sock"),
 		QMPPath:      qmpPath,
@@ -274,6 +707,7 @@ func (e *Engine) Start(name string, opt StartOptions) (*State, error) {
 	if err := qemu.Run(launch); err != nil {
 		return nil, e.diagFailure(launch, err)
 	}
+	launched = true
 
 	// Host-side launcher/icon assets don't depend on the guest: generate them
 	// concurrently with boot and join before returning, so start pays
@@ -300,7 +734,7 @@ func (e *Engine) Start(name string, opt StartOptions) (*State, error) {
 		defer assets.Wait()
 	}
 
-	st := &State{
+	st = &State{
 		Name:      name,
 		PID:       -1, // real pid discovered below via qemu -pidfile
 		StartedAt: time.Now(),
@@ -354,8 +788,46 @@ func (e *Engine) Start(name string, opt StartOptions) (*State, error) {
 	return st, nil
 }
 
-// Stop powers the VM down (graceful, then signals, then kill).
+// Stop powers the VM down (graceful, then signals, then kill). Ad-hoc VMs
+// (created by `microvm run`, defined only in the Adhoc layer) are removed
+// entirely on every stop — config-defined VMs keep their state for the
+// next start.
 func (e *Engine) Stop(name string) error {
+	err := e.stopVM(name)
+	if st := LoadState(name); st != nil && st.Running() {
+		return err // still alive — never remove a running VM
+	}
+	if e.isAdhoc(name) {
+		if rerr := e.removeState(name); rerr != nil && err == nil {
+			return rerr
+		}
+	}
+	return err
+}
+
+// isAdhoc reports whether name is defined only by an ad-hoc spec.yaml in
+// its state dir (not by global/project config).
+func (e *Engine) isAdhoc(name string) bool {
+	if e == nil || e.Loaded == nil || e.Loaded.Adhoc == nil {
+		return false
+	}
+	if _, ok := e.Loaded.Adhoc.VMs[name]; !ok {
+		return false
+	}
+	if e.Loaded.Global != nil {
+		if _, ok := e.Loaded.Global.VMs[name]; ok {
+			return false
+		}
+	}
+	if e.Loaded.Project != nil {
+		if _, ok := e.Loaded.Project.VMs[name]; ok {
+			return false
+		}
+	}
+	return true
+}
+
+func (e *Engine) stopVM(name string) error {
 	st := LoadState(name)
 	if st == nil {
 		return fmt.Errorf("VM %q: no such VM (unknown or never started)", name)
@@ -387,10 +859,11 @@ func (e *Engine) Stop(name string) error {
 	}
 	p.Signal(syscall.SIGKILL)
 	time.Sleep(500 * time.Millisecond)
-	cleanup(st)
+	// Check first: never delete state for a VM that is still alive.
 	if st.Running() {
 		return fmt.Errorf("VM %q could not be stopped (pid %d)", name, st.PID)
 	}
+	cleanup(st)
 	return nil
 }
 
@@ -398,7 +871,73 @@ func cleanup(st *State) {
 	os.Remove(st.QMPPath)
 	os.Remove(filepath.Join(paths.VMStateDir(st.Name), "serial.sock"))
 	os.Remove(filepath.Join(paths.VMStateDir(st.Name), "qemu.pid"))
+	os.Remove(filepath.Join(paths.VMStateDir(st.Name), "ssh.ctl")) // ssh multiplex master socket
+	virtiofs.Stop(virtiofs.PidFile(paths.VMStateDir(st.Name)))     // vhost-user-fs daemon
 	os.Remove(StatePath(st.Name))
+}
+
+// Reset stops the VM (if running) and discards its per-VM disk overlay, so the
+// next start boots a fresh filesystem on the current base image — a factory
+// reset of guest state without touching the shared base or the VM's config.
+// With force, deletion proceeds when the VM could not be stopped — but only
+// after re-checking that it is actually no longer running.
+func (e *Engine) Reset(name string, force bool) error {
+	if st := LoadState(name); st != nil && st.Running() {
+		if err := e.stopVM(name); err != nil {
+			if !force {
+				return fmt.Errorf("reset %q: stop failed — aborting (use --force to discard anyway): %w", name, err)
+			}
+			if st := LoadState(name); st != nil && st.Running() {
+				return fmt.Errorf("reset %q: VM still running after stop attempt — aborting despite --force", name)
+			}
+		}
+	}
+	overlay := filepath.Join(paths.VMStateDir(name), "disk.qcow2")
+	if _, err := os.Stat(overlay); err != nil {
+		if os.IsNotExist(err) {
+			return fmt.Errorf("reset %q: no disk overlay (never started?)", name)
+		}
+		return fmt.Errorf("reset %q: stat disk overlay: %w", name, err)
+	}
+	if err := os.Remove(overlay); err != nil {
+		return fmt.Errorf("reset %q: remove disk overlay: %w", name, err)
+	}
+	return nil
+}
+
+// Rm stops the VM (if running) and removes all of its host-side state: the
+// runtime state dir (disk overlay, sockets, state.json, serial log), the
+// bootstrap ssh-key dir, and the generated desktop launchers/icons. The shared
+// base image stays in the cache (reclaimed later by `microvm image prune`).
+func (e *Engine) Rm(name string, force bool) error {
+	if st := LoadState(name); st != nil && st.Running() {
+		if err := e.stopVM(name); err != nil {
+			if !force {
+				return fmt.Errorf("rm %q: stop failed — aborting (use --force to remove anyway): %w", name, err)
+			}
+			if st := LoadState(name); st != nil && st.Running() {
+				return fmt.Errorf("rm %q: VM still running after stop attempt — aborting despite --force", name)
+			}
+		}
+	}
+	return e.removeState(name)
+}
+
+// removeState deletes a VM's host-side state without touching the VM
+// process (callers stop it first, or know it is already down).
+func (e *Engine) removeState(name string) error {
+	if _, err := os.Stat(paths.VMStateDir(name)); os.IsNotExist(err) {
+		if _, err := os.Stat(paths.BootstrapDir(name)); os.IsNotExist(err) {
+			// Nothing to remove: report it instead of claiming success.
+			return fmt.Errorf("rm %q: no such VM (no host state)", name)
+		}
+	}
+	if err := os.RemoveAll(paths.VMStateDir(name)); err != nil {
+		return fmt.Errorf("rm %q: remove state dir: %w", name, err)
+	}
+	_ = os.RemoveAll(paths.BootstrapDir(name))
+	hosttags.Clean(name, func(f string, a ...any) { e.Logf(f, a...) })
+	return nil
 }
 
 // Status prints/handles status of one VM.
@@ -485,6 +1024,51 @@ func portFree(p int) bool {
 	}
 	ln.Close()
 	return true
+}
+
+// stageFile writes a staged mount file. Re-staging on every start must
+// overwrite a previous (possibly read-only, 0444) staged file:
+// os.WriteFile only applies the perm on creation and fails with EACCES
+// when opening a read-only file for writing.
+func stageFile(filesDir, name string, data []byte, mode os.FileMode) error {
+	if err := os.MkdirAll(filesDir, 0o700); err != nil {
+		return err
+	}
+	p := filepath.Join(filesDir, name)
+	_ = os.Remove(p)
+	return os.WriteFile(p, data, mode)
+}
+
+// expandGuestPath expands a leading ~ in a guest path to the guest
+// user's home.
+func expandGuestPath(p, guestUser string) string {
+	if p == "~" {
+		return "/home/" + guestUser
+	}
+	if strings.HasPrefix(p, "~/") {
+		return "/home/" + guestUser + p[1:]
+	}
+	return p
+}
+
+// expandHostPath expands a leading ~ in a host path to the host home.
+func expandHostPath(p, home string) string {
+	if p == "~" {
+		return home
+	}
+	if strings.HasPrefix(p, "~/") {
+		return filepath.Join(home, p[2:])
+	}
+	return p
+}
+
+func sortedKeys[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 // allocVsockCID picks a vsock guest CID not used by any other running VM.

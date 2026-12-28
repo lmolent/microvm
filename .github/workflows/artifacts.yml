@@ -1,0 +1,121 @@
+# microvm-artifacts CI — builds the guest kernel and rootfs base images and
+# publishes them to GitHub Releases (per-hash tags), so end users only need
+# `qemu` + `qemu-img` (no gcc/podman/mkfs, no multi-minute local builds).
+#
+# This workflow is the reference for the public `microvm-artifacts` repo. It
+# builds from the microvm source tree (checkout) using the same scripts the
+# local `make kernel` / `make image` use, then attaches the artifacts to a
+# release. Adapt REPO/trigger settings when placing it in microvm-artifacts.
+#
+# Artifacts (VPN clients are layers stacked on the base at runtime, so there is
+# exactly one base image per template/gui):
+#   kernel:  k-<version>-<hash12>            bzImage, bzImage.sha256, meta.json
+#   image:   i-<tmpl>[-gui]-<hash12>         base.qcow2, base.qcow2.sha256, meta.json
+name: artifacts
+
+on:
+  schedule:
+    - cron: "30 4 * * 1"   # weekly (Mon 04:30 UTC) — refresh against base updates
+  workflow_dispatch:
+    inputs:
+      kernel_version:
+        description: "Kernel version to build (empty = kernel.version pin)"
+        required: false
+  push:
+    tags: ["v*"]
+
+jobs:
+  kernel:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        variant: ["", "-gui"]   # headless + gui kernel
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/microvm   # source tree
+          path: microvm
+      - name: Build kernel
+        working-directory: microvm
+        run: |
+          set -eu
+          V="${{ inputs.kernel_version }}"
+          [ -n "$V" ] || V="$(tr -d '[:space:]' < kernel.version)"
+          if [ -n "${{ matrix.variant }}" ]; then
+            ./scripts/build-kernel.sh "$V" internal/kernel/kernel-gui.fragment
+          else
+            ./scripts/build-kernel.sh "$V"
+          fi
+          KDIR="$(ls -d "$HOME/.cache/microvm/kernel-$V-"* | tail -1)"
+          echo "KDIR=$KDIR" >> "$GITHUB_ENV"
+          echo "KV=$V" >> "$GITHUB_ENV"
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          HASH="$(basename "$KDIR" | sed 's/.*-//')"
+          TAG="k-$KV-$HASH${{ matrix.variant }}"
+          cp "$KDIR/bzImage" bzImage
+          sha256sum bzImage > bzImage.sha256
+          printf '{"version":"%s","hash":"%s","variant":"%s"}\n' "$KV" "$HASH" "${{ matrix.variant }}" > meta.json
+          gh release create "$TAG" bzImage bzImage.sha256 meta.json \
+            --title "$TAG" --notes "microvm guest kernel $KV${{ matrix.variant }}" || \
+          gh release upload "$TAG" bzImage bzImage.sha256 meta.json --clobber
+
+  image:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        template: [alpine, debian, ubuntu]
+        include:
+          - template: debian
+            gui: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/microvm
+          path: microvm
+      - name: Build base image
+        working-directory: microvm
+        run: |
+          set -eu
+          if [ -n "${{ matrix.gui }}" ]; then
+            GUI=1 ./scripts/build-image.sh "${{ matrix.template }}" guest
+          else
+            ./scripts/build-image.sh "${{ matrix.template }}" guest
+          fi
+          D="$HOME/.cache/microvm/images/${{ matrix.template }}-guest"
+          [ -n "${{ matrix.gui }}" ] && D="$D-gui"
+          BASE="$(ls "$D"/base-*.qcow2 | tail -1)"
+          echo "BASE=$BASE" >> "$GITHUB_ENV"
+          echo "HASHID=$(basename "$BASE" .qcow2 | sed 's/.*-//')" >> "$GITHUB_ENV"
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          SUF=""; [ -n "${{ matrix.gui }}" ] && SUF="-gui"
+          TAG="i-${{ matrix.template }}$SUF-$HASHID"
+          LATEST="i-${{ matrix.template }}$SUF-latest"
+          cp "$BASE" base.qcow2
+          sha256sum base.qcow2 > base.qcow2.sha256
+          # meta.json contract consumed by `microvm` artifacts download
+          # (image.fetchArtifact): BaseID/InitMode/VirtualSize are read from
+          # the locally built image's meta.json so a downloaded image is a
+          # drop-in cache entry.
+          GUIJ=false; [ "${{ matrix.gui }}" = "1" ] && GUIJ=true
+          INITMODE=$(python3 -c "import json;print(json.load(open('$D/meta.json')).get('InitMode','busybox'))")
+          VSIZE=$(python3 -c "import json;print(json.load(open('$D/meta.json')).get('VirtualSize',21474836480))")
+          printf '{"BaseID":"%s","InitMode":"%s","Template":"%s","GUI":%s,"VirtualSize":%s}\n' \
+            "$HASHID" "$INITMODE" "${{ matrix.template }}" "$GUIJ" "$VSIZE" > meta.json
+          publish() {
+            gh release create "$1" base.qcow2 base.qcow2.sha256 meta.json \
+              --title "$1" --notes "$2" || \
+            gh release upload "$1" base.qcow2 base.qcow2.sha256 meta.json --clobber
+          }
+          publish "$TAG" "microvm base image $TAG"
+          # moving -latest pointer: the CLI discovers prebuilt images here
+          # (the hash-tagged release above stays as the immutable record).
+          gh release delete "$LATEST" -y --cleanup-tag 2>/dev/null || true
+          publish "$LATEST" "newest $TAG (moving pointer for microvm artifacts download)"

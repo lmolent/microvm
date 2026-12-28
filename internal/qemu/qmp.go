@@ -158,6 +158,23 @@ func DialSerial(path string, timeout time.Duration) (net.Conn, error) {
 	}
 }
 
+// SetVirtioMem resizes a virtio-mem device (id=vmem0) via QMP qom-set.
+// requested-size is a host-side property: without this call the guest stays
+// capped at the boot-time requested-size regardless of the backend's max.
+func SetVirtioMem(path string, n int64) error {
+	c, err := Dial(path, 3*time.Second)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	_, err = c.Call("qom-set", map[string]any{
+		"path":     "/machine/peripheral/vmem0",
+		"property": "requested-size",
+		"value":    n,
+	})
+	return err
+}
+
 // BalloonStats returns the query-balloon result.
 func BalloonStats(path string) (map[string]any, error) {
 	c, err := Dial(path, 3*time.Second)

@@ -2,11 +2,14 @@
 //
 // Two config layers are merged:
 //
-//  1. global  ~/.config/microvm/config.yaml   (defaults + shared VMs)
-//  2. project ./microvm.yaml | ./microvm.yml (project-local definitions)
+//  1. global  $XDG_CONFIG_HOME/microvm/config.yaml (defaults + shared VMs)
+//  2. project microvm.yaml | microvm.yml nearest to the project dir,
+//     searched upward from it (project-local definitions)
 //
-// Merge order (later wins): global defaults -> project defaults ->
-// global vms -> project vms.
+// An explicit config (--config / $MICROVM_CONFIG) replaces both layers:
+// it is loaded as the sole config file. Otherwise merge order (later
+// wins): built-in defaults -> global defaults -> project defaults ->
+// global vms -> project vms (ad-hoc spec.yaml VMs sit below global).
 package config
 
 import (
@@ -20,43 +23,339 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"microvm/internal/layer"
 	"microvm/internal/paths"
 )
 
 // Defaults applied when neither layer sets a value.
 const (
-	DefaultTemplate = "debian"
-	DefaultCPUs     = 2
-	DefaultMem      = 512 * 1024 * 1024 // 512M
-	DefaultMaxMem   = 4 * 1024 * 1024 * 1024
-	DefaultVPN      = "none"
-	DefaultInit     = "auto"
-	DefaultMachine  = "q35"
-	DefaultUser     = "guest"
-	DefaultMemMode  = "virtio-mem"
+	DefaultBase    = "debian"
+	DefaultCPUs    = 2
+	DefaultMem     = 2 * 1024 * 1024 * 1024 // 2G (512M OOMs Bun/Node agents)
+	DefaultMaxMem  = 4 * 1024 * 1024 * 1024
+	DefaultVPN     = "none"
+	DefaultInit    = "auto"
+	DefaultMachine = "q35"
+	DefaultUser    = "guest"
+	// balloon is the default: the guest sees the full mem (no hard OOM cap)
+	// and returns idle pages to the host automatically via free-page
+	// reporting. virtio-mem's requested-size is a host-side QOM property —
+	// the guest cannot grow into max_mem on its own (needs QMP qom-set),
+	// so it is opt-in via `microvm mem` / memory_mode: virtio-mem.
+	DefaultMemMode = "balloon"
 )
 
-// Spec is a (possibly partial) VM definition.
+// Spec is a (possibly partial) VM definition — and also a template
+// definition (`templates:` entries use the same type). A template builds
+// one layer on top of its `from:` parent and declares runtime fields
+// (mounts, command, env, ...) that merge into VMs referencing it.
 type Spec struct {
-	Template     string      `yaml:"template"`
-	ImageURL     string      `yaml:"image_url"` // optional: download a prebuilt rootfs image from here
-	CPUs         *int        `yaml:"cpus"`
-	Mem          *Size       `yaml:"mem"`
-	MaxMem       *Size       `yaml:"max_mem"`
-	Shared       *string     `yaml:"shared"`
-	Forwards     []Forward   `yaml:"forwards"`
-	SSH          *SSHSpec    `yaml:"ssh"`
-	VPN          *string     `yaml:"vpn"`
-	Init         *string     `yaml:"init"`
-	Apps         []AppSpec   `yaml:"apps"` // gui: launcher apps auto-tagged on the host
-	Kernel       *KernelSpec `yaml:"kernel"`
-	Machine      *string     `yaml:"machine"`
-	MemMode      *string     `yaml:"memory_mode"`   // balloon | virtio-mem
-	GUI          *bool       `yaml:"gui"`           // gui profile: virtio-gpu + sound + GUI kernel
-	WindowColor  *string     `yaml:"window_color"`  // gui: per-VM headerbar tint (palette name or #hex)
-	GroupApps    *bool       `yaml:"group_apps"`    // gui: group this VM's launchers in an app-grid folder (default true)
-	AudioCapture *bool       `yaml:"audio_capture"` // gui: microphone capture (hda-duplex); default false = playback only (hda-output, no host mic indicator)
-	Restart      *string     `yaml:"restart"`
+	// Template names a config template (a `templates:` preset) to expand.
+	// It is never a rootfs name — use From/Base for that.
+	Template string `yaml:"template"`
+	// From is a rootfs base image (debian|ubuntu|alpine|custom
+	// Containerfile) or another template name (layer chain). Defaults
+	// to debian when empty.
+	From string `yaml:"from"`
+	// Base is the legacy alias for From (rootfs name only).
+	Base         string            `yaml:"base"`
+	ImageURL     string            `yaml:"image_url"` // optional: download a prebuilt rootfs image from here
+	Use          StringList        `yaml:"use"`       // templates to compose (mixins); `use: []` clears inherited uses
+	Packages     []string          `yaml:"packages"`  // OS packages installed via microvm-pkg at build time
+	Mise         MiseList          `yaml:"mise"`      // tools installed via mise at build time
+	Run          string            `yaml:"run"`       // shell run at the end of the build
+	Env          map[string]string `yaml:"env"`       // session env (lowest priority)
+	CPUs         *int              `yaml:"cpus"`
+	Mem          *Size             `yaml:"mem"`
+	MaxMem       *Size             `yaml:"max_mem"`
+	Shared       *string           `yaml:"shared"`
+	SharedMode   *string           `yaml:"shared_mode"`    // rw | ro | clone (how /workspace relates to the host dir)
+	ShareDriver  *string           `yaml:"share_driver"`   // auto | virtiofs | 9p (workspace share transport)
+	SharedAtHost *bool             `yaml:"shared_at_host"` // mount shared at the same absolute path as on the host instead of /workspace
+	Mounts       []Mount           `yaml:"mounts"`         // host paths provisioned into the guest (see Mount)
+	Autostart    *bool             `yaml:"autostart"`      // start this VM automatically at boot (systemd user service)
+	ImageSource  *string           `yaml:"image_source"`   // auto | local | download (rootfs cache-miss behaviour; legacy, prefer `source:`)
+	Source       *string           `yaml:"source"`         // auto | local | download — common cache-miss policy for kernel + image (overrides kernel.source / image_source)
+	Forwards     []Forward         `yaml:"forwards"`
+	SSH          *SSHSpec          `yaml:"ssh"`
+	VPN          *string           `yaml:"vpn"`        // none | wg | tailscale | openconnect (selects a built-in VPN layer)
+	VpnConf      *string           `yaml:"vpn_conf"`   // wg: host path to a wg*.conf, delivered read-only into the guest
+	TsAuthkey    *string           `yaml:"ts_authkey"` // tailscale: auth key for boot-time `tailscale up`
+	// Command is the default session command (from a template or the VM);
+	// empty means an interactive shell.
+	Command        *string     `yaml:"command"`
+	Init           *string     `yaml:"init"`
+	Apps           []AppSpec   `yaml:"apps"` // gui: launcher apps auto-tagged on the host
+	Kernel         *KernelSpec `yaml:"kernel"`
+	Machine        *string     `yaml:"machine"`
+	MemMode        *string     `yaml:"memory_mode"`     // balloon | virtio-mem
+	Disk           *Size       `yaml:"disk"`            // per-VM virtual disk ceiling (qcow2); default = base image size (20G)
+	EnvFiles       []string    `yaml:"env_file"`        // env files for sessions (defaults + VM; CLI --env-file/-e override)
+	Group          *string     `yaml:"group"`           // VM group: group-scoped secrets apply to all VMs in it (defaults + VM)
+	AllowSensitive *bool       `yaml:"allow_sensitive"` // permit a workspace overlapping host state/config/credential dirs
+	Ephemeral      *bool       `yaml:"ephemeral"`       // true = run on a snapshot of the base image; disk changes are discarded on stop
+	GUI            *bool       `yaml:"gui"`             // gui profile: virtio-gpu + sound + GUI kernel
+	WindowColor    *string     `yaml:"window_color"`    // gui: per-VM headerbar tint (palette name or #hex)
+	GroupApps      *bool       `yaml:"group_apps"`      // gui: group this VM's launchers in an app-grid folder (default true)
+	AudioCapture   *bool       `yaml:"audio_capture"`   // gui: microphone capture (hda-duplex); default false = playback only (hda-output, no host mic indicator)
+	// resolved template preset (not from YAML): set by Merge expansion.
+	recipe     *Spec
+	presetName string
+	dir        string // config file directory (relative host paths resolve here)
+}
+
+// StringList is a YAML list of names with presence tracking: `use: []`
+// (explicit empty) is distinguishable from an absent key (UseSet=false),
+// so a VM can clear inherited `use` from defaults.
+type StringList struct {
+	Items []string
+	Set   bool
+}
+
+// MarshalYAML emits the sequence form, or null when unset (so a
+// round-trip through spec.yaml preserves "absent" vs explicit `use: []`).
+func (l StringList) MarshalYAML() (any, error) {
+	if !l.Set {
+		return nil, nil
+	}
+	if l.Items == nil {
+		return []string{}, nil
+	}
+	return l.Items, nil
+}
+
+func (l *StringList) UnmarshalYAML(n *yaml.Node) error {
+	if n.Tag == "!!null" {
+		l.Set = false
+		l.Items = nil
+		return nil
+	}
+	l.Set = true
+	switch n.Kind {
+	case yaml.ScalarNode:
+		l.Items = []string{n.Value}
+		return nil
+	case yaml.SequenceNode:
+		for _, c := range n.Content {
+			if c.Kind != yaml.ScalarNode {
+				return fmt.Errorf("use: entries must be plain names")
+			}
+			l.Items = append(l.Items, c.Value)
+		}
+		return nil
+	default:
+		return fmt.Errorf("use: want a name or a list of names")
+	}
+}
+
+// MiseList is the tool list installed with mise at build time. It accepts
+// all three YAML forms: a list (`[node@22, opencode]`), a map
+// (`{node: "22"}`), or a map with a `use` list (`{use: [opencode]}`).
+// Entries without `@ver` mean `@latest`.
+type MiseList struct {
+	Tools map[string]string
+}
+
+func (m *MiseList) UnmarshalYAML(n *yaml.Node) error {
+	m.Tools = map[string]string{}
+	add := func(name, ver string) {
+		if ver == "" {
+			ver = "latest"
+		}
+		m.Tools[name] = ver
+	}
+	switch n.Kind {
+	case yaml.SequenceNode:
+		for _, c := range n.Content {
+			name, ver, _ := strings.Cut(c.Value, "@")
+			add(name, ver)
+		}
+		return nil
+	case yaml.MappingNode:
+		// {use: [..]} form, possibly mixed with {tool: version} entries
+		// (e.g. `mise: {use: [opencode], python: "3.12"}`): both apply.
+		for i := 0; i+1 < len(n.Content); i += 2 {
+			if n.Content[i].Value == "use" && n.Content[i+1].Kind == yaml.SequenceNode {
+				for _, c := range n.Content[i+1].Content {
+					name, ver, _ := strings.Cut(c.Value, "@")
+					add(name, ver)
+				}
+			}
+		}
+		// {tool: version} entries (all keys except `use`).
+		for i := 0; i+1 < len(n.Content); i += 2 {
+			if n.Content[i].Value == "use" {
+				continue
+			}
+			var ver string
+			if err := n.Content[i+1].Decode(&ver); err != nil {
+				return fmt.Errorf("mise %s: %w", n.Content[i].Value, err)
+			}
+			add(n.Content[i].Value, ver)
+		}
+		return nil
+	default:
+		return fmt.Errorf("mise: want a list of tools or a tool: version map")
+	}
+}
+
+func (m MiseList) MarshalYAML() (any, error) {
+	if len(m.Tools) == 0 {
+		return []string{}, nil
+	}
+	names := make([]string, 0, len(m.Tools))
+	for n := range m.Tools {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	out := make([]string, 0, len(names))
+	for _, n := range names {
+		if m.Tools[n] == "latest" {
+			out = append(out, n)
+		} else {
+			out = append(out, n+"@"+m.Tools[n])
+		}
+	}
+	return out, nil
+}
+
+// Empty reports whether the spec has no build-time recipe.
+func (s *Spec) Empty() bool {
+	return s == nil || (len(s.Mise.Tools) == 0 && len(s.Packages) == 0 && strings.TrimSpace(s.Run) == "")
+}
+
+// Mount provisions one host path (or inline content, or a keyring
+// credential) into the guest. Two YAML forms:
+//
+//	String: "HOST[:TO][:rw|:ro|:copy][?]" — host defaults to the same
+//	        ~ path in the guest; "?" marks the entry optional.
+//	Map:    host: <path>   directory -> 9p mount (default rw);
+//	                        file -> copy at every Start (default).
+//	        inline: <text>  written at Start (mode: ro -> 0444, else 0644).
+//	        keyring: svc/user   Secret Service credential -> guest file
+//	                            (0600). For unified accounts (username
+//	                            ending "-unified") the document is also
+//	                            staged under the legacy name and the
+//	                            unified marker is created.
+//	        to: <guest path>, mode: rw|ro|copy, optional: bool
+//
+// Relative host paths resolve against the config file directory.
+type Mount struct {
+	Host     string `yaml:"host,omitempty"`
+	To       string `yaml:"to,omitempty"`
+	Mode     string `yaml:"mode,omitempty"` // "rw" | "ro" | "copy" (default: dir rw, file copy)
+	Optional bool   `yaml:"optional,omitempty"`
+	Inline   string `yaml:"inline,omitempty"`
+	Keyring  string `yaml:"keyring,omitempty"`
+	RO       *bool  `yaml:"ro,omitempty"` // legacy alias: true -> "ro", false -> "rw"
+
+	// internal metadata set while loading a config file:
+	baseDir  string // directory of the config file (relative host paths resolve here)
+	origHome bool   // original Host started with "~/" or was "~"
+	raw      string
+}
+
+// EffectiveTo resolves the guest target of the mount: an explicit `to:`,
+// the same `~/…` path for home mounts, the host path itself for
+// shared_at_host VMs, or "" (caller derives /workspace/<basename>).
+func (m Mount) EffectiveTo(sharedAtHost bool) string {
+	if m.To != "" {
+		return m.To
+	}
+	if m.Host != "" && (m.origHome || strings.HasPrefix(m.Host, "~/") || m.Host == "~") {
+		return m.Host
+	}
+	if m.Host != "" && sharedAtHost {
+		return m.Host
+	}
+	return ""
+}
+
+func (m *Mount) UnmarshalYAML(n *yaml.Node) error {
+	if n.Kind == yaml.ScalarNode {
+		parsed, err := ParseMountString(n.Value)
+		if err != nil {
+			return err
+		}
+		*m = parsed
+		return nil
+	}
+	// Legacy `ro:` bool maps onto Mode (true -> "ro", false -> "rw").
+	var aux struct {
+		Host     string `yaml:"host,omitempty"`
+		To       string `yaml:"to,omitempty"`
+		Mode     string `yaml:"mode,omitempty"`
+		Optional bool   `yaml:"optional,omitempty"`
+		Inline   string `yaml:"inline,omitempty"`
+		Keyring  string `yaml:"keyring,omitempty"`
+		RO       *bool  `yaml:"ro,omitempty"`
+	}
+	if err := n.Decode(&aux); err != nil {
+		return err
+	}
+	*m = Mount{Host: aux.Host, To: aux.To, Mode: aux.Mode, Optional: aux.Optional, Inline: aux.Inline, Keyring: aux.Keyring, RO: aux.RO, raw: n.Value}
+	if m.Host == "~" || strings.HasPrefix(m.Host, "~/") {
+		m.origHome = true
+		// A home host path without an explicit `to:` targets the same
+		// ~/… path in the guest (never the host user's home).
+		if m.To == "" {
+			m.To = m.Host
+		}
+	}
+	if m.Mode == "" && aux.RO != nil {
+		if *aux.RO {
+			m.Mode = "ro"
+		} else {
+			m.Mode = "rw"
+		}
+	}
+	if m.Mode != "" && m.Mode != "rw" && m.Mode != "ro" && m.Mode != "copy" {
+		return fmt.Errorf("mount mode %q (want rw|ro|copy)", m.Mode)
+	}
+	return nil
+}
+
+// ParseMountString parses "HOST[:TO][:rw|:ro|:copy][?]" into a Mount.
+func ParseMountString(s string) (Mount, error) {
+	var m Mount
+	if strings.HasSuffix(s, "?") {
+		m.Optional = true
+		s = strings.TrimSuffix(s, "?")
+	}
+	parts := strings.Split(s, ":")
+	if len(parts) == 0 || parts[0] == "" {
+		return Mount{}, fmt.Errorf("empty host path in mount spec %q", s)
+	}
+	m.Host = parts[0]
+	for _, p := range parts[1:] {
+		switch {
+		case p == "rw" || p == "ro" || p == "copy":
+			m.Mode = p
+		case p == "~" || strings.HasPrefix(p, "/") || strings.HasPrefix(p, "~/"):
+			m.To = p
+		default:
+			return Mount{}, fmt.Errorf("unknown segment %q in mount %q (want /guest/path, ~/guest/path, rw, ro, or copy)", p, s)
+		}
+	}
+	if m.To == "" && strings.HasPrefix(m.Host, "~") {
+		m.To = m.Host
+	}
+	if m.Host == "~" || strings.HasPrefix(m.Host, "~/") {
+		m.origHome = true
+	}
+	m.raw = s
+	return m, nil
+}
+
+// isOSBase reports whether name is a known rootfs base image (not a
+// `templates:` entry) — used to keep `template: debian` working as a
+// legacy alias for `from: debian`.
+func isOSBase(name string) bool {
+	switch name {
+	case "debian", "ubuntu", "alpine":
+		return true
+	}
+	return false
 }
 
 // AppSpec names a guest app whose launcher microvm creates on the host.
@@ -177,7 +476,8 @@ func (p *Port) UnmarshalYAML(n *yaml.Node) error {
 type KernelSpec struct {
 	Version string `yaml:"version"` // "latest" or e.g. "6.18.9"
 	Config  string `yaml:"config"`  // optional extra config fragment file
-	URL     string `yaml:"url"`     // optional: download a prebuilt bzImage ({version} placeholder ok)
+	URL     string `yaml:"url"`     // optional: download a prebuilt bzImage ({version}/{hash} placeholder ok)
+	Source  string `yaml:"source"`  // auto|local|download cache-miss behaviour (default auto)
 }
 
 // Forward is a host:guest port mapping. Accepts shorthand "8080:80"
@@ -290,17 +590,32 @@ func ParseSize(s string) (int64, error) {
 
 // File is one parsed config file with merge/validate warnings.
 type File struct {
-	Path     string
-	Version  int
-	Defaults Spec
-	VMs      map[string]Spec
-	Warnings []string
+	Path      string
+	Version   int `yaml:"version"`
+	Defaults  Spec
+	VMs       map[string]Spec
+	Layers    map[string]layer.Spec // reusable layer recipes (name → spec)
+	Templates map[string]Spec       // named environment presets (name → preset)
+	// ArtifactsURL is the base URL of prebuilt artifacts (GitHub Releases of
+	// the microvm-artifacts repo). On a kernel/image cache miss, "auto" mode
+	// downloads from <ArtifactsURL>/k-<version>-<hash12>/bzImage and
+	// <ArtifactsURL>/i-<tmpl>-<vpn>[-gui]-latest/{meta.json,base.qcow2}.
+	ArtifactsURL string `yaml:"artifacts_url"`
+	Warnings     []string
 }
 
 // Loaded is the merge result for all known VMs.
 type Loaded struct {
+	// Explicit is true when Global holds an explicit --config /
+	// $MICROVM_CONFIG file (the sole config, no project layer).
+	Explicit bool
 	Global   *File
 	Project  *File
+	// Adhoc holds VMs created by `microvm run --name`: each persists as
+	// spec.yaml in its state dir (lowest-priority layer) while running,
+	// so reconnect / ssh / ls work across terminals — until stopped,
+	// when ad-hoc VMs are removed entirely.
+	Adhoc    *File
 	Warnings []string
 }
 
@@ -308,26 +623,43 @@ type Loaded struct {
 type VM struct {
 	Name string
 	// Effective definition
-	Template     string
-	ImageURL     string
-	CPUs         int
-	Mem          int64
-	MaxMem       int64
-	Shared       string // resolved absolute host path ("" = none)
-	Forwards     []Forward
-	SSH          SSHSpec
-	VPN          string
-	Init         string // auto|busybox|systemd|/path
-	Kernel       KernelSpec
-	Machine      string
-	MemMode      string    // balloon | virtio-mem
-	GUI          bool      // gui profile: virtio-gpu + sound + GUI kernel variant
-	WindowColor  string    // resolved CSS headerbar tint ("") when window_color set
-	Apps         []AppSpec // visible host launchers created for guest apps
-	GroupApps    bool      // gui: group this VM's launchers in an app-grid folder
-	AudioCapture bool      // gui: microphone capture enabled (hda-duplex); false = playback only (hda-output)
-	Restart      string    // "" (never)|on-failure
-	Source       string    // human provenance of the merged fields
+	Template       string // preset name used ("" = no template)
+	Base           string // rootfs template (debian | ubuntu | alpine | custom)
+	From           string // a `layers:` entry ("" → boot on Base)
+	ImageURL       string
+	BuildSteps     []BuildStep       // cached layers to stack on the base image, in order
+	SessionEnv     map[string]string // template env for sessions (lowest priority)
+	CPUs           int
+	Mem            int64
+	MaxMem         int64
+	Shared         string  // resolved absolute host path ("" = none)
+	SharedMode     string  // rw | ro | clone (default rw)
+	ShareDriver    string  // auto | virtiofs | 9p (default auto)
+	SharedAtHost   bool    // mount shared at the host's absolute path
+	Mounts         []Mount // host paths provisioned into the guest (see Mount)
+	Autostart      bool    // start at boot (systemd user service)
+	ImageSource    string  // auto | local | download (default auto)
+	Forwards       []Forward
+	SSH            SSHSpec
+	VPN            string
+	VpnConf        string // wg: host path to the WireGuard config ("" = none)
+	TsAuthkey      string // tailscale: auth key for boot-time `tailscale up` ("" = none)
+	Command        string // default session command ("" = interactive shell)
+	Init           string // auto|busybox|systemd|/path
+	Kernel         KernelSpec
+	Machine        string
+	MemMode        string    // balloon | virtio-mem
+	Disk           int64     // per-VM virtual disk ceiling (qcow2 bytes); 0 = base image default
+	Ephemeral      bool      // run on a snapshot of the base image; disk changes discarded on stop
+	GUI            bool      // gui profile: virtio-gpu + sound + GUI kernel variant
+	WindowColor    string    // resolved CSS headerbar tint ("") when window_color set
+	Apps           []AppSpec // visible host launchers created for guest apps
+	GroupApps      bool      // gui: group this VM's launchers in an app-grid folder
+	AudioCapture   bool      // gui: microphone capture enabled (hda-duplex); false = playback only (hda-output)
+	EnvFiles       []string  // env files for sessions (defaults + VM)
+	Group          string    // VM group name ("" = none); group-scoped secrets apply
+	AllowSensitive bool      // workspace may overlap host state/config/credential dirs
+	Source         string    // human provenance of the merged fields
 }
 
 // projectCandidates returns candidate project config files for dir.
@@ -338,13 +670,42 @@ func ProjectCandidates(dir string) []string {
 	}
 }
 
+// FindProjectConfig returns the nearest project config at or above dir,
+// walking up to the filesystem root. "" when none exists.
+func FindProjectConfig(dir string) string {
+	for {
+		for _, c := range ProjectCandidates(dir) {
+			if _, err := os.Stat(c); err == nil {
+				return c
+			}
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return ""
+		}
+		dir = parent
+	}
+}
+
 // Load parses global + project configs (project dir defaults to cwd).
-// Missing files are not an error.
+// Missing files are not an error. An explicit $MICROVM_CONFIG (set by
+// --config) is the sole config: the project layer is not merged, and a
+// missing explicit file is an error.
 func Load(projectDir string) (*Loaded, error) {
 	if projectDir == "" {
 		projectDir, _ = os.Getwd()
 	}
 	l := &Loaded{}
+	if gp := os.Getenv("MICROVM_CONFIG"); gp != "" {
+		g, err := loadFile(gp)
+		if err != nil {
+			return nil, fmt.Errorf("config %s: %w", gp, err)
+		}
+		l.Explicit = true
+		l.Global = g
+		l.Adhoc = loadAdhoc()
+		return l, nil
+	}
 	gp := paths.GlobalConfig()
 	if _, err := os.Stat(gp); err == nil {
 		g, err := loadFile(gp)
@@ -353,21 +714,96 @@ func Load(projectDir string) (*Loaded, error) {
 		}
 		l.Global = g
 	}
-	for _, c := range ProjectCandidates(projectDir) {
-		if _, err := os.Stat(c); err == nil {
-			p, err := loadFile(c)
-			if err != nil {
-				return nil, fmt.Errorf("project config %s: %w", c, err)
-			}
-			l.Project = p
-			break
+	if c := FindProjectConfig(projectDir); c != "" {
+		p, err := loadFile(c)
+		if err != nil {
+			return nil, fmt.Errorf("project config %s: %w", c, err)
 		}
+		l.Project = p
 	}
-	if l.Global == nil && l.Project == nil {
+	l.Adhoc = loadAdhoc()
+	if l.Global == nil && l.Project == nil && l.Adhoc == nil {
 		l.Warnings = append(l.Warnings,
 			"no config found: create one with `microvm config init`")
 	}
 	return l, nil
+}
+
+// loadAdhoc scans the VM state root for per-VM spec.yaml files (written by
+// `microvm run --name`) and returns them as one synthetic, lowest-priority
+// config layer. Returns nil when there are none.
+func loadAdhoc() *File {
+	root := paths.StateDir()
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return nil
+	}
+	f := &File{Path: "(adhoc)", VMs: map[string]Spec{}}
+	for _, e := range entries {
+		if !e.IsDir() || !paths.ValidName(e.Name()) {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(root, e.Name(), "spec.yaml"))
+		if err != nil {
+			continue
+		}
+		var s Spec
+		if yaml.Unmarshal(data, &s) != nil {
+			continue
+		}
+		f.VMs[e.Name()] = s
+	}
+	if len(f.VMs) == 0 {
+		return nil
+	}
+	return f
+}
+
+// SaveVMState persists an ad-hoc VM's spec to its state dir (spec.yaml), so
+// VMs created by `microvm run --name` survive across terminals and reconnect
+// via the adhoc config layer. `microvm rm` removes the whole state dir.
+func SaveVMState(name string, spec Spec) error {
+	dir := paths.VMStateDir(name)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	data, err := yaml.Marshal(spec)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(dir, "spec.yaml"), data, 0o600)
+}
+
+// decodeFlat decodes the top-level fields of a config document (everything
+// except the section keys) into a Spec, for flat project configs. The bool
+// reports whether any flat fields were present; a decode error (e.g. a
+// mistyped flat field) is returned instead of silently dropping the fields.
+func decodeFlat(data []byte) (Spec, bool, error) {
+	var root yaml.Node
+	if err := yaml.Unmarshal(data, &root); err != nil || root.Kind != yaml.DocumentNode || len(root.Content) == 0 {
+		return Spec{}, false, nil
+	}
+	top := root.Content[0]
+	if top.Kind != yaml.MappingNode {
+		return Spec{}, false, nil
+	}
+	sections := map[string]bool{"version": true, "defaults": true, "vms": true, "layers": true, "templates": true, "artifacts_url": true}
+	flat := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+	any := false
+	for i := 0; i+1 < len(top.Content); i += 2 {
+		if !sections[top.Content[i].Value] {
+			flat.Content = append(flat.Content, top.Content[i], top.Content[i+1])
+			any = true
+		}
+	}
+	if !any {
+		return Spec{}, false, nil
+	}
+	var spec Spec
+	if err := flat.Decode(&spec); err != nil {
+		return Spec{}, true, fmt.Errorf("flat config: %w", err)
+	}
+	return spec, true, nil
 }
 
 func loadFile(path string) (*File, error) {
@@ -375,15 +811,124 @@ func loadFile(path string) (*File, error) {
 	if err != nil {
 		return nil, err
 	}
-	f := &File{Path: path, VMs: map[string]Spec{}}
+	f := &File{Path: path, VMs: map[string]Spec{}, Templates: map[string]Spec{}}
 	if err := yaml.Unmarshal(data, f); err != nil {
 		return nil, err
+	}
+	// Only schema version 1 exists; a future version must be rejected
+	// loudly instead of being silently misread. Absent (0) is the default.
+	if f.Version < 0 || f.Version > 1 {
+		return nil, fmt.Errorf("unsupported config version %d (supported: 1; omit version for the default)", f.Version)
+	}
+	// Flat config: top-level fields (outside the section keys) act as
+	// defaults, so a project microvm.yaml can be 4 lines long. Mixing
+	// flat fields with an explicit defaults: block is ambiguous — pick
+	// one style instead of silently letting defaults: win.
+	if flat, ok, ferr := decodeFlat(data); ferr != nil {
+		return nil, ferr
+	} else if ok {
+		if hasKey(data, "defaults") {
+			return nil, fmt.Errorf("flat top-level fields and defaults: are mixed — use flat fields or a defaults: block, not both")
+		}
+		f.Defaults = flat
+	}
+	// Legacy `layers:` entries become templates (same schema).
+	for name, ls := range f.Layers {
+		if _, exists := f.Templates[name]; !exists {
+			mise := MiseList{Tools: map[string]string{}}
+			for k, v := range ls.Mise {
+				mise.Tools[k] = v
+			}
+			f.Templates[name] = Spec{
+				From:     ls.From,
+				Packages: ls.Packages,
+				Mise:     mise,
+				Run:      ls.Run,
+				Env:      ls.Env,
+			}
+		}
+	}
+	f.Layers = nil
+	dir := filepath.Dir(path)
+	for name, t := range f.Templates {
+		resolveSpecPaths(&t, dir)
+		f.Templates[name] = t
+	}
+	resolveSpecPaths(&f.Defaults, dir)
+	for name, v := range f.VMs {
+		resolveSpecPaths(&v, dir)
+		f.VMs[name] = v
+	}
+	if hasKey(data, "layers") {
+		f.Warnings = append(f.Warnings, "deprecated: `layers:` is merged into `templates:` — use `templates:` (from:/packages:/mise:/run:/env:)")
 	}
 	for _, u := range unknownKeys(data) {
 		f.Warnings = append(f.Warnings, "unknown key: "+u)
 	}
+	for _, n := range f.sortedVMNames() {
+		if !paths.ValidName(n) {
+			f.Warnings = append(f.Warnings, fmt.Sprintf("invalid VM name %q (must be a single path segment, no '/', '..' or leading '-')", n))
+		}
+	}
+	for n := range f.Templates {
+		if !paths.ValidName(n) {
+			f.Warnings = append(f.Warnings, fmt.Sprintf("invalid template name %q (must be a single path segment)", n))
+		}
+	}
 	f.collectWarnings()
 	return f, nil
+}
+
+func hasKey(data []byte, key string) bool {
+	var root yaml.Node
+	if err := yaml.Unmarshal(data, &root); err != nil || root.Kind != yaml.DocumentNode || len(root.Content) == 0 {
+		return false
+	}
+	top := root.Content[0]
+	if top.Kind != yaml.MappingNode {
+		return false
+	}
+	for i := 0; i+1 < len(top.Content); i += 2 {
+		if top.Content[i].Value == key {
+			return true
+		}
+	}
+	return false
+}
+
+// resolveSpecPaths makes host paths in a spec absolute relative to the
+// config file directory (`~` expands via ExpandPath), recording the
+// directory on each mount for later resolution. `To` is deliberately
+// left in `~/…` form: it expands against the *guest* user at start.
+func resolveSpecPaths(t *Spec, dir string) {
+	t.dir = dir
+	resolveHostPath := func(p string) string {
+		if p == "" {
+			return p
+		}
+		if strings.HasPrefix(p, "~") {
+			if abs, err := ExpandPath(p); err == nil {
+				return abs
+			}
+			return p
+		}
+		if filepath.IsAbs(p) {
+			return p
+		}
+		return filepath.Join(dir, p)
+	}
+	for i := range t.Mounts {
+		t.Mounts[i].baseDir = dir
+		if t.Mounts[i].Host == "~" || strings.HasPrefix(t.Mounts[i].Host, "~/") {
+			t.Mounts[i].origHome = true
+			if t.Mounts[i].To == "" {
+				t.Mounts[i].To = t.Mounts[i].Host
+			}
+		}
+		if t.Mounts[i].Host != "" {
+			t.Mounts[i].Host = resolveHostPath(t.Mounts[i].Host)
+		}
+	}
 }
 
 // unknownKeys walks the raw document and reports keys outside the schema.
@@ -397,10 +942,16 @@ func unknownKeys(data []byte) []string {
 		return nil
 	}
 	var out []string
-	topKnown := map[string]bool{"version": true, "defaults": true, "vms": true}
+	topKnown := specKeys()
+	topKnown["version"] = true
+	topKnown["defaults"] = true
+	topKnown["vms"] = true
+	topKnown["layers"] = true
+	topKnown["templates"] = true
+	topKnown["artifacts_url"] = true
 	specKnown := specKeys()
 	sshKnown := map[string]bool{"user": true, "port": true, "keys": true}
-	kernKnown := map[string]bool{"version": true, "config": true, "url": true}
+	kernKnown := map[string]bool{"version": true, "config": true, "url": true, "source": true}
 	fwdKnown := map[string]bool{"host": true, "guest": true, "proto": true}
 
 	check := func(n *yaml.Node, known map[string]bool, prefix string) {
@@ -422,27 +973,53 @@ func unknownKeys(data []byte) []string {
 		}
 		return nil
 	}
+	mountKnown := map[string]bool{"host": true, "to": true, "mode": true, "optional": true, "inline": true, "keyring": true, "ro": true}
+	checkMounts := func(parent *yaml.Node, prefix string) {
+		if m := value(parent, "mounts"); m != nil && m.Kind == yaml.SequenceNode {
+			for _, item := range m.Content {
+				if item.Kind == yaml.MappingNode {
+					check(item, mountKnown, prefix+"mounts.")
+				}
+			}
+		}
+	}
+	// checkSpecBody validates one Spec-shaped mapping (defaults, a
+	// template, or a VM) including its nested ssh/kernel/mounts/forwards.
+	checkSpecBody := func(body *yaml.Node, prefix string) {
+		check(body, specKnown, prefix)
+		if ssh := value(body, "ssh"); ssh != nil {
+			check(ssh, sshKnown, prefix+"ssh.")
+		}
+		if k := value(body, "kernel"); k != nil {
+			check(k, kernKnown, prefix+"kernel.")
+		}
+		checkMounts(body, prefix)
+		if fw := value(body, "forwards"); fw != nil && fw.Kind == yaml.SequenceNode {
+			for _, item := range fw.Content {
+				if item.Kind == yaml.MappingNode {
+					check(item, fwdKnown, prefix+"forwards.")
+				}
+			}
+		}
+	}
 	check(top, topKnown, "")
+	checkMounts(top, "")
 	if d := value(top, "defaults"); d != nil {
-		check(d, specKnown, "defaults.")
+		checkSpecBody(d, "defaults.")
+	}
+	if tmpls := value(top, "templates"); tmpls != nil && tmpls.Kind == yaml.MappingNode {
+		for i := 0; i+1 < len(tmpls.Content); i += 2 {
+			checkSpecBody(tmpls.Content[i+1], fmt.Sprintf("templates.%s.", tmpls.Content[i].Value))
+		}
+	}
+	if layers := value(top, "layers"); layers != nil && layers.Kind == yaml.MappingNode {
+		for i := 0; i+1 < len(layers.Content); i += 2 {
+			check(layers.Content[i+1], specKnown, fmt.Sprintf("layers.%s.", layers.Content[i].Value))
+		}
 	}
 	if vms := value(top, "vms"); vms != nil && vms.Kind == yaml.MappingNode {
 		for i := 0; i+1 < len(vms.Content); i += 2 {
-			name, body := vms.Content[i].Value, vms.Content[i+1]
-			check(body, specKnown, fmt.Sprintf("vms.%s.", name))
-			if ssh := value(body, "ssh"); ssh != nil {
-				check(ssh, sshKnown, fmt.Sprintf("vms.%s.ssh.", name))
-			}
-			if k := value(body, "kernel"); k != nil {
-				check(k, kernKnown, fmt.Sprintf("vms.%s.kernel.", name))
-			}
-			if fw := value(body, "forwards"); fw != nil && fw.Kind == yaml.SequenceNode {
-				for _, item := range fw.Content {
-					if item.Kind == yaml.MappingNode {
-						check(item, fwdKnown, fmt.Sprintf("vms.%s.forwards.", name))
-					}
-				}
-			}
+			checkSpecBody(vms.Content[i+1], fmt.Sprintf("vms.%s.", vms.Content[i].Value))
 		}
 	}
 	return out
@@ -451,9 +1028,11 @@ func unknownKeys(data []byte) []string {
 // specKeys lists the valid keys of a VM definition.
 func specKeys() map[string]bool {
 	return map[string]bool{
-		"template": true, "image_url": true, "cpus": true, "mem": true, "max_mem": true,
-		"shared": true, "forwards": true, "ssh": true, "vpn": true, "init": true,
-		"kernel": true, "machine": true, "memory_mode": true, "restart": true,
+		"template": true, "base": true, "from": true, "image_url": true, "image_source": true, "source": true, "cpus": true, "mem": true, "max_mem": true,
+		"shared": true, "shared_mode": true, "share_driver": true, "shared_at_host": true, "mounts": true, "autostart": true, "forwards": true, "ssh": true, "vpn": true, "vpn_conf": true, "ts_authkey": true, "command": true, "init": true,
+		"use": true, "packages": true, "mise": true, "run": true, "env": true,
+		"kernel": true, "machine": true, "memory_mode": true, "disk": true, "ephemeral": true,
+		"env_file": true, "group": true, "allow_sensitive": true,
 		"gui": true, "window_color": true, "apps": true, "group_apps": true, "audio_capture": true,
 	}
 }
@@ -465,10 +1044,10 @@ func (f *File) collectWarnings() {
 		case nil:
 		default:
 			switch *vm.VPN {
-			case "none", "wg", "tailscale":
+			case "none", "wg", "tailscale", "openconnect":
 			default:
 				f.Warnings = append(f.Warnings,
-					fmt.Sprintf("VM %q: unknown vpn %q (none|wg|tailscale)", name, *vm.VPN))
+					fmt.Sprintf("VM %q: unknown vpn %q (none|wg|tailscale|openconnect)", name, *vm.VPN))
 			}
 		}
 		if vm.Init != nil {
@@ -487,10 +1066,6 @@ func (f *File) collectWarnings() {
 			f.Warnings = append(f.Warnings,
 				fmt.Sprintf("VM %q: apps are host GUI launchers — they need gui: true", name))
 		}
-		if vm.Restart != nil && *vm.Restart != "" && *vm.Restart != "on-failure" {
-			f.Warnings = append(f.Warnings,
-				fmt.Sprintf("VM %q: restart %q not supported yet (on-failure)", name, *vm.Restart))
-		}
 		if vm.WindowColor != nil {
 			if _, ok := ResolveWindowColor(*vm.WindowColor); !ok {
 				f.Warnings = append(f.Warnings,
@@ -504,10 +1079,18 @@ func (f *File) collectWarnings() {
 			f.Warnings = append(f.Warnings,
 				fmt.Sprintf("VM %q: audio_capture set but gui is off — microphone capture needs a GUI VM", name))
 		}
+		if vm.TsAuthkey != nil {
+			f.Warnings = append(f.Warnings,
+				fmt.Sprintf("VM %q: deprecated ts_authkey: — store it with `microvm secret set TS_AUTHKEY` (stdin → keyring) instead", name))
+		}
+	}
+	if f.Defaults.TsAuthkey != nil {
+		f.Warnings = append(f.Warnings,
+			"deprecated: defaults.ts_authkey: — store it with `microvm secret set TS_AUTHKEY` (stdin → keyring) instead")
 	}
 	if f.Defaults.VPN != nil {
 		switch *f.Defaults.VPN {
-		case "none", "wg", "tailscale":
+		case "none", "wg", "tailscale", "openconnect":
 		default:
 			f.Warnings = append(f.Warnings, fmt.Sprintf("defaults: unknown vpn %q", *f.Defaults.VPN))
 		}
@@ -523,11 +1106,12 @@ func (f *File) sortedVMNames() []string {
 	return names
 }
 
-// VMNames returns all VM names defined across both files, sorted.
+// VMNames returns all VM names defined across the config layers (adhoc VMs
+// created by `microvm run --name` included), sorted.
 func (l *Loaded) VMNames() []string {
 	seen := map[string]bool{}
 	var out []string
-	for _, f := range []*File{l.Global, l.Project} {
+	for _, f := range []*File{l.Adhoc, l.Global, l.Project} {
 		if f == nil {
 			continue
 		}
@@ -541,11 +1125,256 @@ func (l *Loaded) VMNames() []string {
 	return out
 }
 
+// ArtifactsURL returns the configured prebuilt-artifacts base URL (project
+// config overrides the global one; "" = none configured).
+func (l *Loaded) ArtifactsURL() string {
+	if l.Project != nil && l.Project.ArtifactsURL != "" {
+		return l.Project.ArtifactsURL
+	}
+	if l.Global != nil {
+		return l.Global.ArtifactsURL
+	}
+	return ""
+}
+
+// findTemplate returns the named preset (project config wins over global,
+// then built-in presets).
+func (l *Loaded) findTemplate(name string) (Spec, bool) {
+	if l.Project != nil {
+		if t, ok := l.Project.Templates[name]; ok {
+			return t, true
+		}
+	}
+	if l.Global != nil {
+		if t, ok := l.Global.Templates[name]; ok {
+			return t, true
+		}
+	}
+	if t, ok := BuiltinTemplates()[name]; ok {
+		return t, true
+	}
+	return Spec{}, false
+}
+
+// FindTemplate is the exported form of findTemplate (for CLI lookups).
+func (l *Loaded) FindTemplate(name string) (Spec, bool) { return l.findTemplate(name) }
+
+// BuildStepsForTemplate resolves a template's `from:` chain and `use:`
+// mixins into ordered BuildSteps (root-first), plus the root base name.
+// Used by `template build`.
+type namedTemplate struct {
+	name string
+	spec Spec
+}
+
+func (l *Loaded) BuildStepsForTemplate(name string) ([]BuildStep, string, error) {
+	t, ok := l.findTemplate(name)
+	if !ok {
+		return nil, "", fmt.Errorf("unknown template %q", name)
+	}
+	var chain []namedTemplate
+	seen := map[string]bool{}
+	cur, curName := t, name
+	for {
+		if seen[curName] {
+			return nil, "", fmt.Errorf("template cycle in from: chain at %q", curName)
+		}
+		seen[curName] = true
+		chain = append([]namedTemplate{{name: curName, spec: cur}}, chain...)
+		if cur.From == "" {
+			if cur.Base != "" {
+				steps, err := chainSteps(l, chain)
+				return steps, cur.Base, err
+			}
+			break
+		}
+		next, ok := l.findTemplate(cur.From)
+		if !ok {
+			// Not a template: it is the root base image name.
+			rootBase := cur.From
+			if cur.Base != "" {
+				rootBase = cur.Base
+			}
+			steps, err := chainSteps(l, chain)
+			return steps, rootBase, err
+		}
+		cur, curName = next, cur.From
+	}
+	steps, err := chainSteps(l, chain)
+	return steps, "debian", err
+}
+
+func chainSteps(l *Loaded, chain []namedTemplate) ([]BuildStep, error) {
+	done := map[string]bool{}
+	stack := map[string]bool{}
+	var steps []BuildStep
+	for _, nt := range chain {
+		var step layer.Spec
+		if len(nt.spec.Use.Items) > 0 {
+			if err := l.expandUse(&Spec{}, &step, nt.spec.Use.Items, done, stack); err != nil {
+				return nil, err
+			}
+		}
+		buildFields(&step, nt.spec)
+		if !buildStepEmpty(step) {
+			steps = append(steps, BuildStep{Kind: "template", Name: nt.name, Spec: step})
+		}
+	}
+	return steps, nil
+}
+
+// BuildStep is one cached layer to stack on top of the resolved base
+// image, in order. Kind is "template" | "global" | "project".
+type BuildStep struct {
+	Kind string
+	Name string
+	Spec layer.Spec
+}
+
+// mergeTemplateFields merges a template's runtime fields (not build
+// fields, not From) into dst. It reuses mergeSpec so every runtime field
+// a template may set — VPN, forwards, SSH, disk, kernel, machine, GUI,
+// shared, sources, … — propagates through use:/from: expansion instead of
+// only the handful previously copied by hand. Composition fields
+// (Template/From/Use) are stripped first: the chain resolution already
+// handled From, and Use is expanded by the caller before this runs.
+func mergeTemplateFields(dst *Spec, t Spec) {
+	t.Template, t.From, t.Use = "", "", StringList{}
+	mergeSpec(dst, t)
+}
+
+// buildFields accumulates a spec's build recipe into a layer.Spec.
+func buildFields(acc *layer.Spec, s Spec) {
+	if len(s.Packages) > 0 {
+		acc.Packages = append(acc.Packages, s.Packages...)
+	}
+	if len(s.Mise.Tools) > 0 {
+		if acc.Mise == nil {
+			acc.Mise = map[string]string{}
+		}
+		for k, v := range s.Mise.Tools {
+			acc.Mise[k] = v
+		}
+	}
+	if strings.TrimSpace(s.Run) != "" {
+		if strings.TrimSpace(acc.Run) != "" {
+			acc.Run += "\n"
+		}
+		acc.Run += strings.TrimSpace(s.Run)
+	}
+	if len(s.Env) > 0 {
+		if acc.Env == nil {
+			acc.Env = map[string]string{}
+		}
+		for k, v := range s.Env {
+			acc.Env[k] = v
+		}
+	}
+}
+
+func buildStepEmpty(spec layer.Spec) bool {
+	return len(spec.Packages) == 0 && len(spec.Mise) == 0 && strings.TrimSpace(spec.Run) == ""
+}
+
+// expandUse recursively expands a `use:` list into runtime-field merges
+// and build-recipe accumulation. visited guards against cycles.
+// expandUse recursively expands a `use:` list into runtime-field merges
+// and build-recipe accumulation. done tracks already-expanded templates
+// (shared across the whole Merge, so a template used twice builds once);
+// stack detects cycles.
+func (l *Loaded) expandUse(dst *Spec, step *layer.Spec, uses []string, done map[string]bool, stack map[string]bool) error {
+	for _, name := range uses {
+		if done[name] {
+			continue
+		}
+		if stack[name] {
+			return fmt.Errorf("template cycle in use: %q", name)
+		}
+		t, ok := l.findTemplate(name)
+		if !ok {
+			return fmt.Errorf("unknown template %q in use: (not defined in templates:)", name)
+		}
+		stack[name] = true
+		if len(t.Use.Items) > 0 {
+			if err := l.expandUse(dst, step, t.Use.Items, done, stack); err != nil {
+				return err
+			}
+		}
+		delete(stack, name)
+		done[name] = true
+		mergeTemplateFields(dst, t)
+		buildFields(step, t)
+	}
+	return nil
+}
+
+// resolveFromChain walks a `from:` reference down to its root base image,
+// returning the templates root-first plus the root base name.
+func (l *Loaded) resolveFromChain(from string) ([]namedTemplate, string, error) {
+	var chain []namedTemplate
+	seen := map[string]bool{}
+	cur := from
+	for cur != "" {
+		t, ok := l.findTemplate(cur)
+		if !ok {
+			// Not a template: it is the root base image name.
+			return chain, cur, nil
+		}
+		if seen[cur] {
+			return nil, "", fmt.Errorf("template cycle in from: chain at %q", cur)
+		}
+		seen[cur] = true
+		chain = append([]namedTemplate{{name: cur, spec: t}}, chain...)
+		cur = t.From
+		if cur == "" {
+			cur = t.Base
+		}
+	}
+	return chain, "debian", nil
+}
+
+// applyLayer expands a layer's `template:` preset and `use:` mixins into
+// dst, then merges the layer's own fields and accumulates its build
+// recipe into step.
+func (l *Loaded) applyLayer(dst *Spec, src Spec, step *layer.Spec, done, stack map[string]bool) error {
+	if src.Template != "" {
+		t, ok := l.findTemplate(src.Template)
+		if !ok {
+			if isOSBase(src.Template) {
+				// Legacy alias: `template: debian` means `from: debian`.
+				if dst.From == "" {
+					dst.From = src.Template
+				}
+				dst.Base = src.Template
+			} else {
+				return fmt.Errorf("template %q is not a defined preset — use base: for a rootfs template (debian|ubuntu|alpine)", src.Template)
+			}
+		} else {
+			if len(t.Use.Items) > 0 {
+				if err := l.expandUse(dst, step, t.Use.Items, done, stack); err != nil {
+					return err
+				}
+			}
+			mergeTemplateFields(dst, t)
+			buildFields(step, t)
+			dst.presetName = src.Template
+		}
+	}
+	if len(src.Use.Items) > 0 {
+		if err := l.expandUse(dst, step, src.Use.Items, done, stack); err != nil {
+			return err
+		}
+	}
+	mergeSpec(dst, src)
+	buildFields(step, src)
+	return nil
+}
+
 // Merge resolves one VM to its effective definition.
 func (l *Loaded) Merge(name string) (*VM, error) {
 	// base defaults
 	spec := Spec{
-		Template:  DefaultTemplate,
+		Base:      DefaultBase,
 		CPUs:      intPtr(DefaultCPUs),
 		Mem:       sizePtr(DefaultMem),
 		MaxMem:    sizePtr(DefaultMaxMem),
@@ -554,39 +1383,196 @@ func (l *Loaded) Merge(name string) (*VM, error) {
 		Init:      strPtr(DefaultInit),
 		GroupApps: boolPtr(true),
 	}
-	for _, f := range []*File{l.Global, l.Project} {
-		if f != nil {
-			mergeSpec(&spec, f.Defaults)
+	// Determine the effective `from:` before expanding: highest layer wins.
+	var effectiveFrom string
+	for _, f := range []*File{l.Adhoc, l.Global, l.Project} {
+		if f == nil {
+			continue
+		}
+		if f.Defaults.From != "" {
+			effectiveFrom = f.Defaults.From
+		} else if f.Defaults.Template != "" && isOSBase(f.Defaults.Template) {
+			if _, ok := l.findTemplate(f.Defaults.Template); !ok {
+				effectiveFrom = f.Defaults.Template
+			}
+		}
+		if vm, ok := f.VMs[name]; ok && vm.From != "" {
+			effectiveFrom = vm.From
+		} else if vm, ok := f.VMs[name]; ok && vm.Template != "" && isOSBase(vm.Template) {
+			if _, ok := l.findTemplate(vm.Template); !ok {
+				effectiveFrom = vm.Template
+			}
 		}
 	}
-	srcs := []string{"defaults"}
-	for _, f := range []*File{l.Global, l.Project} {
-		if f != nil {
-			if vm, ok := f.VMs[name]; ok {
-				mergeSpec(&spec, vm)
-				srcs = append(srcs, "VM '"+name+"' @ "+f.Path)
+	done := map[string]bool{}
+	stack := map[string]bool{}
+	// 1. from: chain (root-first): runtime fields first, one BuildStep
+	//    per template.
+	var steps []BuildStep
+	if effectiveFrom != "" {
+		chain, rootBase, err := l.resolveFromChain(effectiveFrom)
+		if err != nil {
+			return nil, err
+		}
+		spec.Base = rootBase
+		for _, nt := range chain {
+			var step layer.Spec
+			if len(nt.spec.Use.Items) > 0 {
+				if err := l.expandUse(&spec, &step, nt.spec.Use.Items, done, stack); err != nil {
+					return nil, err
+				}
 			}
+			mergeTemplateFields(&spec, nt.spec)
+			buildFields(&step, nt.spec)
+			if !buildStepEmpty(step) {
+				steps = append(steps, BuildStep{Kind: "template", Name: nt.name, Spec: step})
+			}
+		}
+	}
+	// 2. Global defaults (one "global" BuildStep).
+	useReset := false
+	for _, f := range []*File{l.Project} {
+		if f != nil && f.Defaults.Use.Set && len(f.Defaults.Use.Items) == 0 {
+			useReset = true
+		}
+	}
+	for _, f := range []*File{l.Global, l.Project} {
+		if f == nil {
+			continue
+		}
+		if vm, ok := f.VMs[name]; ok && vm.Use.Set && len(vm.Use.Items) == 0 {
+			useReset = true
+		}
+	}
+	if l.Adhoc != nil {
+		if vm, ok := l.Adhoc.VMs[name]; ok && vm.Use.Set && len(vm.Use.Items) == 0 {
+			useReset = true
+		}
+	}
+	// templates.default fallback: lowest precedence, only when no layer
+	// names a template. An explicit non-empty `use:` counts as naming
+	// something too — otherwise a global `use: [opencode, agy]` would
+	// still get the `default` preset stacked on top, installing the same
+	// tools twice and letting `default`'s command win over the ones the
+	// user actually composed.
+	namesTemplate := func(s Spec) bool {
+		return s.Template != "" || (s.Use.Set && len(s.Use.Items) > 0)
+	}
+	hasTemplate := false
+	for _, f := range []*File{l.Adhoc, l.Global, l.Project} {
+		if f == nil {
+			continue
+		}
+		if namesTemplate(f.Defaults) {
+			hasTemplate = true
+		}
+		if vm, ok := f.VMs[name]; ok && namesTemplate(vm) {
+			hasTemplate = true
+		}
+	}
+	if !hasTemplate && !useReset {
+		if t, ok := l.findTemplate("default"); ok {
+			var defStep layer.Spec
+			if len(t.Use.Items) > 0 {
+				if err := l.expandUse(&spec, &defStep, t.Use.Items, done, stack); err != nil {
+					return nil, err
+				}
+			}
+			mergeTemplateFields(&spec, t)
+			buildFields(&defStep, t)
+			spec.presetName = "default"
+			if !buildStepEmpty(defStep) {
+				steps = append(steps, BuildStep{Kind: "template", Name: "default", Spec: defStep})
+			}
+		}
+	}
+	var globalStep layer.Spec
+	if l.Global != nil {
+		gd := l.Global.Defaults
+		if useReset {
+			gd.Use = StringList{}
+		}
+		if err := l.applyLayer(&spec, gd, &globalStep, done, stack); err != nil {
+			return nil, err
+		}
+	}
+	if !buildStepEmpty(globalStep) {
+		steps = append(steps, BuildStep{Kind: "global", Name: "global", Spec: globalStep})
+	}
+	// 3. Project defaults + VM specs (one "project" BuildStep).
+	var projectStep layer.Spec
+	if l.Project != nil {
+		pd := l.Project.Defaults
+		// A VM-level `use: []` resets inherited uses from ALL lower
+		// layers, not just global defaults.
+		if useReset {
+			pd.Use = StringList{}
+		}
+		if err := l.applyLayer(&spec, pd, &projectStep, done, stack); err != nil {
+			return nil, err
+		}
+	}
+	for _, f := range []*File{l.Adhoc, l.Global, l.Project} {
+		if f == nil {
+			continue
+		}
+		if vm, ok := f.VMs[name]; ok {
+			if err := l.applyLayer(&spec, vm, &projectStep, done, stack); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if !buildStepEmpty(projectStep) {
+		steps = append(steps, BuildStep{Kind: "project", Name: name, Spec: projectStep})
+	}
+	// Env layer: MICROVM_CPUS / MICROVM_MEM / MICROVM_BASE sit above
+	// global/project config, below flags. Flags are already encoded in
+	// an adhoc spec (persisted by `run`), so adhoc VMs skip env —
+	// otherwise MICROVM_CPUS would override an explicit --cpus.
+	// MICROVM_TEMPLATE stays create-only: template expansion above is
+	// already done by this point. Invalid values are ignored, matching
+	// the `run` create path.
+	var isAdhoc bool
+	if l.Adhoc != nil {
+		_, isAdhoc = l.Adhoc.VMs[name]
+	}
+	if !isAdhoc {
+		if v := os.Getenv("MICROVM_CPUS"); v != "" {
+			if n, err := strconv.Atoi(v); err == nil && n >= 1 {
+				spec.CPUs = intPtr(n)
+			}
+		}
+		if v := os.Getenv("MICROVM_MEM"); v != "" {
+			if b, err := ParseSize(v); err == nil {
+				spec.Mem = sizePtr(b)
+			}
+		}
+		if v := os.Getenv("MICROVM_BASE"); v != "" {
+			spec.Base = v
 		}
 	}
 	if err := validate(name, &spec); err != nil {
 		return nil, err
 	}
 	vm := &VM{
-		Name:     name,
-		Template: spec.Template,
-		ImageURL: spec.ImageURL,
-		CPUs:     *spec.CPUs,
-		Mem:      int64(*spec.Mem),
-		MaxMem:   int64(*spec.MaxMem),
-		Forwards: spec.Forwards,
-		SSH:      *spec.SSH,
-		VPN:      *spec.VPN,
-		Init:     *spec.Init,
-		Kernel:   KernelSpec{},
-		Machine:  DefaultMachine,
-		MemMode:  DefaultMemMode,
-		Restart:  "",
-		Source:   strings.Join(srcs, " + "),
+		Name:       name,
+		Template:   spec.presetName,
+		Base:       spec.Base,
+		From:       "",
+		ImageURL:   spec.ImageURL,
+		CPUs:       *spec.CPUs,
+		Mem:        int64(*spec.Mem),
+		MaxMem:     int64(*spec.MaxMem),
+		Forwards:   spec.Forwards,
+		SSH:        *spec.SSH,
+		VPN:        *spec.VPN,
+		Init:       *spec.Init,
+		Kernel:     KernelSpec{},
+		Machine:    DefaultMachine,
+		MemMode:    DefaultMemMode,
+		Source:     "defaults + vms",
+		BuildSteps: steps,
+		SessionEnv: spec.Env,
 	}
 	if spec.Shared != nil {
 		p, err := ExpandPath(*spec.Shared)
@@ -595,8 +1581,43 @@ func (l *Loaded) Merge(name string) (*VM, error) {
 		}
 		vm.Shared = p
 	}
+	vm.SharedMode = "rw"
+	if spec.SharedMode != nil {
+		vm.SharedMode = *spec.SharedMode
+	}
+	vm.ShareDriver = "auto"
+	if spec.ShareDriver != nil {
+		vm.ShareDriver = *spec.ShareDriver
+	}
+	vm.ImageSource = "auto"
+	if spec.ImageSource != nil {
+		vm.ImageSource = *spec.ImageSource
+	}
+	if spec.SharedAtHost != nil {
+		vm.SharedAtHost = *spec.SharedAtHost
+	}
+	if len(spec.Mounts) > 0 {
+		vm.Mounts = dedupMounts(spec.Mounts, vm.SharedAtHost, vm.SSH.User)
+	}
+	if spec.Command != nil {
+		vm.Command = *spec.Command
+	}
+	if spec.Autostart != nil {
+		vm.Autostart = *spec.Autostart
+	}
+	if spec.VpnConf != nil {
+		vm.VpnConf = *spec.VpnConf
+	}
+	if spec.TsAuthkey != nil {
+		vm.TsAuthkey = *spec.TsAuthkey
+	}
 	if spec.Kernel != nil {
 		vm.Kernel = *spec.Kernel
+	}
+	// Common `source:` policy overrides the legacy per-artifact fields.
+	if spec.Source != nil {
+		vm.ImageSource = *spec.Source
+		vm.Kernel.Source = *spec.Source
 	}
 	if spec.Machine != nil {
 		vm.Machine = *spec.Machine
@@ -608,8 +1629,18 @@ func (l *Loaded) Merge(name string) (*VM, error) {
 		// hotplug support there); fall back to the only mode it supports.
 		vm.MemMode = "balloon"
 	}
-	if spec.Restart != nil {
-		vm.Restart = *spec.Restart
+	if spec.Disk != nil {
+		vm.Disk = int64(*spec.Disk)
+	}
+	if spec.Ephemeral != nil {
+		vm.Ephemeral = *spec.Ephemeral
+	}
+	vm.EnvFiles = spec.EnvFiles
+	if spec.Group != nil {
+		vm.Group = *spec.Group
+	}
+	if spec.AllowSensitive != nil {
+		vm.AllowSensitive = *spec.AllowSensitive
 	}
 	if spec.GUI != nil {
 		vm.GUI = *spec.GUI
@@ -634,9 +1665,69 @@ func (l *Loaded) Merge(name string) (*VM, error) {
 	return vm, nil
 }
 
+// dedupMounts drops earlier mounts whose guest target duplicates a later
+// one (last wins), keeping order otherwise.
+func dedupMounts(mounts []Mount, sharedAtHost bool, guestUser string) []Mount {
+	targetOf := func(m Mount) string {
+		if to := m.EffectiveTo(sharedAtHost); to != "" {
+			return expandGuestTarget(to, guestUser)
+		}
+		if m.Host != "" {
+			return "/workspace/" + baseOf(m.Host)
+		}
+		return ""
+	}
+	seen := map[string]bool{}
+	out := make([]Mount, 0, len(mounts))
+	for i := len(mounts) - 1; i >= 0; i-- {
+		if t := targetOf(mounts[i]); t != "" && !seen[t] {
+			seen[t] = true
+			out = append([]Mount{mounts[i]}, out...)
+		}
+	}
+	return out
+}
+
+func expandGuestTarget(p, guestUser string) string {
+	if p == "~" {
+		return "/home/" + guestUser
+	}
+	if strings.HasPrefix(p, "~/") {
+		return "/home/" + guestUser + p[1:]
+	}
+	return p
+}
+
+func baseOf(p string) string {
+	if i := strings.LastIndex(p, "/"); i >= 0 {
+		return p[i+1:]
+	}
+	return p
+}
+
 func mergeSpec(dst *Spec, src Spec) {
 	if src.Template != "" {
 		dst.Template = src.Template
+	}
+	if src.Base != "" {
+		dst.Base = src.Base
+	}
+	if src.Use.Set {
+		dst.Use = src.Use
+	}
+	if len(src.Env) > 0 {
+		if dst.Env == nil {
+			dst.Env = map[string]string{}
+		}
+		for k, v := range src.Env {
+			dst.Env[k] = v
+		}
+	}
+	if src.Command != nil {
+		dst.Command = src.Command
+	}
+	if src.From != "" {
+		dst.From = src.From
 	}
 	if src.ImageURL != "" {
 		dst.ImageURL = src.ImageURL
@@ -652,6 +1743,27 @@ func mergeSpec(dst *Spec, src Spec) {
 	}
 	if src.Shared != nil {
 		dst.Shared = src.Shared
+	}
+	if src.SharedMode != nil {
+		dst.SharedMode = src.SharedMode
+	}
+	if src.ShareDriver != nil {
+		dst.ShareDriver = src.ShareDriver
+	}
+	if src.SharedAtHost != nil {
+		dst.SharedAtHost = src.SharedAtHost
+	}
+	if len(src.Mounts) > 0 {
+		dst.Mounts = append(dst.Mounts, src.Mounts...)
+	}
+	if src.Autostart != nil {
+		dst.Autostart = src.Autostart
+	}
+	if src.ImageSource != nil {
+		dst.ImageSource = src.ImageSource
+	}
+	if src.Source != nil {
+		dst.Source = src.Source
 	}
 	if len(src.Forwards) > 0 {
 		dst.Forwards = append(dst.Forwards, src.Forwards...)
@@ -671,6 +1783,12 @@ func mergeSpec(dst *Spec, src Spec) {
 	if src.VPN != nil {
 		dst.VPN = src.VPN
 	}
+	if src.VpnConf != nil {
+		dst.VpnConf = src.VpnConf
+	}
+	if src.TsAuthkey != nil {
+		dst.TsAuthkey = src.TsAuthkey
+	}
 	if src.Init != nil {
 		dst.Init = src.Init
 	}
@@ -683,11 +1801,23 @@ func mergeSpec(dst *Spec, src Spec) {
 	if src.MemMode != nil {
 		dst.MemMode = src.MemMode
 	}
+	if src.Disk != nil {
+		dst.Disk = src.Disk
+	}
+	if len(src.EnvFiles) > 0 {
+		dst.EnvFiles = append(dst.EnvFiles, src.EnvFiles...)
+	}
+	if src.Group != nil {
+		dst.Group = src.Group
+	}
+	if src.AllowSensitive != nil {
+		dst.AllowSensitive = src.AllowSensitive
+	}
+	if src.Ephemeral != nil {
+		dst.Ephemeral = src.Ephemeral
+	}
 	if src.Apps != nil {
 		dst.Apps = src.Apps
-	}
-	if src.Restart != nil {
-		dst.Restart = src.Restart
 	}
 	if src.GUI != nil {
 		dst.GUI = src.GUI
@@ -715,8 +1845,8 @@ func validate(name string, s *Spec) error {
 			return fmt.Errorf("VM %q: invalid forward %d:%d", name, f.Host, f.Guest)
 		}
 	}
-	if s.Template == "" {
-		return fmt.Errorf("VM %q: needs template (e.g. debian, ubuntu, alpine)", name)
+	if s.Base == "" && s.From == "" {
+		return fmt.Errorf("VM %q: needs base (e.g. debian) or from (a `layers:` entry)", name)
 	}
 	if s.Machine != nil {
 		switch *s.Machine {
@@ -734,6 +1864,44 @@ func validate(name string, s *Spec) error {
 		if *s.MemMode == "virtio-mem" && s.Machine != nil && *s.Machine == "microvm" {
 			return fmt.Errorf("VM %q: virtio-mem needs a machine type other than microvm "+
 				"(QEMU limitation: microvm supports no hotplug); use machine: q35 or memory_mode: balloon", name)
+		}
+	}
+	if s.Disk != nil && int64(*s.Disk) <= 0 {
+		return fmt.Errorf("VM %q: disk must be positive (e.g. 20G)", name)
+	}
+	if s.SharedMode != nil {
+		switch *s.SharedMode {
+		case "rw", "ro", "clone":
+		default:
+			return fmt.Errorf("VM %q: shared_mode must be rw|ro|clone", name)
+		}
+	}
+	if s.ShareDriver != nil {
+		switch *s.ShareDriver {
+		case "auto", "virtiofs", "9p":
+		default:
+			return fmt.Errorf("VM %q: share_driver must be auto|virtiofs|9p", name)
+		}
+	}
+	if s.ImageSource != nil {
+		switch *s.ImageSource {
+		case "auto", "local", "download":
+		default:
+			return fmt.Errorf("VM %q: image_source must be auto|local|download", name)
+		}
+	}
+	if s.Kernel != nil {
+		switch s.Kernel.Source {
+		case "", "auto", "local", "download":
+		default:
+			return fmt.Errorf("VM %q: kernel.source must be auto|local|download", name)
+		}
+	}
+	if s.Source != nil {
+		switch *s.Source {
+		case "auto", "local", "download":
+		default:
+			return fmt.Errorf("VM %q: source must be auto|local|download", name)
 		}
 	}
 	return nil

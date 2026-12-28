@@ -13,58 +13,278 @@ under `podman unshare`).
 
 ## Quick start
 
+Zero-config — no config files needed. `microvm run .` opens a sandbox with
+your current directory mounted at the same path inside the guest. SSH keys
+are auto-detected from `~/.ssh/*.pub`:
+
 ```bash
-go build -o microvm ./cmd/microvm        # or: go install ./cmd/microvm
-mkdir myproj && cd myproj
-microvm config init                      # writes ./microvm.yaml
-microvm start devbox                     # fetches kernel+image on first run (cached afterwards)
-microvm ssh devbox                       # ssh into it (or ssh vm-devbox after config-install)
+cd ~/my-project
+microvm run .                    # opencode + agy + tmux sandbox (built-in default preset)
+microvm run opencode .           # built-in preset, no -t needed; runs `opencode`
+microvm run agy .                # built-in preset (keyring OAuth); runs `agy`
+microvm run -t opencode,agy .    # compose presets explicitly
+microvm run shell .              # plain interactive shell, bypassing `command:`
+microvm run -d --name my-sandbox .  # keep it running in the background
+microvm ls                       # list sandboxes
+microvm rm my-sandbox            # remove it
+```
+
+Your personal defaults apply everywhere once you write them once:
+
+```bash
+microvm config init --global     # $XDG_CONFIG_HOME/microvm/config.yaml (default ~/.config/...)
+microvm config init              # ./microvm.yaml (project-only needs)
+microvm start devbox             # fetches kernel+image on first run (cached afterwards)
+microvm ssh devbox               # ssh into it (or ssh vm-devbox after config-install)
 microvm stop devbox
+```
+
+`microvm config example` prints the full reference; `microvm template list`
+lists the built-in presets and `microvm template show <name>` shows one.
+
+## Sandboxes (sbx-style)
+
+`microvm run` treats a VM as a **sandbox**: a named, persistent environment you
+create and reconnect to. The workspace directory is mounted at the **same
+absolute path** inside the guest (sbx-style), so absolute paths in build output
+also work on your host. Config-defined VMs use guest `/workspace` unless
+`shared_at_host: true`.
+
+```bash
+microvm run --name my-sandbox .          # create + attach an interactive shell
+microvm run --name my-sandbox ~/proj     # mount a different directory
+microvm run --name x -- make build       # run a command (args after --) in the guest
+microvm run -d --name srv .              # start in the background, return
+microvm run --rm --name tmp .            # throwaway: state removed when the session ends
+microvm run --clone --name feat .        # private git clone (host tree stays read-only)
+microvm run --autostart --name srv .     # start this VM automatically at boot
+microvm run --name x -w src .            # start the session in a subdirectory
+microvm run --name x -e API_URL=... .    # set an env var in the session
+microvm run --name x . ~/docs:ro         # extra read-only workspace
+microvm run --name x . ~/data:/target    # extra workspace at a chosen guest path
+```
+
+The common flags have short forms: `-n`/`--name`, `-t`/`--template`, `-f`/`--from`,
+`-d`/`--detach`, `-c`/`--cpus`, `-m`/`--mem`, `-M`/`--max-mem`, `-a`/`--autostart`,
+`-l`/`--clone`, `-i`/`--ssh-key`, `-u`/`--ssh-user`, `-p`/`--forward`, `-r`/`--rm`,
+`-s`/`--console`, `-w`/`--workdir`, `-e`/`--env` (e.g. `microvm run -n web -t debian -d .`).
+
+**List and connect from anywhere.** `run .` names the sandbox after the current
+directory, but sandboxes are machine-wide — from any directory, `microvm ls`
+shows them all (running first) and `attach`/`exec` drop you into the sandbox's
+own workspace:
+
+```bash
+cd ~/project-a && microvm run -d --name a .   # start a background sandbox
+cd /tmp && microvm ls                          # a is listed (running), wherever you are
+microvm attach a                               # interactive shell in ~/project-a
+microvm exec a -- make test                    # run a command in ~/project-a
+```
+
+Lifecycle and helpers:
+
+```bash
+microvm ls                 # list sandboxes (alias: list)
+microvm attach my-sandbox  # reconnect (start if stopped) + shell in the workspace
+microvm attach -w src my-sandbox        # ... starting in a subdirectory
+microvm exec my-sandbox -- make test    # run a command in the workspace
+microvm exec -it my-sandbox -- bash     # interactive shell (tty) in the workspace
+microvm exec -e K=V my-sandbox -- cmd   # with an env var; exit code propagates
+microvm inspect my-sandbox # details (alias: status)
+microvm cp ./f my-sandbox:/home/lm/proj/f   # copy files (one side <vm>:/path)
+microvm stop my-sandbox    # stop (config VMs keep files; ad-hoc VMs are removed)
+microvm rm my-sandbox      # remove the sandbox and all its state
+microvm prune              # remove all stopped sandboxes (--dry-run / -n to preview)
+microvm df                 # disk usage: base images, layers, kernels, overlays
+```
+
+A sandbox you **start** is stopped when its attached session ends; one that was
+**already running** is left running when you join it; `-d` never stops it.
+While running, sandboxes persist across terminals (their spec lives in the VM
+state dir). **Ad-hoc** sandboxes (created by `run`, not defined in config) are
+removed entirely on every stop — spec and disk overlay included — so the next
+`run` starts fresh; **config-defined** VMs keep their state across stops.
+`--autostart` registers a systemd user service so the VM starts at login (for
+boot without login: `loginctl enable-linger $USER`).
+
+### Templates and presets
+
+Templates are declarative YAML (`templates:` in the global or project
+config, or built-in presets in `internal/config/presets.yaml` — inspect
+with `microvm template list` / `microvm template show <name>`). A template
+is one build recipe (`from:` / `use:` / `packages:` / `mise:` / `run:`)
+plus runtime fields (`command:`, `mounts:`, `env:`). The built-in
+`default` preset (opencode + agy + tmux) applies to `run .` when no
+config names anything; override it with your own `templates.default`
+(project > global > builtin), or opt out with `use: []`.
+
+```yaml
+# $XDG_CONFIG_HOME/microvm/config.yaml (default ~/.config/...) — personal defaults, applied everywhere
+use: [opencode, agy, git]
+packages: [ripgrep, jq, tmux]
+cpus: 4
+mem: 4G
+command: tmux new-session -A -s main
+mounts:
+  - ~/.tmux.conf:copy?
+
+# ./microvm.yaml — project-only delta (flat, no defaults: wrapper needed)
+packages: [build-essential, pkg-config, libssl-dev, postgresql-client]
+mise: [node@22, pnpm]
+forwards: [3000:3000]
+env_file: [.env.example]
+
+# Named setups compose templates; `from:` chains on another template.
+templates:
+  corp-k8s:
+    from: debian
+    use: [dev]
+    mise: [kubectl, helm, k9s]
+    mounts:
+      - ~/.kube:ro?
+
+vms:
+  cluster-box:
+    from: corp-k8s
+    mem: 8G
+```
+
+`mise:` accepts a list (`[node@22, pnpm]`, bare names mean `@latest`),
+a `{tool: version}` map, or `{use: [...]}`. Global `use:` builds **once**
+into a cached `global` layer; each project's delta stacks on top as a
+small cached layer. `mounts:` and `command:` can also be set per VM
+(VM wins over the template).
+
+#### Mounts: `mode: rw | ro | copy`
+
+String form `HOST[:TO][:rw|:ro|:copy][?]` or a mapping with
+`host:`/`to:`/`mode:`/`optional:`/`inline:`/`keyring:`. `?` (or
+`optional: true`) skips a missing host source. A `~/…` host without an
+explicit `to:` targets the same `~/…` path in the guest. Directories
+with `rw`/`ro` are live 9p shares; files (and `copy` directories) are
+staged at **every start** and are writable inside the guest — restart
+the VM to pick up host edits, no `reset` needed:
+
+```yaml
+mounts:
+  - ~/.config/opencode:ro?      # live read-only share (guest user home)
+  - ~/.local/share/opencode/auth.json:copy?   # refreshed writable copy
+  - host: ~/.gemini/config
+    mode: ro                    # mapping form, same target derivation
+  - inline: |                   # written at every Start (0644, or 0444 with mode: ro)
+      set -g mouse on
+    to: ~/.tmux.conf
+  - keyring: gemini/antigravity-unified   # OS keyring -> guest token (0600)
+    to: ~/.gemini/antigravity-cli/antigravity-oauth-token
+```
+
+Build a template ahead of time with `microvm template build <name>`
+(or on demand at first start); `template export <name> <out.qcow2>`
+flattens its chain. `layer` is a hidden alias of `template`.
+
+A workspace that is the host home or contains `~/.ssh`,
+`~/.config/microvm` or the state dir is rejected by default
+(`allow_sensitive: true` / `--allow-sensitive` overrides). Declarative
+session env files go in config: `env_file:` (list) — CLI `--env-file`
+and `-e` override.
+
+### Secrets
+
+`microvm secret` stores host-side values (read from stdin) in the OS
+keyring when a session bus is available, falling back to 0600 files in
+`~/.config/microvm/secrets/` on headless systems. Values enter the guest
+as plain session env vars (like `-e`) when passed with `-e VAR` (bare
+name reads from the secret store / host env via `mergeSessionEnv`).
+Secrets can be scoped: global by default, `--vm <name>` for one VM, or
+`--group <name>` for every VM with `group: <name>` in its config (or
+`--group` on `run`). Lookup precedence is VM > group > global > host env:
+
+```bash
+printf '%s' "$TOKEN" | microvm secret set TOKEN --group dev
+microvm secret list [--vm|--group <name>]
+microvm secret rm TOKEN [--vm|--group <name>]
+```
+
+Full MITM egress
+injection (iron-proxy: default-deny DNS + TLS termination, placeholder
+tokens swapped at the boundary) is the next step if you want credentials to
+never enter the guest at all; it needs the iron-proxy binary and privileged
+`:53/:80/:443` binding (or setcap) on the host.
+
+`--from <template>` builds the sandbox on a template recipe (e.g. a VPN layer):
+
+```bash
+microvm run --name work --from vpn-openconnect .
 ```
 
 ## Configuration
 
 Two YAML layers, deep-merged (project overrides global):
 
-- global: `~/.config/microvm/config.yaml`
-- project: `./microvm.yaml` (or `.yml`) in the current directory
+- global: `$XDG_CONFIG_HOME/microvm/config.yaml` (default
+  `~/.config/microvm/config.yaml`)
+- project: `microvm.yaml` (or `.yml`) — the nearest one at or above the
+  current directory (searched upward)
 
-`microvm config` prints a fully commented example; `microvm config init`
-writes it. See the template for every field. Essentials:
+`microvm config` prints a short quickstart; `microvm config example`
+prints the full reference. `microvm config init` writes a flat project
+`./microvm.yaml`, `config init --global` writes personal defaults, and
+`--path P` writes to an explicit path (overwrite only with `--force`,
+previous file kept as `.bak`). `--config PATH` (or `-c`, or
+`MICROVM_CONFIG`) uses that file as the **sole** config — the project
+layer is not merged. Otherwise precedence: flag values >
+`MICROVM_CPUS`/`MICROVM_MEM`/`MICROVM_BASE` (also for config-defined
+VMs; `MICROVM_TEMPLATE` is create-only) > project > global > built-ins.
+Configs written by `config init` are mode `0600`.
+
+A project file is flat — top-level fields act as defaults, merged over
+the global file; `defaults:`/`templates:`/`vms:` blocks still work
+(flat fields and `defaults:` must not be mixed in one file):
+
+```yaml
+packages: [build-essential, pkg-config]
+mise: [node@22, pnpm]
+forwards: [3000:3000]
+env_file: [.env.example]
+```
+
+Essentials:
 
 ```yaml
 defaults:
-  template: debian               # guest image template (debian | ubuntu | alpine)
+  from: debian                   # rootfs template (debian | ubuntu | alpine)
   cpus: 2
-  mem: 512M                      # boot memory (virtio-mem requested size)
+  mem: 2G                        # boot memory (balloon size / virtio-mem requested)
   max_mem: 4G                    # ceiling the guest can grow to (see memory modes)
-  memory_mode: virtio-mem        # virtio-mem (default, grows to max_mem) | balloon (fixed mem)
+  memory_mode: balloon           # balloon (default) | virtio-mem (host-resized)
   shared: ~/work                 # host dir mounted RW at guest:/workspace
-  vpn: none                      # none | wg | tailscale
+  vpn: none                      # none | wg | tailscale | openconnect (stacks a built-in VPN layer)
   ssh:
     user: guest
-    port: auto                   # auto-assign from 2200+
-    keys: [~/.ssh/id_ed25519.pub]
+    port: auto                   # auto-assign from 2200+; keys auto-detected from ~/.ssh/*.pub
 
 vms:
   devbox: { }                    # inherits defaults
   vpnbox:
-    template: alpine
+    from: alpine
     vpn: wg
     shared: ~/.wireguard
     forwards: ["51820:51820/udp"]
 ```
 
-Templates live in `templates/Containerfile.<name>` (embedded in the binary) and
-can be overridden per-user at `~/.local/share/microvm/templates/` or system-wide
-at `/usr/share/microvm/templates/`. A template is a Containerfile that owns the
-`FROM` line and any pre-provisioning customization; microvm appends its own
-provisioning (packages, user, sudo, ssh keys) at build time. List them with
-`microvm template list`, inspect one with `microvm template show <name>`.
+Legacy aliases are still read (`base:` for `from:`, `template:` for a
+preset name or an OS base, `layers:` merged into `templates:`) but
+`from:`/`use:`/`templates:` are canonical. Base images live in
+`templates/Containerfile.<name>` (embedded in the binary) and can be
+overridden per-user at `~/.local/share/microvm/templates/` or system-wide
+at `/usr/share/microvm/templates/`. List them with `microvm template list`,
+inspect one with `microvm template show <name>`.
 
-Commands: `microvm check` (validate + show merged VMs), `list`, `status`,
-`start`, `stop`, `logs`, `shell`, `balloon`, `ssh`, `run` (ad-hoc VM without
-config), `kernel`, `image`, `config`, `template`.
+Commands: `microvm check` (validate + show merged VMs, exit 1 on failure),
+`list`/`ls`, `status`, `start`, `stop`, `logs`, `shell`/`console`,
+`balloon`, `ssh`, `run`, `attach`, `exec`, `cp`, `kernel`, `image`,
+`config`, `template`, `secret`, `df`, `doctor`, `completion`. Listing
+commands accept `-o text|json|yaml` / `--json`.
 
 ## Kernel
 
@@ -84,20 +304,25 @@ anything missing is reported with an `apt install` hint.
 
 Guest rootfs images are built from parametric **templates**. The binary never
 builds them: at `start` it finds the image in
-`~/.cache/microvm/images/<template>-<vpn>-<user>-<uid>/` or downloads a prebuilt
-one from `image_url`; `microvm image show` lists what is cached.
+`~/.cache/microvm/images/<template>-<user>[-gui]/` or downloads a prebuilt
+one (`image_url`, or the `artifacts_url` releases — see below); `microvm image
+show` lists what is cached.
 
 To build your own from a source checkout, run `make image` (or
 `scripts/build-image.sh`). It:
 
 1. pulls the template's base image (package manager detected: apt / apk / dnf)
 2. provisions **at build time** (`RUN` in the Containerfile): installs
-   openssh/busybox/iproute2/**sudo**, optional wireguard-tools or tailscale,
-   creates the guest user (uid/gid matched to your host user so RW shares work),
-   enables passwordless sudo, hardens sshd, prepares `/workspace`
-3. exports the filesystem (`podman create` + `export`, never started) into an
-   ext4 disk image (`mkfs.ext4 -d` under `podman unshare`, so files are
-   root-owned and setuid bits — sudo — survive)
+   openssh/busybox/iproute2/**sudo** plus `curl`, `wget` and `python3`
+   (agents' web/API calls + guest network diagnostics),
+   creates the guest user at a fixed uid 1000 (remapped to your host uid at
+   boot, so one cached image serves every user), enables passwordless sudo,
+   hardens sshd, installs **mise** system-wide at `/opt/mise` (shared package
+   cache at `/var/cache/microvm`), prepares `/workspace`
+3. exports the filesystem (`podman create` + `export`, never started) into a
+   20 GiB ext4 image (`mkfs.ext4 -d` under `podman unshare`, so files are
+   root-owned and setuid bits — sudo — survive), then compresses it to the
+   immutable `base-<hash12>.qcow2`
 
 SSH keys are **not** baked into the image: they are served read-only over a 9P
 share and reconciled into `authorized_keys` at every boot, so one cached image
@@ -106,18 +331,165 @@ works for any key set.
 The guest user is in the `sudo` group with a NOPASSWD sudoers drop-in — safe
 because KVM isolates the guest root from the host. sshd runs key-only.
 
+The base image is an **immutable zstd-compressed `qcow2`** (`base-<hash12>.qcow2`,
+mode `0444`, ~5-6× smaller than raw — a Debian rootfs is ~120 MB for a 20 GiB
+virtual disk). Each VM gets its own **writable `qcow2` overlay**
+(`~/.local/state/microvm/<vm>/disk.qcow2`) backed by the shared base, so many VMs
+share one base safely, a rebuild never corrupts existing VMs, and the disk is
+**elastic** (`discard=unmap` + guest `fstrim` punch freed blocks back into the
+host file). `microvm image prune` deletes base images nothing references anymore.
+
+## Prebuilt artifacts (downloads instead of builds)
+
+Building the kernel / base image locally needs gcc + podman. Set `artifacts_url`
+(the GitHub Releases base of the `microvm-artifacts` repo) and `microvm` will
+download prebuilt ones instead, verifying each against its `.sha256` sidecar:
+
+```yaml
+artifacts_url: https://github.com/<owner>/microvm-artifacts/releases/download
+```
+
+- kernels resolve to `<artifacts_url>/k-<version>-<hash12>/bzImage` (the hash is
+  computed locally — `sha256(version + fragment)` — so it always matches);
+- base images resolve to `<artifacts_url>/i-<template>[-gui]-latest/`
+  (a moving release tag; `meta.json` carries the identity).
+
+Per-VM policy via `kernel.source` / `image_source`: `auto` (default — cache,
+then download, then point at `make kernel` / `make image`), `local` (never
+download), `download` (require a URL). Explicit `kernel.url` / `image_url`
+override the artifacts pattern (`{version}` / `{hash}` placeholders ok).
+
+## Layers (multi-layer OS)
+
+Reusable, content-addressed **qcow2 deltas** stack on the base image and on each
+other — a Merkle hash (`sha256(parentHash + canonical spec)`) makes each layer a
+distinct, independently cacheable, immutable artifact. A VM references one via
+`from:`; the chain is built bottom-up on demand by **ephemeral KVM builder VMs**
+(no podman at runtime):
+
+```yaml
+templates:
+  build-essential:
+    from: debian                 # base template, or another template
+    packages: [build-essential, git, ripgrep, jq]
+    mise: [node@22, python@3.12]
+  opencode:
+    from: build-essential
+    use: [dev]                   # compose mixins instead of chaining only
+    run: npm install -g opencode-ai
+
+vms:
+  dev:
+    from: opencode               # the VM boots on the opencode layer
+```
+
+`microvm template list` shows recipes (built-ins marked `(builtin)`),
+`template build <name>` builds a chain, and
+`template export <name> <out.qcow2>` flattens a chain into one
+self-contained image. (Legacy `layers:` entries are converted to
+`templates:` on load; `microvm layer` is a hidden alias.)
+
+### Built-in presets
+
+Built-in YAML presets ship with the binary — `dev`/`dev-essentials` for
+the things mise cannot install (system packages via `run:`), plus
+`opencode`, `agy`, `git` and `default`:
+
+```yaml
+vms:
+  dev:
+    use: [dev-essentials]        # git, ripgrep, fd, jq, yq, curl, vim, tmux, htop,
+                                 # build tools, gdb, strace, lsof + podman (rootless)
+```
+
+Everything mise can install (languages, CLIs, agents) belongs to **mise**,
+not layers — it versions and upgrades tools, while layers freeze system state.
+Recipes that work on a fresh base:
+
+```bash
+# languages (core tools)
+mise install node@22 python@3.12 go@latest rust@latest
+
+# cloud / forge CLIs (aqua backend)
+mise install kubectl helm gh terraform terragrunt aws-cli glab tea
+
+# AI agents (mise installs the native binaries — no Node/npm needed)
+mise install opencode agy
+
+# databases (system packages — add a layer or install once)
+microvm run --name db . -- sudo apt install -y postgresql redis-server
+```
+
+### VPN layers
+
+VPN clients are **layers**, not base-image variants — there is exactly one
+base image per template/user/gui, and `vpn: wg|tailscale|openconnect` (or
+`--vpn`) stacks a built-in VPN layer on top of whatever was resolved (plain
+base or a user `from:` chain). The guest kernel carries `CONFIG_TUN` +
+`CONFIG_WIREGUARD`, so the clients work from the layer. Boot-time connect is
+driven by `microvm.vpn=` on the kernel cmdline, and credentials are delivered
+read-only via the `hostvpn` 9p share (never baked into images or layers):
+
+```bash
+# WireGuard: conf file is delivered into the guest and brought up at boot
+microvm run --name work --vpn wg --wg-conf ~/wg0.conf .
+
+# Tailscale: daemon starts at boot; with an auth key it joins unattended
+microvm run --name work --vpn tailscale --ts-authkey tskey-auth-... .
+
+# OpenConnect / FortiGate: tools only — connect interactively inside the guest
+microvm run --name work --vpn openconnect .
+# inside the guest:
+sudo openconnect --protocol=fortinet vpn.firma.sk     # FortiGate SSL VPN
+```
+
+In config, the same selection works declaratively:
+
+```yaml
+vms:
+  work:
+    vpn: wg
+    vpn_conf: ~/wg0.conf
+  net:
+    vpn: tailscale
+    ts_authkey: tskey-auth-...
+```
+
+You can still define your own `templates:` recipes (e.g.
+`from: vpn-openconnect` is not needed — `--vpn` already stacks the
+built-in layer) and compose them with other templates via `from:`.
+
+## VM lifecycle
+
+- `microvm reset <vm>` — discard the disk overlay (fresh guest state, base intact)
+- `microvm rm <vm>` — remove the VM and all host state (overlay, keys, launchers)
+- `microvm snapshot <vm> [list|save <tag>|restore <tag>|rm <tag>]` — qcow2 disk
+  snapshots (stop the VM to mutate); instant rollback before a risky change
+- `microvm image prune` — delete base images no VM or cache references anymore
+
+Per-VM disk config:
+
+- `disk: 30G` — grow the VM's qcow2 overlay beyond the base's virtual size (the
+  guest expands the filesystem online at boot).
+- `ephemeral: true` — run on a QEMU snapshot of the base: disk changes are
+  discarded on stop (disposable VMs). `microvm run --rm` is the ad-hoc equivalent
+  (plus it removes all host state when the guest powers off).
+
 ## Memory
 
-- `memory_mode: virtio-mem` (default): the guest boots with a small base and a
-  virtio-mem device; it sees ~`mem` at boot and can grow/shrink towards
-  `max_mem` from inside the guest (blocks are onlined as movable). This is the
-  mode that actually uses `max_mem`. Note: virtio-mem memory lives above the
-  4G boundary, so the guest kernel enables SWIOTLB DMA bounce buffers (~64M
-  reserved) — a fixed cost of having addressable memory above 4G.
-- `memory_mode: balloon`: the guest gets exactly `mem` at boot; a virtio-balloon
-  device with free-page reporting lets QMP manage memory pressure
+- `memory_mode: balloon` (default): the guest gets exactly `mem` at boot; a
+  virtio-balloon device with free-page reporting returns idle pages to the
+  host automatically, so the guest sees the full `mem` (no OOM cap) while
+  host RSS stays low when idle. QMP can also steer pressure manually
   (`microvm balloon <vm> <bytes>`; bigger value = guest gives up that much).
   `max_mem` is unused in this mode.
+- `memory_mode: virtio-mem`: the guest boots with a small base and a
+  virtio-mem device; it sees ~`mem` at boot. `requested-size` is a host-side
+  QOM property — the guest cannot grow into `max_mem` on its own; resize
+  from the host with `microvm mem <vm> <size>` (QMP `qom-set`). Note:
+  virtio-mem memory lives above the 4G boundary, so the guest kernel
+  enables SWIOTLB DMA bounce buffers (~64M reserved) — a fixed cost of
+  having addressable memory above 4G.
 
 virtio-mem requires a machine type other than `microvm` (QEMU's microvm machine
 supports no hotplug), so the default machine is `q35`. `machine: microvm` is
@@ -126,18 +498,46 @@ works.
 
 ## Shared directories
 
-Each VM's `shared` dir is mounted at guest `/workspace`, read-write, over
-virtio-9p. SSH keys for the VM are additionally served read-only via a second
-9p share and reconciled into `authorized_keys` at every boot
-(`microvm ssh key add <vm> <file>` stages keys for the next start).
+Each VM's `shared` dir is mounted at guest `/workspace`. SSH keys for the VM are
+additionally served read-only via a second 9p share and reconciled into
+`authorized_keys` at every boot (`microvm ssh key add <vm> <file>` stages keys
+for the next start).
+
+`share_driver` selects the workspace transport:
+
+- `auto` (default) — **virtiofs** when `virtiofsd` is installed (it is on most
+  distros: `/usr/libexec/virtiofsd`), else virtio-9p. virtiofsd runs rootless
+  (as your user), is started per-VM at `start` and killed at `stop` — no system
+  daemon, no sudo.
+- `virtiofs` — require virtiofs (fail hard when virtiofsd is missing).
+- `9p` — force the legacy virtio-9p path.
+
+`shared_mode` controls how `/workspace` relates to the host dir:
+
+- `rw` (default) — read-write mount; guest edits land on the host.
+- `ro` — read-only mount; the guest can read but not modify the host tree.
+- `clone` — the host tree is mounted read-only at `/mnt/host` and cloned into the
+  fast local `/workspace` ext4 at first boot. The guest edits a private copy and
+  the host tree (and `.git/hooks`) are never touched; `origin` stays `/mnt/host`
+  so `git fetch` sees host changes. Restarts keep the existing clone (local
+  commits survive). Needs `git` in the guest (add it via a layer/template);
+  falls back to a read-only bind mount otherwise.
 
 ## VPN
 
-- `vpn: wg` — install wireguard-tools and, at boot, bring up any
-  `/workspace/wg*.conf` with `wg-quick`.
-- `vpn: tailscale` — install tailscale; autostart `tailscaled` and `tailscale
-  up`. Put an auth key at `/workspace/tailscale-authkey` to join unattended,
-  otherwise the login URL appears on the serial console (`microvm logs <vm>`).
+`vpn: wg|tailscale|openconnect` (or `--vpn`) stacks a built-in VPN layer on top
+of the resolved base/`from:` chain — no separate base images. Credentials are
+never baked in; they are delivered read-only via the `hostvpn` 9p share at
+`/run/microvm-vpn` and connected at boot by `microvm-net-start`:
+
+- `vpn: wg` + `vpn_conf: ~/wg0.conf` (or `--wg-conf`) — `wg-quick up` on boot.
+  Falls back to any `wg*.conf` in the workspace.
+- `vpn: tailscale` + `ts_authkey: tskey-...` (or `--ts-authkey`) — `tailscaled`
+  autostarts and `tailscale up --authkey=...` joins unattended; state persists
+  in the VM overlay across restarts. Without a key, run `sudo tailscale up`
+  once in the guest (login URL on the serial console).
+- `vpn: openconnect` — tools only; connect manually
+  (`sudo openconnect --protocol=fortinet <server>`).
 
 The guest uses QEMU user-mode networking by default (outbound NAT);
 `forwards:` publishes guest ports on 127.0.0.1 of the host.
@@ -204,7 +604,7 @@ mise install            # installs the tools from mise.toml (needs network)
 ```yaml
 vms:
   dev:
-    template: debian
+    base: debian
     gui: true
 ```
 

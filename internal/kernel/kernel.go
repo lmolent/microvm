@@ -12,6 +12,7 @@ import (
 	_ "embed"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -22,6 +23,7 @@ import (
 	"strings"
 	"time"
 
+	"microvm/internal/fetch"
 	"microvm/internal/paths"
 )
 
@@ -62,9 +64,15 @@ type Cached struct {
 }
 
 // cachePath returns the cache directory for a kernel of this version+hash.
-// Must match scripts/build-kernel.sh.
-func cachePath(version, hash string) string {
-	return filepath.Join(paths.CacheDir(), fmt.Sprintf("kernel-%s-%s", version, hash[:12]))
+// Must match scripts/build-kernel.sh. The version comes from config /
+// kernel.version, so reject path separators and traversal segments before
+// it is interpolated into a filesystem path.
+func cachePath(version, hash string) (string, error) {
+	if version == "" || version == "." || version == ".." ||
+		strings.ContainsAny(version, `/\`) || strings.Contains(version, "..") {
+		return "", fmt.Errorf("invalid kernel version %q", version)
+	}
+	return filepath.Join(paths.CacheDir(), fmt.Sprintf("kernel-%s-%s", version, hash[:12])), nil
 }
 
 // hashOf hashes the kernel identity. Must match scripts/build-kernel.sh:
@@ -77,18 +85,34 @@ func hashOf(version, content string) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
+// Opts describes a kernel resolution request.
+type Opts struct {
+	Version       string // "" or "latest" → newest LTS (kernel.version line)
+	ExtraFragment string // extra config fragment file (part of the hash)
+	GUI           bool   // gui kernel variant (kernel-gui.fragment on top)
+	URL           string // explicit prebuilt bzImage URL ({version}/{hash} placeholders ok)
+	Source        string // auto|local|download ("" = auto)
+	ArtifactsBase string // prebuilt artifacts base URL: <base>/k-<version>-<hash12>/bzImage
+	Logf          func(string, ...any)
+}
+
 // Ensure returns the path to the guest bzImage for version (+ optional extra
-// fragment file), finding it in the cache or downloading it from url. It never
-// builds; when neither is available it points the user at `make kernel`.
+// fragment file), finding it in the cache or downloading it. It never builds;
+// when neither is available it points the user at `make kernel`.
+//
+// Source selects the miss behaviour: "auto" (default) tries the explicit URL
+// and then the artifacts base, falling back to the build hint; "local" never
+// downloads; "download" requires a URL. Downloads are verified against their
+// .sha256 sidecar when one is published.
 //
 // gui adds the embedded GUI overlay (kernel-gui.fragment) on top of the base
 // fragment, selecting the GUI kernel variant.
-//
-// url may contain a {version} placeholder. An empty url disables downloading.
-func Ensure(version, extraFragment string, gui bool, url string, logf func(string, ...any)) (string, error) {
+func Ensure(o Opts) (string, error) {
+	logf := o.Logf
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
+	version := o.Version
 	if version == "" || version == "latest" {
 		v, err := LatestStable(logf)
 		if err != nil {
@@ -97,37 +121,78 @@ func Ensure(version, extraFragment string, gui bool, url string, logf func(strin
 		version = v
 	}
 	content := ""
-	if gui {
+	if o.GUI {
 		content += string(guiFragment)
 	}
-	if extraFragment != "" {
-		b, err := os.ReadFile(extraFragment)
+	if o.ExtraFragment != "" {
+		b, err := os.ReadFile(o.ExtraFragment)
 		if err != nil {
-			return "", fmt.Errorf("extra fragment %s: %w", extraFragment, err)
+			return "", fmt.Errorf("extra fragment %s: %w", o.ExtraFragment, err)
 		}
 		content += string(b)
 	}
 	hash := hashOf(version, content)
-	dir := cachePath(version, hash)
+	dir, err := cachePath(version, hash)
+	if err != nil {
+		return "", err
+	}
 	bz := filepath.Join(dir, "bzImage")
 
 	if fileExists(bz) {
 		logf("kernel cache hit: %s %s", version, dir)
 		return bz, nil
 	}
-	if url != "" {
-		dl := strings.ReplaceAll(url, "{version}", version)
-		logf("downloading guest kernel %s ...", dl)
-		if err := fetchFile(dl, bz, logf); err != nil {
+
+	source := o.Source
+	if source == "" {
+		source = "auto"
+	}
+	if source == "local" {
+		return "", fmt.Errorf("guest kernel %s not cached (%s); source=local forbids downloading — "+
+			"build it with `make kernel`", version, dir)
+	}
+
+	dl := downloadURL(o, version, hash)
+	if dl == "" {
+		if source == "download" {
+			return "", fmt.Errorf("kernel source=download but neither kernel.url nor artifacts_url is configured")
+		}
+		return "", fmt.Errorf("guest kernel %s not cached (%s).\n"+
+			"Build it with `make kernel` (or `make kernel VERSION=%s`), or set kernel.url / artifacts_url.",
+			version, dir, version)
+	}
+	logf("downloading guest kernel %s ...", dl)
+	if err := fetch.Get(dl, bz, logf); err != nil {
+		// a corrupted/tampered artifact is fatal; a missing one falls through
+		// to the build hint in auto mode.
+		if errors.Is(err, fetch.ErrChecksum) || source == "download" {
 			return "", fmt.Errorf("download kernel: %w", err)
 		}
-		writeMeta(dir, Meta{Version: version, Hash: hash, Fragment: hash[:12], Built: time.Now(), BzImage: bz})
-		logf("kernel ready: %s", bz)
-		return bz, nil
+		return "", fmt.Errorf("guest kernel %s not cached and download failed (%v).\n"+
+			"Build it with `make kernel` (or `make kernel VERSION=%s`).", version, err, version)
 	}
-	return "", fmt.Errorf("guest kernel %s not cached (%s).\n"+
-		"Build it with `make kernel` (or `make kernel VERSION=%s`), or set kernel.url to a prebuilt bzImage.",
-		version, dir, version)
+	writeMeta(dir, Meta{Version: version, Hash: hash, Fragment: hash[:12], Built: time.Now(), BzImage: bz})
+	logf("kernel ready: %s", bz)
+	return bz, nil
+}
+
+// downloadURL resolves the explicit kernel.url (with {version}/{hash}
+// placeholders) or the artifacts pattern k-<version>-<hash12>[-gui]/bzImage.
+// The GUI variant is published under a `-gui` suffix (see
+// .github/workflows/artifacts.yml), so it must be appended here too.
+func downloadURL(o Opts, version, hash string) string {
+	if o.URL != "" {
+		u := strings.ReplaceAll(o.URL, "{version}", version)
+		return strings.ReplaceAll(u, "{hash}", hash[:12])
+	}
+	if o.ArtifactsBase != "" {
+		suffix := ""
+		if o.GUI {
+			suffix = "-gui"
+		}
+		return strings.TrimRight(o.ArtifactsBase, "/") + "/k-" + version + "-" + hash[:12] + suffix + "/bzImage"
+	}
+	return ""
 }
 
 // LatestStable resolves the newest LTS (longterm maintenance) kernel version
@@ -221,11 +286,13 @@ func stale(path string, ttl time.Duration) bool {
 }
 
 // fetchFile downloads url into path (atomic via temp+rename).
+var httpClient = &http.Client{Timeout: 10 * time.Minute}
+
 func fetchFile(url, path string, logf func(string, ...any)) error {
 	if logf != nil {
 		logf("downloading %s", url)
 	}
-	resp, err := http.Get(url) //nolint:gosec
+	resp, err := httpClient.Get(url) //nolint:gosec
 	if err != nil {
 		return err
 	}

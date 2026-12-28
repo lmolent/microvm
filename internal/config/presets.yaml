@@ -1,0 +1,89 @@
+# Built-in microvm templates (inspect with `microvm template show <name>`).
+# Override any entry under `templates:` in ~/.config/microvm/config.yaml
+# or ./microvm.yaml. `default` is the dev preset: `microvm run .` without
+# a config uses it.
+templates:
+  default:
+    base: debian
+    mise: [opencode, agy, tmux]
+    packages: [git, ripgrep]
+    command: tmux new-session -A -s main 'opencode'
+    mounts:
+      - ~/.config/opencode:ro?
+      - ~/.gemini/config:ro?
+      - ~/.local/share/opencode/auth.json:copy?
+      - inline: |
+          unbind-key C-b
+          set-option -g prefix C-a
+          bind-key C-a send-prefix
+
+          set -g history-limit 1000000
+          set -g mouse on
+          set -g renumber-windows on
+          set -g set-clipboard on
+          set -g status-interval 2
+          set -g status-position top
+          set -g status-style 'bg=#313244,fg=#cdd6f4'
+          set -g pane-active-border-style 'fg=magenta,bg=default'
+          set -g pane-border-style 'fg=brightblack,bg=default'
+          set -g popup-border-lines rounded
+          set-window-option -g mode-keys vi
+          set -g default-terminal screen-256color
+
+          set -g status-left '#[fg=orange,bold] #S '
+          set -g status-left-length 25
+          set -g window-status-current-format ''
+          set -g window-status-format ''
+          set -g status-right '#[fg=magenta,bg=#313244]#{?pane_synchronized,S,} #{?window_zoomed_flag,Z,} #{?mouse,M,} '
+
+          # bind m set mouse             # already a tmux default
+          # bind b setw synchronize-panes # already a tmux default
+          bind O new-window -n opencode opencode
+          bind A new-window -n agy agy
+
+        to: ~/.tmux.conf
+      - keyring: gemini/antigravity-unified
+        to: ~/.gemini/antigravity-cli/antigravity-oauth-token
+    env:
+      AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1"
+      AGY_CLI_DISABLE_AUTO_UPDATE: "1"
+
+  dev:
+    run: |
+      if command -v apt-get >/dev/null 2>&1; then
+        microvm-pkg git ripgrep fd-find jq yq curl wget vim tmux htop unzip xz-utils zstd build-essential pkg-config cmake gdb strace lsof podman fuse-overlayfs uidmap
+      elif command -v apk >/dev/null 2>&1; then
+        microvm-pkg git ripgrep fd jq yq curl wget vim tmux htop unzip xz zstd build-base pkgconf cmake gdb strace lsof podman fuse-overlayfs shadow
+      else
+        microvm-pkg git ripgrep fd jq yq curl wget vim tmux htop unzip xz zstd gcc make pkg-config cmake gdb strace lsof podman fuse-overlayfs shadow-utils
+      fi
+      GUEST=$(cat /etc/microvm/user 2>/dev/null || echo guest)
+      grep -q "^$GUEST:" /etc/subuid 2>/dev/null || echo "$GUEST:100000:65536" >> /etc/subuid
+      grep -q "^$GUEST:" /etc/subgid 2>/dev/null || echo "$GUEST:100000:65536" >> /etc/subgid
+
+  dev-essentials:
+    use: [dev]
+
+  git:
+    packages: [git]
+    mounts:
+      - ~/.gitconfig:copy?
+      - ~/.config/git:ro?
+
+  opencode:
+    mise: [opencode]
+    command: opencode
+    mounts:
+      - ~/.config/opencode:ro?
+      - ~/.local/share/opencode/auth.json:copy?
+
+  agy:
+    mise: [agy]
+    command: agy
+    mounts:
+      - ~/.gemini/config:ro?
+      - keyring: gemini/antigravity-unified
+        to: ~/.gemini/antigravity-cli/antigravity-oauth-token
+    env:
+      AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1"
+      AGY_CLI_DISABLE_AUTO_UPDATE: "1"

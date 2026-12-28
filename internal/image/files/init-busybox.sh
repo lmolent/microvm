@@ -29,6 +29,9 @@ grep -q " microvm" /etc/hosts 2>/dev/null || \
 # busybox udhcpc applies the lease through the helper script baked into the
 # image (/usr/share/udhcpc/default.script). If DHCP fails entirely, fall back
 # to the QEMU slirp static defaults (10.0.2.15/24, gw 10.0.2.2, dns 10.0.2.3).
+# loopback: nothing else brings it up under busybox init, and local servers
+# (opencode's standalone server, etc.) fail to bind 127.0.0.1 without it.
+busybox ifconfig lo up 2>/dev/null
 busybox ifconfig eth0 up 2>/dev/null
 if [ -x /usr/share/udhcpc/default.script ]; then
   busybox udhcpc -i eth0 -q -t 5 -n -s /usr/share/udhcpc/default.script 2>/dev/null
@@ -46,11 +49,204 @@ fi
 
 [ -f /etc/microvm/user ] && GUEST=$(cat /etc/microvm/user) || GUEST=guest
 
-# --- shared workspace (RW 9p) ---
-if busybox mount -t 9p -o trans=virtio,version=9p2000.L,rw hostshare /workspace 2>/dev/null; then
-  echo "[init] /workspace mounted RW (9p)"
-else
-  echo "[init] WARNING: 9p workspace mount failed (no shared dir configured?)"
+# --- UID/GID remap to the host user ------------------------------------------
+# The image bakes the guest user at a fixed uid (1000); the engine passes the
+# real host uid/gid via the microvm.uid= kernel cmdline param so the guest user
+# owns the RW 9p share (owner-match). passwd/group are only rewritten when the
+# uid actually differs, so the common case (host uid 1000) is a cheap no-op and
+# never triggers a recursive chown / qcow2 COW storm.
+for _a in $(busybox cat /proc/cmdline 2>/dev/null); do
+  case "$_a" in microvm.uid=*) _MU=${_a#microvm.uid=} ;; esac
+done
+if [ -n "${_MU:-}" ] && [ -n "$GUEST" ]; then
+  TUID=${_MU%%:*}; TGID=${_MU##*:}
+  [ "$TUID" = "$_MU" ] && TGID="$TUID"   # "microvm.uid=1001" with no gid
+  CUID=$(id -u "$GUEST" 2>/dev/null || true)
+  CGID=$(id -g "$GUEST" 2>/dev/null || true)
+  if [ -n "$CUID" ] && { [ "$CUID" != "$TUID" ] || [ "$CGID" != "$TGID" ]; }; then
+    busybox sed -i "s|^$GUEST:.*|$GUEST:x:$TUID:$TGID:$GUEST:/home/$GUEST:/bin/sh|" /etc/passwd 2>/dev/null
+    busybox sed -i "s|^$GUEST:.*|$GUEST:x:$TGID:|" /etc/group 2>/dev/null
+    echo "[init] remapped $GUEST uid $CUID->$TUID gid $CGID->$TGID"
+  fi
+fi
+
+# --- online filesystem resize (per-VM disk: config grows the qcow2 overlay) ---
+if command -v resize2fs >/dev/null 2>&1 && [ -b /dev/vda ]; then
+  busybox resize2fs /dev/vda >/dev/null 2>&1 && echo "[init] resized rootfs to fill /dev/vda" || true
+fi
+
+# --- shared workspace (virtiofs preferred, 9p fallback; mode from cmdline) ---
+SHARE_MODE=rw
+SHARE_DRIVER=auto
+# WS_DEST is the guest mount point: /workspace by default, or the host's
+# absolute path when the engine passes microvm.workspace=<path> (same path on
+# both sides, so absolute paths / git configs inside the repo resolve).
+WS_DEST=/workspace
+for _a in $(busybox cat /proc/cmdline 2>/dev/null); do
+  case "$_a" in microvm.shared_mode=*) SHARE_MODE=${_a#microvm.shared_mode=} ;; esac
+  case "$_a" in microvm.sharedriver=*) SHARE_DRIVER=${_a#microvm.sharedriver=} ;; esac
+  case "$_a" in microvm.workspace=*) WS_DEST=${_a#microvm.workspace=} ;; esac
+done
+[ -n "$WS_DEST" ] || WS_DEST=/workspace
+mkdir -p "$WS_DEST" 2>/dev/null
+# mkdir -p ran as root: hand the parent chain to the guest user (same as for
+# extra mounts) so it can create siblings of the mount point.
+_d=$(dirname "$WS_DEST")
+while [ "$_d" != "/" ] && [ "$_d" != "." ]; do
+  [ "$(busybox stat -c %U "$_d" 2>/dev/null)" = "$GUEST" ] && break
+  chown "$GUEST" "$_d" 2>/dev/null || break
+  _d=$(dirname "$_d")
+done
+
+# mounthost <dest> <rw|ro>: mount the hostshare tag — virtiofs when the device
+# is present (and the driver allows it), else virtio-9p.
+mounthost() {
+  if [ "$SHARE_DRIVER" != "9p" ] && busybox mount -t virtiofs -o "$2" hostshare "$1" 2>/dev/null; then
+    echo "[init] $1 mounted via virtiofs ($2)"
+    return 0
+  fi
+  if busybox mount -t 9p -o trans=virtio,version=9p2000.L,"$2" hostshare "$1" 2>/dev/null; then
+    echo "[init] $1 mounted via 9p ($2)"
+    return 0
+  fi
+  return 1
+}
+
+case "$SHARE_MODE" in
+  ro)
+    mounthost "$WS_DEST" ro || echo "[init] WARNING: workspace mount failed"
+    ;;
+  clone)
+    # Mount the host tree read-only at /mnt/host and clone it into the fast
+    # local workspace ext4: the guest edits a private copy, the host tree
+    # (and .git/hooks) are never touched. origin stays /mnt/host so `git fetch`
+    # sees host changes. The clone runs as the guest user — after the UID
+    # remap the guest uid matches the host uid owning the share, so git's
+    # dubious-ownership check passes and the clone needs no recursive chown.
+    # Restarts keep the existing clone (local commits survive). Falls back to
+    # a bind mount when the source is not a git repo or git is missing (add
+    # git via a layer/template for clone mode).
+    mkdir -p /mnt/host
+    if mounthost /mnt/host ro; then
+      if [ -d "$WS_DEST/.git" ]; then
+        echo "[init] $WS_DEST already cloned; keeping existing clone"
+      elif [ -d /mnt/host/.git ] && command -v git >/dev/null 2>&1; then
+        chown "$GUEST" "$WS_DEST" 2>/dev/null
+        if su "$GUEST" -c "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin git clone /mnt/host $WS_DEST" 2>/dev/null; then
+          echo "[init] $WS_DEST = private clone of host repo (shared_mode=clone)"
+        else
+          busybox mount --bind /mnt/host "$WS_DEST" 2>/dev/null
+          echo "[init] clone failed; $WS_DEST bound RO from /mnt/host"
+        fi
+      else
+        busybox mount --bind /mnt/host "$WS_DEST" 2>/dev/null
+        echo "[init] not a git repo (or git missing); $WS_DEST bound RO"
+      fi
+    else
+      echo "[init] WARNING: workspace mount failed"
+    fi
+    ;;
+  *)
+    mounthost "$WS_DEST" rw || echo "[init] WARNING: workspace mount failed (no shared dir configured?)"
+    ;;
+esac
+
+# --- extra workspaces (--mount): microvm.mount=TAG,TARGET,rw|ro ---
+# Each is a 9p share the engine added; mount it at TARGET (best-effort).
+for _a in $(busybox cat /proc/cmdline 2>/dev/null); do
+  case "$_a" in
+    microvm.mount=*)
+      _m=${_a#microvm.mount=}
+      _tag=${_m%%,*}; _r=${_m#*,}
+      _tgt=${_r%%,*}; _mode=${_r##*,}
+      mkdir -p "$_tgt" 2>/dev/null
+      # mkdir -p ran as root: hand the parent chain to the guest user so it can
+      # create siblings (e.g. .local/state next to a .local/share mount). Stop
+      # at the first directory already owned by the guest user.
+      _d=$(dirname "$_tgt")
+      while [ "$_d" != "/" ] && [ "$_d" != "." ]; do
+        [ "$(busybox stat -c %U "$_d" 2>/dev/null)" = "$GUEST" ] && break
+        chown "$GUEST" "$_d" 2>/dev/null || break
+        _d=$(dirname "$_d")
+      done
+      if busybox mount -t 9p -o trans=virtio,version=9p2000.L,"$_mode" "$_tag" "$_tgt" 2>/dev/null; then
+        echo "[init] $_tgt mounted ($_mode 9p, $_tag)"
+      else
+        echo "[init] WARNING: extra mount $_tag -> $_tgt failed"
+      fi
+      ;;
+  esac
+done
+
+# --- shared package-download cache (RW 9p, optional) ---
+# Host ~/.cache/microvm/pkg-cache shared in so `mise install` (MISE_CACHE_DIR)
+# downloads each toolchain once across all VMs. Best-effort: a local fallback
+# dir is used when the share is absent.
+mkdir -p /var/cache/microvm
+if busybox mount -t 9p -o trans=virtio,version=9p2000.L,rw hostpkgcache /var/cache/microvm 2>/dev/null; then
+  echo "[init] /var/cache/microvm mounted RW (9p pkg cache)"
+fi
+
+# --- layer build mode (microvm.build=1) --------------------------------------
+# Ephemeral builder VM for `microvm layer build`: run the generated build script
+# (packages / mise / run) against the parent layer, then power off. The disk
+# overlay IS the new layer artifact. Skips sshd/getty/VPN/GUI — nothing here is
+# for interactive use. The exit code is reported on the serial console for the
+# host to pick up.
+BUILD_MODE=0
+for _a in $(busybox cat /proc/cmdline 2>/dev/null); do
+  case "$_a" in microvm.build=1) BUILD_MODE=1 ;; esac
+done
+if [ "$BUILD_MODE" = "1" ]; then
+  mkdir -p /layerbuild
+  busybox mount -t 9p -o trans=virtio,version=9p2000.L,ro hostlayerbuild /layerbuild 2>/dev/null
+  RC=0
+  if [ -f /layerbuild/build.sh ]; then
+    echo "[build] running layer build script"
+    export MISE_DATA_DIR=/opt/mise MISE_CONFIG_DIR=/etc/mise MISE_CACHE_DIR=/var/cache/microvm/mise
+    export PATH="/opt/mise/shims:$PATH"
+    sh /layerbuild/build.sh || RC=$?
+  else
+    echo "[build] ERROR: no /layerbuild/build.sh provided"; RC=1
+  fi
+  echo "MICROVM_BUILD_EXIT=$RC"
+  busybox sync
+  busybox fstrim / 2>/dev/null || true
+  busybox mount -o remount,ro / 2>/dev/null || true
+  busybox poweroff -f
+fi
+
+# --- VPN credentials share (hostvpn, RO 9p; engine stages them when --wg-conf
+# or --ts-authkey is given). microvm-net-start (below) mounts it and connects.
+# Never baked into images/layers.
+mkdir -p /run/microvm-vpn
+busybox mount -t 9p -o trans=virtio,version=9p2000.L,ro hostvpn /run/microvm-vpn 2>/dev/null
+
+# --- template files (hostfiles, RO 9p; engine stages auth/keyring/inline
+# files into stateDir/files with a manifest: staged|guest|mode).
+# Every entry is (re)copied at every Start, so host-side edits take
+# effect on restart and guests can freely write to their copy.
+mkdir -p /run/microvm-files
+if busybox mount -t 9p -o trans=virtio,version=9p2000.L,ro hostfiles /run/microvm-files 2>/dev/null && [ -f /run/microvm-files/manifest ]; then
+  while IFS='|' read -r _src _dst _mode; do
+    [ -n "$_dst" ] || continue
+    mkdir -p "$(dirname "$_dst")" 2>/dev/null
+    # Always remove first: a previous 0444 copy cannot be overwritten by cp.
+    rm -f "$_dst" 2>/dev/null || true
+    cp "/run/microvm-files/$_src" "$_dst" 2>/dev/null || continue
+    chmod "$_mode" "$_dst" 2>/dev/null || true
+    chown "$GUEST" "$_dst" 2>/dev/null || true
+    # Hand the parent chain to the guest user so it can create siblings
+    # (stop at the first dir already owned by the guest, never chown
+    # into a mount).
+    _d=$(dirname "$_dst")
+    while [ "$_d" != "/" ] && [ "$_d" != "." ]; do
+      [ "$(busybox stat -c %U "$_d" 2>/dev/null)" = "$GUEST" ] && break
+      chown "$GUEST" "$_d" 2>/dev/null || break
+      _d=$(dirname "$_d")
+    done
+    echo "[init] staged $_dst"
+  done < /run/microvm-files/manifest
 fi
 
 # --- runtime ssh key bootstrap (RO 9p, optional) ---
@@ -77,12 +273,22 @@ if [ -n "$GUEST" ] && [ -d "/home/$GUEST" ]; then
   GUEST_UID=$(id -u "$GUEST" 2>/dev/null)
   GUEST_GID=$(id -g "$GUEST" 2>/dev/null)
   if [ -n "$GUEST_UID" ]; then
-    chown -R "$GUEST_UID:$GUEST_GID" "/home/$GUEST" 2>/dev/null
+    # Recursive chown only when ownership actually differs: on a qcow2 overlay
+    # every chowned inode is a COW write, so skipping the no-op case keeps boot
+    # fast and the overlay small. (.ssh is re-owned explicitly below since the
+    # key bootstrap writes authorized_keys as root each boot.)
+    CUR_OWNER=$(busybox stat -c '%u:%g' "/home/$GUEST" 2>/dev/null || true)
+    if [ "$CUR_OWNER" != "$GUEST_UID:$GUEST_GID" ]; then
+      chown -R "$GUEST_UID:$GUEST_GID" "/home/$GUEST" 2>/dev/null
+    fi
     chmod 755 "/home/$GUEST" 2>/dev/null
     if [ -d "/home/$GUEST/.ssh" ]; then
-      chmod 700 "/home/$GUEST/.ssh" 2>/dev/null
-      [ -f "/home/$GUEST/.ssh/authorized_keys" ] && \
+      chown "$GUEST_UID:$GUEST_GID" "/home/$GUEST/.ssh" 2>/dev/null || true
+      if [ -f "/home/$GUEST/.ssh/authorized_keys" ]; then
+        chown "$GUEST_UID:$GUEST_GID" "/home/$GUEST/.ssh/authorized_keys" 2>/dev/null || true
         chmod 600 "/home/$GUEST/.ssh/authorized_keys" 2>/dev/null
+      fi
+      chmod 700 "/home/$GUEST/.ssh" 2>/dev/null
     fi
   fi
 fi
@@ -107,6 +313,13 @@ fi
 if [ -x /usr/sbin/sshd ]; then
   if /usr/sbin/sshd 2>/tmp/sshd-err.log; then
     echo "[init] sshd started (user: $GUEST)"
+    # Protect sshd from the OOM killer: when an agent exhausts the guest's
+    # RAM (no swap), the kernel otherwise thrashes reclaim and sshd stops
+    # answering even the banner, making the VM undiagnosable. Killing the
+    # agent instead of sshd keeps the door open.
+    for _p in $(busybox pidof sshd 2>/dev/null); do
+      echo -500 >/proc/$_p/oom_score_adj 2>/dev/null || true
+    done
   else
     echo "[init] WARNING: sshd failed to start:"
     sed 's/^/[init] sshd: /' /tmp/sshd-err.log 2>/dev/null

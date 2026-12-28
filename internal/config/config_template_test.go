@@ -1,0 +1,466 @@
+package config
+
+import (
+	"os"
+	"strings"
+
+	"gopkg.in/yaml.v3"
+	"path/filepath"
+	"testing"
+)
+
+func writeConfig(t *testing.T, name, content string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), name)
+	if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func loadLoaded(t *testing.T, global string) *Loaded {
+	t.Helper()
+	f, err := loadFile(global)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &Loaded{Global: f}
+}
+
+func TestMergeTemplatePreset(t *testing.T) {
+	global := writeConfig(t, "config.yaml", `
+templates:
+  devbox:
+    from: debian
+    mise: [opencode, agy]
+    command: tmux
+    mem: 4G
+vms:
+  work:
+    template: devbox
+    shared: ~/work
+`)
+	vm, err := loadLoaded(t, global).Merge("work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vm.Base != "debian" || vm.Template != "devbox" || vm.Command != "tmux" {
+		t.Fatalf("vm = base %q template %q command %q", vm.Base, vm.Template, vm.Command)
+	}
+	if vm.Mem != 4*1024*1024*1024 {
+		t.Fatalf("mem = %d, want 4G", vm.Mem)
+	}
+	if len(vm.BuildSteps) != 1 || vm.BuildSteps[0].Spec.Mise["opencode"] != "latest" || vm.BuildSteps[0].Spec.Mise["agy"] != "latest" {
+		t.Fatalf("build steps = %+v", vm.BuildSteps)
+	}
+}
+
+func TestMergeDefaultTemplateFallback(t *testing.T) {
+	global := writeConfig(t, "config.yaml", `
+templates:
+  default:
+    base: ubuntu
+    command: bash
+vms:
+  plain: {}
+`)
+	vm, err := loadLoaded(t, global).Merge("plain")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vm.Base != "ubuntu" || vm.Template != "default" || vm.Command != "bash" {
+		t.Fatalf("vm = base %q template %q command %q", vm.Base, vm.Template, vm.Command)
+	}
+}
+
+func TestMergeUnknownTemplateError(t *testing.T) {
+	global := writeConfig(t, "config.yaml", `
+vms:
+  bad:
+    template: nope
+`)
+	if _, err := loadLoaded(t, global).Merge("bad"); err == nil {
+		t.Fatal("expected error for unknown template preset")
+	}
+}
+
+func TestMergeVMBaseOverridesTemplate(t *testing.T) {
+	global := writeConfig(t, "config.yaml", `
+templates:
+  devbox:
+    base: debian
+    command: tmux
+vms:
+  work:
+    template: devbox
+    base: alpine
+`)
+	vm, err := loadLoaded(t, global).Merge("work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vm.Base != "alpine" || vm.Command != "tmux" {
+		t.Fatalf("vm = base %q command %q", vm.Base, vm.Command)
+	}
+}
+
+func TestFlatConfigAndGlobalProjectSteps(t *testing.T) {
+	global := writeConfig(t, "config.yaml", `
+use: [opencode, agy]
+packages: [ripgrep]
+`)
+	project := writeConfig(t, "microvm.yaml", `
+packages: [build-essential]
+mise: [node@22]
+forwards:
+  - 3000:3000
+`)
+	loaded := loadLoaded(t, global)
+	pf, err := loadFile(project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loaded.Project = pf
+	vm, err := loaded.Merge("proj")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The global `use: [opencode, agy]` names templates explicitly, so
+	// the `default` fallback must NOT be stacked on top of it (that would
+	// install opencode/agy twice).
+	if len(vm.BuildSteps) != 2 {
+		t.Fatalf("build steps = %d, want 2 (global + project)", len(vm.BuildSteps))
+	}
+	if vm.BuildSteps[0].Name != "global" || vm.BuildSteps[1].Name != "proj" {
+		t.Fatalf("step names = %q, %q", vm.BuildSteps[0].Name, vm.BuildSteps[1].Name)
+	}
+	if vm.BuildSteps[0].Spec.Mise["opencode"] != "latest" {
+		t.Fatalf("global step mise = %+v", vm.BuildSteps[0].Spec.Mise)
+	}
+	if vm.BuildSteps[1].Spec.Mise["node"] != "22" {
+		t.Fatalf("project step mise = %+v", vm.BuildSteps[1].Spec.Mise)
+	}
+	if len(vm.Forwards) != 1 || vm.Forwards[0].Host != 3000 {
+		t.Fatalf("forwards = %+v", vm.Forwards)
+	}
+}
+
+func TestUseResetClearsGlobalUse(t *testing.T) {
+	global := writeConfig(t, "config.yaml", `
+use: [opencode, agy]
+vms:
+  bare:
+    use: []
+`)
+	vm, err := loadLoaded(t, global).Merge("bare")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(vm.BuildSteps) != 0 {
+		t.Fatalf("build steps = %+v, want none after use: []", vm.BuildSteps)
+	}
+}
+
+func TestUseResetClearsProjectDefaultsUse(t *testing.T) {
+	global := writeConfig(t, "config.yaml", "use: [opencode]\n")
+	project := writeConfig(t, "microvm.yaml", "use: [git]\nvms:\n  bare:\n    use: []\n")
+	loaded := loadLoaded(t, global)
+	pf, err := loadFile(project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loaded.Project = pf
+	vm, err := loaded.Merge("bare")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, st := range vm.BuildSteps {
+		if len(st.Spec.Mise) != 0 {
+			t.Fatalf("use: [] did not clear inherited uses: step %s = %+v", st.Name, st.Spec)
+		}
+	}
+}
+
+func TestBuiltinTemplatesAvailable(t *testing.T) {
+	l := &Loaded{}
+	for _, name := range []string{"default", "dev", "dev-essentials", "git", "opencode", "agy"} {
+		if _, ok := l.FindTemplate(name); !ok {
+			t.Fatalf("builtin template %q not found", name)
+		}
+	}
+	// User template overrides builtin.
+	global := writeConfig(t, "config.yaml", "templates:\n  opencode:\n    command: custom\n")
+	l.Global = mustLoad(t, global)
+	t2, ok := l.FindTemplate("opencode")
+	if !ok || t2.Command == nil || *t2.Command != "custom" {
+		t.Fatalf("user override not honored: %+v %v", t2, ok)
+	}
+}
+
+func mustLoad(t *testing.T, path string) *File {
+	t.Helper()
+	f, err := loadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+func TestMiseFormsParseIdentically(t *testing.T) {
+	for _, y := range []string{
+		"mise: [node@22, opencode]\n",
+		"mise: { node: \"22\", opencode: latest }\n",
+		"mise: { use: [node@22, opencode] }\n",
+	} {
+		var s Spec
+		if err := yaml.Unmarshal([]byte(y), &s); err != nil {
+			t.Fatalf("%q: %v", y, err)
+		}
+		if s.Mise.Tools["node"] != "22" || s.Mise.Tools["opencode"] != "latest" {
+			t.Fatalf("%q -> %+v", y, s.Mise.Tools)
+		}
+	}
+}
+
+func TestMiseUsePlusMapEntries(t *testing.T) {
+	var s Spec
+	if err := yaml.Unmarshal([]byte("mise: {use: [opencode], python: \"3.12\"}\n"), &s); err != nil {
+		t.Fatal(err)
+	}
+	if s.Mise.Tools["opencode"] != "latest" || s.Mise.Tools["python"] != "3.12" {
+		t.Fatalf("mixed mise map = %+v, want opencode=latest + python=3.12", s.Mise.Tools)
+	}
+}
+
+func TestMountParsing(t *testing.T) {
+	cases := []struct {
+		in   string
+		host string
+		to   string
+		mode string
+		opt  bool
+	}{
+		{"~/.config/opencode:ro?", "~/.config/opencode", "~/.config/opencode", "ro", true},
+		{"~/data:/data:ro", "~/data", "/data", "ro", false},
+		{"~/x", "~/x", "~/x", "", false},
+		{"/a/b:copy", "/a/b", "", "copy", false},
+	}
+	for _, c := range cases {
+		m, err := ParseMountString(c.in)
+		if err != nil {
+			t.Fatalf("%q: %v", c.in, err)
+		}
+		if m.Host != c.host || m.To != c.to || m.Mode != c.mode || m.Optional != c.opt {
+			t.Fatalf("%q -> %+v, want host=%q to=%q mode=%q opt=%v", c.in, m, c.host, c.to, c.mode, c.opt)
+		}
+	}
+	if _, err := ParseMountString("~/.x:foo"); err == nil {
+		t.Fatal("expected error for bad mode segment")
+	}
+}
+
+func TestLegacyLayersStillWork(t *testing.T) {
+	// `layers:` entries still convert into templates.
+	global := writeConfig(t, "config.yaml", `
+layers:
+  e2elayer:
+    from: debian
+    run: echo layer-marker > /layer-marker
+vms:
+  e2e:
+    from: e2elayer
+`)
+	vm, err := loadLoaded(t, global).Merge("e2e")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vm.Base != "debian" || len(vm.BuildSteps) != 2 || vm.BuildSteps[0].Name != "e2elayer" || vm.BuildSteps[1].Name != "default" {
+		t.Fatalf("vm base=%q steps=%+v", vm.Base, vm.BuildSteps)
+	}
+}
+
+func TestTemplateDebianIsRootfsAlias(t *testing.T) {
+	// `template: debian` (an OS base name, not a defined template) is a
+	// legacy alias for `from: debian` — it must not error.
+	global := writeConfig(t, "config.yaml", `
+defaults:
+  template: debian
+`)
+	vm, err := loadLoaded(t, global).Merge("x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vm.Base != "debian" {
+		t.Fatalf("base = %q, want debian", vm.Base)
+	}
+}
+
+func TestMountMapFormHomeTargetAndROAlias(t *testing.T) {
+	var s Spec
+	if err := yaml.Unmarshal([]byte(`
+mounts:
+  - host: ~/.local/share/opencode/auth.json
+    mode: copy
+  - host: ~/.config/git
+    ro: true
+  - host: ~/data
+    ro: false
+`), &s); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.Mounts) != 3 {
+		t.Fatalf("mounts = %+v", s.Mounts)
+	}
+	if s.Mounts[0].To != "~/.local/share/opencode/auth.json" || s.Mounts[0].Mode != "copy" {
+		t.Fatalf("map home mount = %+v", s.Mounts[0])
+	}
+	if s.Mounts[1].Mode != "ro" {
+		t.Fatalf("ro: true = %+v", s.Mounts[1])
+	}
+	if s.Mounts[2].Mode != "rw" {
+		t.Fatalf("ro: false = %+v", s.Mounts[2])
+	}
+	// Guest expansion must use the guest user, never the host home.
+	if got := expandGuestTarget(s.Mounts[0].To, "guest"); got != "/home/guest/.local/share/opencode/auth.json" {
+		t.Fatalf("guest target = %q", got)
+	}
+}
+
+func TestCommonSourcePolicy(t *testing.T) {
+	global := writeConfig(t, "config.yaml", `
+vms:
+  localvm:
+    source: local
+    kernel:
+      source: download
+  legacy:
+    image_source: download
+`)
+	l := loadLoaded(t, global)
+	vm, err := l.Merge("localvm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vm.ImageSource != "local" || vm.Kernel.Source != "local" {
+		t.Fatalf("source: local -> image=%q kernel=%q, want local/local (common policy wins)", vm.ImageSource, vm.Kernel.Source)
+	}
+	vm, err = l.Merge("legacy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vm.ImageSource != "download" || vm.Kernel.Source != "" {
+		t.Fatalf("legacy image_source -> image=%q kernel=%q", vm.ImageSource, vm.Kernel.Source)
+	}
+}
+
+func TestArtifactsURLDecoded(t *testing.T) {
+	global := writeConfig(t, "config.yaml", `
+artifacts_url: https://example.invalid/releases/download
+vms:
+  x: {}
+`)
+	l := loadLoaded(t, global)
+	if got := l.ArtifactsURL(); got != "https://example.invalid/releases/download" {
+		t.Fatalf("ArtifactsURL() = %q", got)
+	}
+	project := writeConfig(t, "microvm.yaml", `
+artifacts_url: https://project.invalid/releases/download
+`)
+	pf, err := loadFile(project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.Project = pf
+	if got := l.ArtifactsURL(); got != "https://project.invalid/releases/download" {
+		t.Fatalf("project ArtifactsURL() = %q, want project override", got)
+	}
+}
+
+func TestUseTemplatePropagatesRuntimeFields(t *testing.T) {
+	global := writeConfig(t, "config.yaml", `
+templates:
+  corp:
+    from: debian
+    vpn: openconnect
+    forwards:
+      - 51820:51820/udp
+    disk: 30G
+    ssh:
+      user: bob
+    machine: q35
+    memory_mode: virtio-mem
+    gui: true
+    window_color: red
+vms:
+  work:
+    use: [corp]
+`)
+	vm, err := loadLoaded(t, global).Merge("work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vm.VPN != "openconnect" {
+		t.Fatalf("VPN = %q, want openconnect", vm.VPN)
+	}
+	if len(vm.Forwards) != 1 || vm.Forwards[0].Host != 51820 {
+		t.Fatalf("forwards = %+v", vm.Forwards)
+	}
+	if vm.Disk != 30*1024*1024*1024 {
+		t.Fatalf("Disk = %d, want 30G", vm.Disk)
+	}
+	if vm.SSH.User != "bob" {
+		t.Fatalf("SSH.User = %q, want bob", vm.SSH.User)
+	}
+	if vm.Machine != "q35" || vm.MemMode != "virtio-mem" {
+		t.Fatalf("machine/memmode = %q/%q", vm.Machine, vm.MemMode)
+	}
+	if !vm.GUI || vm.WindowColor == "" {
+		t.Fatalf("GUI/WindowColor = %v/%q", vm.GUI, vm.WindowColor)
+	}
+}
+
+func TestDefaultSuppressedByVMUse(t *testing.T) {
+	global := writeConfig(t, "config.yaml", `
+vms:
+  work:
+    use: [git]
+`)
+	vm, err := loadLoaded(t, global).Merge("work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vm.Template == "default" {
+		t.Fatalf("default fallback applied despite explicit use: %+v", vm.BuildSteps)
+	}
+	if vm.Command != "" {
+		t.Fatalf("Command = %q, want empty (default preset's tmux must not win)", vm.Command)
+	}
+}
+
+func TestFlatDecodeErrorPropagates(t *testing.T) {
+	p := writeConfig(t, "microvm.yaml", "cpus: notanumber\n")
+	if _, err := loadFile(p); err == nil {
+		t.Fatal("expected error for mistyped flat cpus, got none")
+	}
+}
+
+func TestUnknownMountKeyWarned(t *testing.T) {
+	p := writeConfig(t, "microvm.yaml", `
+mounts:
+  - host: ~/x
+    target: ~/x
+`)
+	f, err := loadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, w := range f.Warnings {
+		if strings.Contains(w, "mounts.target") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("warnings = %v, want mounts.target warning", f.Warnings)
+	}
+}

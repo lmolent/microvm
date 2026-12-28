@@ -15,6 +15,15 @@ type Share struct {
 	Tag      string // mount_tag the guest expects (hostshare/hostbootstrap)
 }
 
+// VirtioFS describes a vhost-user-fs (virtiofs) share served by a virtiofsd
+// daemon the engine started separately. QEMU connects to the daemon's
+// vhost-user socket; the guest mounts the advertised tag. Requires a shared
+// memory backend (share=on), which BuildArgs adds automatically.
+type VirtioFS struct {
+	Socket string // vhost-user unix socket virtiofsd listens on
+	Tag    string // mount tag the guest expects (hostshare)
+}
+
 // PortForward is a host:guest port mapping (qemu's own type, independent of
 // the config layer).
 type PortForward struct {
@@ -34,19 +43,33 @@ type Launch struct {
 	Mem          int64  // starting guest RAM (bytes)
 	MaxMem       int64  // memory backend size / virtio-mem total (bytes)
 	MemMode      string // balloon | virtio-mem
-	Disk         string // rootfs ext4 image
+	Disk         string // rootfs qcow2 (per-VM overlay) or base image for ephemeral
+	Snapshot     bool   // ephemeral: write to a temp file instead of Disk (discard on stop)
 	Forwards     []PortForward
 	Shares       []Share
-	SerialLog    string // log file for the serial console ("" = none)
-	SerialSock   string // unix socket path for attaching ("" = none)
+	VirtioFS     *VirtioFS // vhost-user-fs workspace share (nil = 9p only)
+	SerialLog    string    // log file for the serial console ("" = none)
+	SerialSock   string    // unix socket path for attaching ("" = none)
 	QMPPath      string
 	PidFile      string // qemu writes its pid here (-pidfile)
 	ConsoleStdio bool   // foreground mode: serial on stdio
 	NoReboot     bool
+	NoDaemonize  bool // run in the foreground (wait for exit) instead of -daemonize — used by the layer builder
 	GPU          bool // gui profile: virtio-gpu (3D via host virglrenderer)
 	Audio        bool // gui profile: Intel HDA sound card -> host audio
 	AudioCapture bool // gui profile: microphone capture (hda-duplex); false = playback only (hda-output)
 	VsockCID     int  // gui profile: vsock guest CID (0 = no vsock device)
+}
+
+// qprop escapes a value embedded in a comma-separated QEMU property
+// list: a literal `,` or `=` in a path would otherwise be parsed as
+// a new property (injection), and `'`/`\` must be escaped too.
+func qprop(v string) string {
+	if !strings.ContainsAny(v, ",='\\") {
+		return v
+	}
+	r := strings.NewReplacer("\\", "\\\\", ",", "\\,", "=", "\\=", "'", "\\'")
+	return r.Replace(v)
 }
 
 // sizeArg formats a byte count using an explicit unit suffix. QEMU's machine
@@ -90,10 +113,12 @@ func BuildArgs(l Launch) ([]string, error) {
 	// Memory model:
 	//  - balloon mode (default): guest boots with exactly l.Mem from a memfd
 	//    backend sized to match (QEMU requires the machine backend == -m).
-	//    virtio-balloon + free-page reporting steer memory pressure via QMP.
+	//    virtio-balloon + free-page reporting: the guest sees the full mem
+	//    (no OOM cap) and returns idle pages to the host automatically.
 	//  - virtio-mem mode: fixed 256M main RAM plus a virtio-mem device backed
-	//    by up to l.MaxMem; the guest sees ~l.Mem at boot (main + requested)
-	//    and can grow/shrink towards l.MaxMem from inside the guest.
+	//    by up to l.MaxMem; the guest sees ~l.Mem at boot (main + requested).
+	//    The requested-size is a host-side QOM property: the guest cannot
+	//    grow into max_mem on its own — resize via QMP (microvm mem).
 	const baseRAM = int64(256 * 1024 * 1024)
 	if l.MaxMem > 0 && l.Mem > l.MaxMem {
 		return nil, fmt.Errorf("mem (%d) greater than max_mem (%d)", l.Mem, l.MaxMem)
@@ -127,10 +152,16 @@ func BuildArgs(l Launch) ([]string, error) {
 		// reserved up front via maxmem.
 		mSize += ",maxmem=" + sizeArg(mainRAM+vmemTotal)
 	}
+	// vhost-user-fs requires the guest memory to be shareable with the
+	// virtiofsd process (memfd + share=on); without it QEMU refuses the device.
+	shareOn := ""
+	if l.VirtioFS != nil {
+		shareOn = ",share=on"
+	}
 	args = append(args,
 		"-smp", strconv.Itoa(max(1, l.CPUs)),
 		"-m", mSize,
-		"-object", fmt.Sprintf("memory-backend-memfd,id=mem0,size=%s", sizeArg(mainRAM)),
+		"-object", fmt.Sprintf("memory-backend-memfd,id=mem0,size=%s%s", sizeArg(mainRAM), shareOn),
 	)
 	args = append(args, "-kernel", l.Kernel)
 	if l.Append != "" {
@@ -138,10 +169,16 @@ func BuildArgs(l Launch) ([]string, error) {
 	}
 	args = append(args, "-no-reboot")
 
-	// root disk
+	// root disk: a qcow2 image — the per-VM overlay backed by the shared
+	// immutable base, or the base itself for ephemeral runs. discard=unmap +
+	// detect-zeroes=unmap let guest TRIMs punch holes back into the host file
+	// (elastic disk); the base stays read-only so many VMs share it safely.
 	args = append(args,
-		"-drive", fmt.Sprintf("file=%s,if=none,id=rootfs,format=raw,cache=none,aio=threads", l.Disk),
+		"-drive", fmt.Sprintf("file=%s,if=none,id=rootfs,format=qcow2,cache=none,aio=threads,discard=unmap,detect-zeroes=unmap", qprop(l.Disk)),
 		"-device", dev("virtio-blk-device", "virtio-blk-pci")+",drive=rootfs")
+	if l.Snapshot {
+		args = append(args, "-snapshot")
+	}
 
 	// network (user-mode NAT + host forwards)
 	nd := "user,id=net0"
@@ -158,8 +195,18 @@ func BuildArgs(l Launch) ([]string, error) {
 	for i, s := range l.Shares {
 		id := fmt.Sprintf("fs%d", i)
 		args = append(args,
-			"-fsdev", fmt.Sprintf("local,id=%s,path=%s,security_model=none", id, s.HostPath),
+			"-fsdev", fmt.Sprintf("local,id=%s,path=%s,security_model=none", id, qprop(s.HostPath)),
 			"-device", dev("virtio-9p-device", "virtio-9p-pci")+fmt.Sprintf(",fsdev=%s,mount_tag=%s", id, s.Tag))
+	}
+
+	// virtiofs (vhost-user-fs): QEMU connects to the virtiofsd daemon's socket.
+	// The device follows the machine's bus: vhost-user-fs-pci on q35,
+	// vhost-user-fs-device (virtio-mmio) on the microvm machine.
+	if l.VirtioFS != nil {
+		args = append(args,
+			"-chardev", "socket,id=char_vfs0,path="+qprop(l.VirtioFS.Socket),
+			"-device", dev("vhost-user-fs-device", "vhost-user-fs-pci")+
+				",chardev=char_vfs0,tag="+l.VirtioFS.Tag+",queue-size=1024")
 	}
 
 	// memory devices
@@ -169,9 +216,9 @@ func BuildArgs(l Launch) ([]string, error) {
 		// auto-assignment picks 0 on the microvm machine (region would
 		// overlap main RAM and the guest driver refuses to probe).
 		args = append(args,
-			"-object", fmt.Sprintf("memory-backend-memfd,id=vmem,size=%s", sizeArg(vmemTotal)),
+			"-object", fmt.Sprintf("memory-backend-memfd,id=vmem,size=%s%s", sizeArg(vmemTotal), shareOn),
 			"-device", dev("virtio-mem", "virtio-mem-pci")+fmt.Sprintf(
-				",memdev=vmem,requested-size=%s,memaddr=4294967296", sizeArg(vmemRequested)),
+				",id=vmem0,memdev=vmem,requested-size=%s,memaddr=4294967296", sizeArg(vmemRequested)),
 		)
 	default: // balloon
 		args = append(args, "-device", dev("virtio-balloon-device", "virtio-balloon-pci")+",free-page-reporting=on")
@@ -220,9 +267,9 @@ func BuildArgs(l Launch) ([]string, error) {
 	case l.ConsoleStdio:
 		args = append(args, "-serial", "mon:stdio")
 	case l.SerialSock != "":
-		cds := []string{"socket", "id=ser0", "path=" + l.SerialSock, "server=on", "wait=off"}
+		cds := []string{"socket", "id=ser0", "path=" + qprop(l.SerialSock), "server=on", "wait=off"}
 		if l.SerialLog != "" {
-			cds = append(cds, "logfile="+l.SerialLog, "logappend=on")
+			cds = append(cds, "logfile="+qprop(l.SerialLog), "logappend=on")
 		}
 		args = append(args, "-chardev", strings.Join(cds, ","), "-serial", "chardev:ser0")
 	case l.SerialLog != "":
@@ -232,7 +279,7 @@ func BuildArgs(l Launch) ([]string, error) {
 	}
 
 	if l.QMPPath != "" {
-		args = append(args, "-qmp", "unix:"+l.QMPPath+",server=on,wait=off")
+		args = append(args, "-qmp", "unix:"+qprop(l.QMPPath)+",server=on,wait=off")
 	}
 	if l.PidFile != "" {
 		args = append(args, "-pidfile", l.PidFile)
@@ -244,7 +291,10 @@ func BuildArgs(l Launch) ([]string, error) {
 	if l.GPU {
 		display = "egl-headless,gl=on"
 	}
-	args = append(args, "-vga", "none", "-display", display, "-daemonize")
+	args = append(args, "-vga", "none", "-display", display)
+	if !l.NoDaemonize {
+		args = append(args, "-daemonize")
+	}
 	return args, nil
 }
 

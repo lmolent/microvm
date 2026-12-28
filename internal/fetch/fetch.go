@@ -1,0 +1,96 @@
+// Package fetch downloads files with optional SHA-256 verification, used for
+// prebuilt artifacts (kernels, base images) served next to a .sha256 sidecar.
+package fetch
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+// client bounds download time so a hung mirror cannot block a VM start.
+var client = &http.Client{Timeout: 10 * time.Minute}
+
+// ErrChecksum marks a download that failed SHA-256 verification. Callers treat
+// it as fatal (a corrupted or tampered artifact must not silently fall back).
+var ErrChecksum = errors.New("checksum mismatch")
+
+// Get downloads url into path atomically (temp file + rename). When a sidecar
+// checksum <url>.sha256 exists, the downloaded bytes are verified against it
+// (sha256sum format "<hash>  <filename>" or a bare hash); a missing sidecar
+// (HTTP 404) is not an error — the artifact simply ships without a checksum.
+func Get(url, path string, logf func(string, ...any)) error {
+	if logf != nil {
+		logf("downloading %s", url)
+	}
+	resp, err := client.Get(url) //nolint:gosec
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return fmt.Errorf("%s: HTTP %d", url, resp.StatusCode)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	h := sha256.New()
+	if _, err := io.Copy(io.MultiWriter(tmp, h), resp.Body); err != nil {
+		tmp.Close()
+		os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	if err := verify(url, tmpName, h.Sum(nil)); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	return os.Rename(tmpName, path)
+}
+
+// verify checks the downloaded file against the optional <url>.sha256 sidecar.
+// Only HTTP 404 means "no sidecar shipped" and is OK. Any other failure —
+// transport error, 5xx, unreadable body — must fail closed: accepting an
+// unverified artifact whenever the sidecar fetch is flaky defeats the
+// checksum entirely.
+func verify(url, path string, sum []byte) error {
+	sresp, err := client.Get(url + ".sha256") //nolint:gosec
+	if err != nil {
+		return fmt.Errorf("fetching checksum for %s: %w", url, err)
+	}
+	defer sresp.Body.Close()
+	if sresp.StatusCode == http.StatusNotFound {
+		return nil
+	}
+	if sresp.StatusCode != 200 {
+		return fmt.Errorf("%s.sha256: HTTP %d", url, sresp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(sresp.Body, 4096))
+	if err != nil {
+		return fmt.Errorf("reading checksum for %s: %w", url, err)
+	}
+	want := strings.ToLower(strings.TrimSpace(string(data)))
+	if i := strings.IndexAny(want, " \t"); i > 0 {
+		want = want[:i] // sha256sum format: "<hash>  <filename>"
+	}
+	got := hex.EncodeToString(sum)
+	if want != got {
+		return fmt.Errorf("%w: %s (want %s, got %s)", ErrChecksum, url, want, got)
+	}
+	return nil
+}
