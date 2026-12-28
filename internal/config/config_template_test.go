@@ -519,8 +519,8 @@ func TestLoadStripsHostFacingProjectFields(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := loaded.ArtifactsURL(); got != "" {
-		t.Errorf("ArtifactsURL() = %q, want empty (project artifacts_url stripped)", got)
+	if got := loaded.ArtifactsURL(); got != DefaultArtifactsURL {
+		t.Errorf("ArtifactsURL() = %q, want default (project artifacts_url stripped, no global set)", got)
 	}
 	vm, err := loaded.Merge("devbox")
 	if err != nil {

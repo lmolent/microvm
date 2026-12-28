@@ -156,3 +156,24 @@ func TestLoadFileRejectsFlatAndDefaultsTogether(t *testing.T) {
 		t.Fatalf("error = %q, want it to mention defaults:", err)
 	}
 }
+
+func TestArtifactsURLDefaults(t *testing.T) {
+	home := isolateHome(t)
+	// No config at all: default applies.
+	l, err := Load(filepath.Join(home, "empty"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := l.ArtifactsURL(); got != DefaultArtifactsURL {
+		t.Fatalf("ArtifactsURL() = %q, want default %q", got, DefaultArtifactsURL)
+	}
+	// Global override wins.
+	writeFileAt(t, filepath.Join(home, ".config", "microvm", "config.yaml"), "artifacts_url: https://example.invalid/releases/download\n")
+	l, err = Load(filepath.Join(home, "empty"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := l.ArtifactsURL(); got != "https://example.invalid/releases/download" {
+		t.Fatalf("ArtifactsURL() = %q, want global override", got)
+	}
+}

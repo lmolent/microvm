@@ -1165,16 +1165,22 @@ func (l *Loaded) VMNames() []string {
 	return out
 }
 
-// ArtifactsURL returns the configured prebuilt-artifacts base URL (project
-// config overrides the global one; "" = none configured).
+// DefaultArtifactsURL is where prebuilt kernels and base images are
+// downloaded when no config sets artifacts_url. It is this repository's
+// GitHub Releases; a global config artifacts_url overrides it, and
+// `source: local` opts out of downloads entirely.
+const DefaultArtifactsURL = "https://github.com/lmolent/microvm/releases/download"
+
+// ArtifactsURL returns the prebuilt-artifacts base URL: the global
+// config's artifacts_url when set, otherwise the built-in default.
 func (l *Loaded) ArtifactsURL() string {
 	if l.Project != nil && l.Project.ArtifactsURL != "" {
 		return l.Project.ArtifactsURL
 	}
-	if l.Global != nil {
+	if l.Global != nil && l.Global.ArtifactsURL != "" {
 		return l.Global.ArtifactsURL
 	}
-	return ""
+	return DefaultArtifactsURL
 }
 
 // findTemplate returns the named preset (project config wins over global,
