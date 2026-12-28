@@ -8,7 +8,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -21,6 +20,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 	"golang.org/x/term"
 	"gopkg.in/yaml.v3"
 
@@ -61,32 +62,22 @@ func main() {
 	// leaves an orphaned VM or a terminal in raw mode.
 	signalCtx, signalStop = signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer signalStop()
-	if len(os.Args) < 2 {
-		usageTo(os.Stderr)
-		os.Exit(2)
+	// -v/--version as the first argument prints the version (Cobra's
+	// built-in --version flag prints a different format, so handle it
+	// here and keep an explicit `version` subcommand).
+	if len(os.Args) > 1 && (os.Args[1] == "--version" || os.Args[1] == "-v") {
+		fmt.Println("microvm", version)
+		return
 	}
-	argv, err := extractGlobalFlags(os.Args[1:])
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "microvm: %v\n", err)
-		os.Exit(2)
-	}
-	if len(argv) == 0 {
-		usageTo(os.Stderr)
-		os.Exit(2)
-	}
-	cmd, args := argv[0], argv[1:]
-	if cmd == "help" {
-		err = cmdHelp(args)
-	} else {
-		err = dispatch(cmd, args)
-	}
-	if err != nil {
+	if err := newRootCmd().Execute(); err != nil {
 		switch {
-		case errors.Is(err, errHelpRequested):
-			os.Exit(0) // help already printed to stdout
-		case errors.Is(err, errFlagParse):
-			os.Exit(2) // flag package already printed the error and usage
 		case errors.Is(err, errBadUsage):
+			fmt.Fprintln(os.Stderr, "microvm:", err)
+			os.Exit(2)
+		case errors.Is(err, errFlagParse):
+			fmt.Fprintln(os.Stderr, "microvm:", err)
+			os.Exit(2)
+		case strings.Contains(err.Error(), "unknown command"):
 			fmt.Fprintln(os.Stderr, "microvm:", err)
 			os.Exit(2)
 		default:
@@ -96,156 +87,96 @@ func main() {
 	}
 }
 
-// extractGlobalFlags pulls global flags out of argv (before or after the
-// subcommand) and returns the remaining argv. Unknown flags are left for
-// the subcommand's FlagSet to reject. --config/-c set $MICROVM_CONFIG,
-// which makes Load() use that file as the sole config (no project merge).
-func extractGlobalFlags(argv []string) (kept []string, err error) {
-	for i := 0; i < len(argv); i++ {
-		a := argv[i]
-		if a == "--" {
-			// Everything after -- is a guest command, never a host flag.
-			kept = append(kept, argv[i:]...)
-			return kept, nil
-		}
-		switch {
-		case a == "-q" || a == "--quiet":
-			globalQuiet = true
-		case a == "--verbose":
-			globalVerbose = true
-		case a == "--no-color":
-			globalNoColor = true
-		case a == "--config" || a == "-c":
-			if i+1 >= len(argv) {
-				return nil, usageErr("%s requires a PATH argument", a)
+// newRootCmd builds the Cobra root command: persistent global flags plus
+// every subcommand. --config/-c sets $MICROVM_CONFIG, which makes
+// config.Load use that file as the sole config (no project merge).
+func newRootCmd() *cobra.Command {
+	var configFlag, projectFlag string
+	root := &cobra.Command{
+		Use:   "microvm",
+		Short: "QEMU microVM wrapper",
+		Long: `microvm — QEMU microVM wrapper
+
+Run QEMU microVMs from parametric templates with a custom LTS guest
+kernel, RW shared host directories, virtio-mem memory and SSH/serial
+access. The binary only ever runs VMs: it finds the guest kernel and
+rootfs image in a local cache or downloads prebuilt ones.
+
+Exit codes: 0 success/help, 1 error, 2 usage/flag error, 125 exec infra failure.`,
+		SilenceUsage:  true,
+		SilenceErrors: true,
+		// Bare `microvm` prints help to stderr and exits 2 (as before).
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cmd.HelpFunc()(cmd, args)
+			return usageErr("usage: microvm <command> [arguments]")
+		},
+		SuggestionsMinimumDistance: 2,
+		PersistentPreRun: func(cmd *cobra.Command, args []string) {
+			if cmd.Flags().Changed("config") && configFlag != "" {
+				os.Setenv("MICROVM_CONFIG", configFlag)
 			}
-			i++
-			os.Setenv("MICROVM_CONFIG", argv[i])
-		case strings.HasPrefix(a, "--config="):
-			os.Setenv("MICROVM_CONFIG", strings.TrimPrefix(a, "--config="))
-		case strings.HasPrefix(a, "-c="):
-			os.Setenv("MICROVM_CONFIG", strings.TrimPrefix(a, "-c="))
-		case a == "--project" && i+1 < len(argv):
-			i++
-			globalProject = argv[i]
-		case strings.HasPrefix(a, "--project="):
-			globalProject = strings.TrimPrefix(a, "--project=")
-		default:
-			kept = append(kept, a)
-		}
+			if cmd.Flags().Changed("project") {
+				globalProject = projectFlag
+			}
+		},
 	}
-	return kept, nil
+	// No shorthand: -c is `run`'s cpus flag. The old argv pre-scan made
+	// -c always mean config, silently breaking `run -c 2 .`.
+	root.PersistentFlags().StringVar(&configFlag, "config", "", "use only this config file (else $MICROVM_CONFIG, else nearest microvm.yaml upward merged over the global config)")
+	root.PersistentFlags().StringVar(&projectFlag, "project", "", "project directory (default: cwd; searched upward)")
+	root.PersistentFlags().BoolVarP(&globalQuiet, "quiet", "q", false, "suppress progress output")
+	root.PersistentFlags().BoolVar(&globalVerbose, "verbose", false, "accepted for compatibility (config warnings are always shown unless --quiet)")
+	root.PersistentFlags().BoolVar(&globalNoColor, "no-color", false, "accepted for compatibility (microvm never emits color)")
+	root.SetFlagErrorFunc(func(cmd *cobra.Command, err error) error {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		return errFlagParse
+	})
+	root.AddCommand(newVersionCmd())
+	root.AddCommand(newDoctorCmd())
+	root.AddCommand(newConfigCmd())
+	root.AddCommand(newTemplateCmd())
+	root.AddCommand(newCheckCmd())
+	root.AddCommand(newKernelCmd())
+	root.AddCommand(newImageCmd())
+	root.AddCommand(newStartCmd())
+	root.AddCommand(newStopCmd())
+	root.AddCommand(newResetCmd())
+	root.AddCommand(newRmCmd())
+	root.AddCommand(newSnapshotCmd())
+	root.AddCommand(newListCmd())
+	root.AddCommand(newStatusCmd())
+	root.AddCommand(newLogsCmd())
+	root.AddCommand(newShellCmd())
+	root.AddCommand(newBalloonCmd())
+	root.AddCommand(newMemCmd())
+	root.AddCommand(newSSHCmd())
+	root.AddCommand(newGUICmd())
+	root.AddCommand(newRunCmd(), newCreateCmd())
+	root.AddCommand(newExecCmd())
+	root.AddCommand(newAttachCmd())
+	root.AddCommand(newPruneCmd())
+	root.AddCommand(newCPCmd())
+	root.AddCommand(newSecretCmd())
+	root.AddCommand(newDFCmd())
+	return root
 }
 
-// cmdHelp implements `microvm help [command]`: no argument prints the root
-// help to stdout; with a command it prints that command's --help.
-func cmdHelp(args []string) error {
-	if len(args) == 0 {
-		usage()
-		return nil
+func newVersionCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "version",
+		Short: "Print version",
+		Args:  cobra.NoArgs,
+		Run: func(cmd *cobra.Command, args []string) {
+			fmt.Println("microvm", version)
+		},
 	}
-	if len(args) > 1 {
-		return usageErr("usage: microvm help [command]")
-	}
-	switch args[0] {
-	case "version", "--version", "-v":
-		fmt.Println("microvm", version)
-		return nil
-	}
-	return dispatch(args[0], []string{"--help"})
 }
 
-func dispatch(cmd string, args []string) error {
-	var err error
-	switch cmd {
-	case "config":
-		err = cmdConfig(args)
-	case "template":
-		err = cmdTemplate(args)
-	case "check":
-		err = cmdCheck(args)
-	case "kernel":
-		err = cmdKernel(args)
-	case "image":
-		err = cmdImage(args)
-	case "start":
-		err = cmdStart(args)
-	case "stop":
-		err = cmdStop(args)
-	case "reset":
-		err = cmdReset(args)
-	case "rm":
-		err = cmdRm(args)
-	case "snapshot":
-		err = cmdSnapshot(args)
-	case "layer":
-		// Hidden alias of `template`: layers and templates are the same
-		// recipe set (presets.yaml + templates:), so there is one
-		// implementation and one Merkle identity per recipe.
-		err = cmdTemplate(args)
-	case "list":
-		err = cmdList(args)
-	case "status":
-		err = cmdStatus(args)
-	case "logs":
-		err = cmdLogs(args)
-	case "shell":
-		err = cmdShell(args)
-	case "balloon":
-		err = cmdBalloon(args)
-	case "mem":
-		err = cmdMem(args)
-	case "ssh":
-		err = cmdSSH(args)
-	case "gui":
-		err = cmdGUI(args)
-	case "run":
-		err = cmdRun(args)
-	case "ls":
-		err = cmdList(args)
-	case "exec":
-		err = cmdExec(args)
-	case "inspect":
-		err = cmdStatus(args)
-	case "attach":
-		err = cmdAttach(args)
-	case "create":
-		err = cmdRun(append([]string{"-d"}, args...))
-	case "prune":
-		err = cmdPrune(args)
-	case "cp":
-		err = cmdCP(args)
-	case "secret":
-		err = cmdSecret(args)
-	case "df":
-		err = cmdDF(args)
-	case "version", "--version", "-v":
-		fmt.Println("microvm", version)
-	case "help", "-h", "--help":
-		usage()
-	case "console":
-		err = cmdShell(args) // DEC-2 alias; `shell` remains canonical for now
-	case "doctor":
-		err = cmdDoctor(args)
-	case "completion":
-		err = cmdCompletion(args)
-	default:
-		fmt.Fprintf(os.Stderr, "microvm: unknown command %q\n", cmd)
-		if suggestion := suggestCommand(cmd, topCommands); suggestion != "" {
-			fmt.Fprintf(os.Stderr, "\nDid you mean %q?\n", suggestion)
-		}
-		usageTo(os.Stderr)
-		return errBadUsage
-	}
-	return err
-}
-
-// Usage-error sentinels: main maps them to exit codes (see errors.md in the
-// cli-design skill: 0 = success/help, 2 = misuse/invalid arguments).
+// Usage-error sentinels: main maps them to exit codes (0 = success/help,
+// 1 = error, 2 = misuse/invalid arguments).
 var (
-	errHelpRequested = errors.New("help requested")   // help already on stdout
-	errFlagParse     = errors.New("flag parse error") // flag pkg already reported it
-	errBadUsage      = errors.New("bad usage")
+	errFlagParse = errors.New("flag parse error")
+	errBadUsage  = errors.New("bad usage")
 )
 
 // usageError is a misuse error whose message is printed by main with exit 2.
@@ -259,235 +190,19 @@ func usageErr(format string, args ...any) error {
 	return &usageError{msg: fmt.Sprintf(format, args...)}
 }
 
-// isHelpFlag reports whether a is a conventional help flag.
-func isHelpFlag(a string) bool { return a == "-h" || a == "-help" || a == "--help" }
-
-// helpRequested reports whether args contain a help flag before "--"
-// (anything after "--" is a guest command, never a host flag).
-func helpRequested(args []string) bool {
-	for _, a := range args {
-		if a == "--" {
-			return false
-		}
-		if isHelpFlag(a) {
-			return true
-		}
-	}
-	return false
-}
-
-// helpOrNil prints usageLine (plus optional description/example lines) to
-// stdout and returns errHelpRequested when args request help; otherwise it
-// returns nil. For commands without a FlagSet.
-func helpOrNil(args []string, usageLine string, extra ...string) error {
-	if helpRequested(args) {
-		fmt.Fprintln(os.Stdout, usageLine)
-		for _, e := range extra {
-			fmt.Fprintln(os.Stdout)
-			fmt.Fprintln(os.Stdout, e)
-		}
-		return errHelpRequested
-	}
-	return nil
-}
-
-// setUsage gives a FlagSet a consistent usage: one usage line, optional
-// description/example text, then the flag list.
-func setUsage(fs *flag.FlagSet, usageLine string, extra ...string) {
-	fs.Usage = func() {
-		fmt.Fprintln(fs.Output(), usageLine)
-		for _, e := range extra {
-			fmt.Fprintln(fs.Output())
-			fmt.Fprintln(fs.Output(), e)
-		}
-		fmt.Fprintln(fs.Output())
-		fs.PrintDefaults()
+// newDoctorCmd reports host prerequisites for running microvm.
+func newDoctorCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:     "doctor",
+		Short:   "Check host prerequisites (KVM, qemu, ssh, cache)",
+		Long:    "Check host prerequisites (KVM, qemu, ssh, cache) and print install hints for what is missing.",
+		Example: `  microvm doctor`,
+		Args:    cobra.NoArgs,
+		RunE:    func(cmd *cobra.Command, args []string) error { return runDoctor() },
 	}
 }
 
-// printFlagHelp runs fs.Usage with output redirected to stdout.
-func printFlagHelp(fs *flag.FlagSet) {
-	old := fs.Output()
-	fs.SetOutput(os.Stdout)
-	fs.Usage()
-	fs.SetOutput(old)
-}
-
-// parseFlags parses args with fs, turning help into errHelpRequested (exit 0,
-// help on stdout) and any parse failure into errFlagParse (exit 2, already
-// reported by the flag package on stderr).
-func parseFlags(fs *flag.FlagSet, args []string) error {
-	if helpRequested(args) {
-		printFlagHelp(fs)
-		return errHelpRequested
-	}
-	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return errHelpRequested
-		}
-		return errFlagParse
-	}
-	return nil
-}
-
-func usage() { usageTo(os.Stdout) }
-
-func usageTo(w io.Writer) {
-	fmt.Fprint(w, `microvm — QEMU microVM wrapper
-
-usage: microvm <command> [arguments]
-
-ESSENTIAL
-  run [flags] [dir] [-- cmd...]
-                        create/reconnect a named sandbox (workspace mounted at
-                        the same path in the guest), then attach a shell.
-                        See: microvm run --help
-  ls, list              list sandboxes
-  attach <vm>           reconnect to a sandbox (start if stopped)
-  ssh <vm> [-- cmd..]   ssh into a running sandbox (or run a command)
-  logs <vm> [-n N]      tail the guest serial console (Ctrl-C to stop)
-  rm <vm>... | --all    remove sandboxes and all their host state
-                        [--dry-run] previews instead of removing
-
-ADVANCED / lifecycle
-  config example        short neutral quickstart + advanced reference
-  config init [DIR] [--global] [--path P] [--force]
-                        write ./microvm.yaml (or the global config)
-  config                print a short quickstart config
-  template [list]       list templates (config, built-in presets, base images)
-  template show NAME    print a template / built-in preset as YAML
-  template build NAME [--kernel <version>]
-                        build a template's layer chain
-  template export NAME <out.qcow2>
-                        flatten a template chain into one qcow2
-  check                 load configs, show merged VMs (exit 1 if any fails)
-  kernel status         show the cached guest kernel(s) and latest available
-  kernel list           list cached guest kernels (no network lookup)
-  kernel prune [--dry-run]  keep only the newest cached kernel
-  image ls              list cached guest rootfs images
-  image prune [--dry-run]  delete base images no VM or cache references anymore
-  start <vm> [--time]   boot a configured VM
-  stop <vm>...          graceful shutdown (QMP -> SIGTERM -> SIGKILL)
-  reset <vm> [--dry-run] [--force]
-                        discard the VM's disk overlay (fresh state on next start)
-  snapshot <vm> [list | create <tag> | restore <tag> | delete <tag>]
-                        manage qcow2 snapshots of the VM disk (VM must be stopped)
-  shell [vm]            attach the serial console (Ctrl-] to detach); starts
-                        the VM if needed. Without a name: project mode
-  balloon <vm> <bytes>  set virtio-balloon size (QMP) | stats
-  mem <vm> <size>       resize a virtio-mem VM's requested memory (QMP)
-  gui <vm> -- <app..>   run a GUI app in a (gui: true) VM on the host desktop
-  exec [-i] [-t] [-w dir] [-e K=V] <vm> [-- cmd..]
-                        run a command in a VM; propagates exit code (125 = no VM)
-  cp <src> <dst>        copy files between host and VM (one side <vm>:/path)
-  prune [--dry-run]     remove all stopped ad-hoc sandboxes
-  df [-o text|json|yaml]  show microvm disk usage
-  secret set|list|rm <NAME>  host-side secret store (values from stdin)
-  doctor                check host prerequisites (KVM, qemu, ssh, cache)
-  completion bash|zsh|fish  print shell completion
-  version, --version, -v  print version
-
-Hidden aliases: create (= run -d), layer (= template), inspect (= status),
-image show (= image ls), snapshot save/rm (= create/delete).
-
-Common flows:
-  microvm run .                    # sandbox for the current project
-  microvm run opencode .           # built-in preset, no -t needed
-  microvm run -t opencode,agy .    # compose presets explicitly
-  microvm run -d --name ci .       # named, detached
-
-Global flags (before or after the command):
-  --config PATH, -c PATH
-                  use only this config file (no project merge); else
-                  $MICROVM_CONFIG, else the nearest microvm.yaml upward
-                  from --project/cwd merged over the global config
-                  ($XDG_CONFIG_HOME/microvm/config.yaml, default
-                  ~/.config/microvm/config.yaml)
-  --project DIR    project directory (default: cwd; searched upward)
-  -q, --quiet      suppress progress output
-  --verbose        accepted for compatibility (config warnings are
-                  always shown unless --quiet)
-  --no-color       accepted for compatibility (microvm never emits color)
-  Precedence: --config/$MICROVM_CONFIG (sole file) > project config >
-              global config > built-ins. Flag values override config.
-  Env: MICROVM_CPUS/MEM/BASE override config (flags still win);
-  MICROVM_TEMPLATE is create-only.
-
-Exit codes: 0 success/help, 1 error, 2 usage/flag error, 125 exec infra failure.
-
-The guest kernel and rootfs images are prebuilt artifacts: microvm finds them in
-its cache or downloads them, and never builds them itself. To produce your own,
-use the Makefile from a source checkout: "make kernel" / "make image" (see the
-README). The kernel tracks an LTS (longterm) release pinned in kernel.version.
-`)
-}
-
-// topCommands lists the root commands in switch order, primaries before
-// aliases, for did-you-mean suggestions.
-var topCommands = []string{
-	"config", "template", "check", "kernel", "image", "start", "stop",
-	"reset", "rm", "snapshot", "list", "status", "logs", "shell", "console",
-	"balloon", "mem", "ssh", "gui", "run", "exec", "attach", "prune",
-	"cp", "secret", "df", "version", "help", "ls", "doctor", "completion",
-	"layer", "create", "inspect",
-}
-
-// suggestCommand returns the closest candidate for a typo, or "".
-// Inputs shorter than 3 runes never get a suggestion: too many candidates
-// sit within edit distance 2 of a 2-rune string.
-func suggestCommand(input string, candidates []string) string {
-	if len([]rune(input)) < 3 {
-		return ""
-	}
-	for _, c := range candidates {
-		if len(input) >= 3 && (strings.HasPrefix(c, input) || strings.HasPrefix(input, c)) {
-			return c
-		}
-	}
-	best, bestDist := "", 3 // accept edit distance < 3
-	for _, c := range candidates {
-		if d := levenshtein(input, c); d < bestDist {
-			best, bestDist = c, d
-		}
-	}
-	return best
-}
-
-func levenshtein(a, b string) int {
-	ra, rb := []rune(a), []rune(b)
-	prev := make([]int, len(rb)+1)
-	for j := range prev {
-		prev[j] = j
-	}
-	for i := 1; i <= len(ra); i++ {
-		cur := make([]int, len(rb)+1)
-		cur[0] = i
-		for j := 1; j <= len(rb); j++ {
-			cost := 0
-			if ra[i-1] != rb[j-1] {
-				cost = 1
-			}
-			cur[j] = min(prev[j]+1, min(cur[j-1]+1, prev[j-1]+cost))
-		}
-		prev = cur
-	}
-	return prev[len(rb)]
-}
-
-// cmdDoctor reports host prerequisites for running microvm.
-func cmdDoctor(args []string) error {
-	if err := helpOrNil(args, "usage: microvm doctor", "Check host prerequisites (KVM, qemu, ssh, cache) and print install hints for what is missing.\n\nExample:\n  microvm doctor"); err != nil {
-		return err
-	}
-	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
-	setUsage(fs, "usage: microvm doctor")
-	pos, err := parseInterleaved(fs, args)
-	if err != nil {
-		return err
-	}
-	if len(pos) > 0 {
-		return usageErr("usage: microvm doctor")
-	}
+func runDoctor() error {
 	okAll := true
 	check := func(name, hint string, ok bool) {
 		if !ok {
@@ -527,35 +242,10 @@ func cmdDoctor(args []string) error {
 	return nil
 }
 
-// cmdCompletion prints shell completion for bash/zsh/fish, generated from
-// the same topCommands list the dispatcher suggests from.
-func cmdCompletion(args []string) error {
-	if err := helpOrNil(args, "usage: microvm completion bash|zsh|fish", "Print shell completion for the given shell.\n\nExample:\n  microvm completion bash > ~/.local/share/bash-completion/completions/microvm"); err != nil {
-		return err
-	}
-	if len(args) != 1 {
-		return usageErr("usage: microvm completion bash|zsh|fish")
-	}
-	cmds := strings.Join(topCommands, " ")
-	switch args[0] {
-	case "bash":
-		fmt.Printf(`_microvm() { local cur; cur="${COMP_WORDS[COMP_CWORD]}"; COMPREPLY=( $(compgen -W "%s" -- "$cur") ); }
-complete -F _microvm microvm
-`, cmds)
-	case "zsh":
-		fmt.Printf("#compdef microvm\n_microvm() { local -a cmds; cmds=(%s); _describe 'command' cmds; }\n_microvm \"$@\"\n",
-			strings.Join(strings.Fields(cmds), " "))
-	case "fish":
-		for _, c := range strings.Fields(cmds) {
-			fmt.Printf("complete -c microvm -f -n 'test (count $argv) -eq 1' -a %s\n", c)
-		}
-	default:
-		return usageErr("usage: microvm completion bash|zsh|fish")
-	}
-	return nil
-}
+// Completion is generated by Cobra (bash/zsh/fish/powershell, including
+// flags); no hand-rolled cmdCompletion remains.
 
-// cmdConfig prints/writes an example microvm config.
+// newConfigCmd prints/writes an example microvm config.
 //
 //	microvm config                short neutral quickstart (stdout)
 //	microvm config example        full reference (stdout)
@@ -564,76 +254,87 @@ complete -F _microvm microvm
 //	microvm config init --path P  write to P (instead of DIR/microvm.yaml)
 //
 // Overwriting requires --force; the previous file is kept as <target>.bak.
-func cmdConfig(args []string) error {
-	fs := flag.NewFlagSet("config", flag.ContinueOnError)
-	setUsage(fs, "usage: microvm config [example] | config init [DIR] [--global] [--path P] [--force]", "Print a short quickstart (no argument), the full reference (`example`), or write a config file (`init`).\n\nExamples:\n  microvm config example\n  microvm config init --global")
-	globalFlag := fs.Bool("global", false, "write personal defaults to $XDG_CONFIG_HOME/microvm/config.yaml (default ~/.config/microvm/config.yaml)")
-	pathFlag := fs.String("path", "", "write to this path instead of <DIR>/microvm.yaml")
-	force := fs.Bool("force", false, "overwrite an existing target file (kept as <target>.bak)")
-	pos, err := parseInterleaved(fs, args)
-	if err != nil {
-		return err
+func newConfigCmd() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "config",
+		Short: "Print a quickstart config or write a config file",
+		Long:  "Print a short quickstart (no argument), the full reference (`example`), or write a config file (`init`).",
+		Example: `  microvm config example
+  microvm config init --global`,
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			fmt.Print(config.QuickstartTemplate())
+			return nil
+		},
 	}
-	if len(pos) == 0 {
-		fmt.Print(config.QuickstartTemplate())
-		return nil
+	example := &cobra.Command{
+		Use:   "example",
+		Short: "Print the full configuration reference",
+		Args:  cobra.NoArgs,
+		Run: func(cmd *cobra.Command, args []string) {
+			fmt.Print(config.Template())
+		},
 	}
-	switch pos[0] {
-	case "example":
-		if len(pos) != 1 {
-			return usageErr("usage: microvm config example")
+	var globalFlag, force bool
+	var pathFlag string
+	initCmd := &cobra.Command{
+		Use:   "init [DIR]",
+		Short: "Write a config file (./microvm.yaml, or --global / --path P)",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runConfigInit(args, globalFlag, pathFlag, force)
+		},
+	}
+	initCmd.Flags().BoolVar(&globalFlag, "global", false, "write personal defaults to $XDG_CONFIG_HOME/microvm/config.yaml (default ~/.config/microvm/config.yaml)")
+	initCmd.Flags().StringVar(&pathFlag, "path", "", "write to this path instead of <DIR>/microvm.yaml")
+	initCmd.Flags().BoolVar(&force, "force", false, "overwrite an existing target file (kept as <target>.bak)")
+	cmd.AddCommand(example, initCmd)
+	return cmd
+}
+
+func runConfigInit(pos []string, globalFlag bool, pathFlag string, force bool) error {
+	if globalFlag && pathFlag != "" {
+		return usageErr("--global and --path are mutually exclusive")
+	}
+	body := config.ProjectTemplate()
+	target := "microvm.yaml"
+	switch {
+	case globalFlag:
+		body = config.GlobalTemplate()
+		target = paths.GlobalConfig()
+	case pathFlag != "":
+		target = pathFlag
+	case len(pos) == 1:
+		target = filepath.Join(pos[0], "microvm.yaml")
+	}
+	if _, err := os.Stat(target); err == nil {
+		if !force {
+			return fmt.Errorf("%s already exists (use --force to overwrite)", target)
 		}
-		fmt.Print(config.Template())
-		return nil
-	case "init":
-		if len(pos) > 2 {
-			return usageErr("usage: microvm config init [DIR] [--global] [--path P] [--force]")
-		}
-		if *globalFlag && *pathFlag != "" {
-			return usageErr("--global and --path are mutually exclusive")
-		}
-		body := config.ProjectTemplate()
-		target := "microvm.yaml"
-		switch {
-		case *globalFlag:
-			body = config.GlobalTemplate()
-			target = paths.GlobalConfig()
-		case *pathFlag != "":
-			target = *pathFlag
-		case len(pos) == 2:
-			target = filepath.Join(pos[1], "microvm.yaml")
-		}
-		if _, err := os.Stat(target); err == nil {
-			if !*force {
-				return fmt.Errorf("%s already exists (use --force to overwrite)", target)
+		// Never clobber a previous backup: .bak, then .bak.1, .bak.2, ...
+		bak := target + ".bak"
+		for i := 1; ; i++ {
+			if _, err := os.Stat(bak); os.IsNotExist(err) {
+				break
 			}
-			// Never clobber a previous backup: .bak, then .bak.1, .bak.2, ...
-			bak := target + ".bak"
-			for i := 1; ; i++ {
-				if _, err := os.Stat(bak); os.IsNotExist(err) {
-					break
-				}
-				bak = fmt.Sprintf("%s.bak.%d", target, i)
-			}
-			if err := os.Rename(target, bak); err != nil {
-				return fmt.Errorf("back up %s: %w", target, err)
-			}
+			bak = fmt.Sprintf("%s.bak.%d", target, i)
 		}
-		if dir := filepath.Dir(target); dir != "." && dir != "" {
-			if err := os.MkdirAll(dir, 0o755); err != nil {
-				return err
-			}
+		if err := os.Rename(target, bak); err != nil {
+			return fmt.Errorf("back up %s: %w", target, err)
 		}
-		// Configs can hold credentials (ts_authkey:, inline mounts):
-		// keep them owner-only.
-		if err := os.WriteFile(target, []byte(body), 0o600); err != nil {
+	}
+	if dir := filepath.Dir(target); dir != "." && dir != "" {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return err
 		}
-		fmt.Printf("wrote %s\n", target)
-		return nil
-	default:
-		return usageErr("usage: microvm config [example] | config init [DIR] [--global] [--path P] [--force]")
 	}
+	// Configs can hold credentials (ts_authkey:, inline mounts):
+	// keep them owner-only.
+	if err := os.WriteFile(target, []byte(body), 0o600); err != nil {
+		return err
+	}
+	fmt.Printf("wrote %s\n", target)
+	return nil
 }
 
 // templateView renders a Spec as a map with only set fields, for
@@ -817,28 +518,67 @@ func templateSummary(t config.Spec) string {
 	return strings.Join(parts, ", ")
 }
 
-// cmdTemplate lists/shows guest image templates.
-func cmdTemplate(args []string) error {
-	// Only a bare `template --help` shows the top-level help; subcommands
-	// (build/export) keep their own FlagSet help.
-	if len(args) == 1 && isHelpFlag(args[0]) {
-		if err := helpOrNil(args, "usage: microvm template [list] | template show NAME | template build NAME [--kernel <version>] | template export NAME <out.qcow2>", "List, inspect, build or export templates (config templates and built-in presets).\n\nExamples:\n  microvm template list\n  microvm template show opencode"); err != nil {
-			return err
-		}
+// newTemplateCmd lists/shows guest image templates.
+func newTemplateCmd() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:     "template",
+		Aliases: []string{"layer"},
+		Short:   "List, inspect, build or export templates",
+		Long:    "List, inspect, build or export templates (config templates and built-in presets).",
+		Example: `  microvm template list
+  microvm template show opencode`,
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runTemplateList(false, "text")
+		},
 	}
-	if len(args) == 0 || args[0] == "list" {
-		fs := flag.NewFlagSet("template list", flag.ContinueOnError)
-		setUsage(fs, "usage: microvm template [list] [-o text|json|yaml] [--json]")
-		jsonFlag := fs.Bool("json", false, "output as JSON (shorthand for -o json)")
-		outFmt := fs.String("output", "text", "output format: text|json|yaml")
-		fs.StringVar(outFmt, "o", "text", "shorthand for --output")
-		if err := parseFlags(fs, args[1:]); err != nil {
-			return err
-		}
-		if len(fs.Args()) > 0 {
-			return usageErr("usage: microvm template [list] [-o text|json|yaml] [--json]")
-		}
-		format, ferr := outputFormat(*outFmt, *jsonFlag)
+	var jsonFlag bool
+	var outFmt string
+	ls := &cobra.Command{
+		Use:   "list",
+		Short: "List templates (config, built-in presets, base images)",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runTemplateList(jsonFlag, outFmt)
+		},
+	}
+	addOutputFlags(ls, &jsonFlag, &outFmt)
+	show := &cobra.Command{
+		Use:   "show NAME",
+		Short: "Print a template / built-in preset as YAML",
+		Args:  cobra.ExactArgs(1),
+		RunE:  func(cmd *cobra.Command, args []string) error { return runTemplateShow(args[0]) },
+	}
+	var buildKernel, exportKernel string
+	build := &cobra.Command{
+		Use:     "build NAME",
+		Short:   "Build a template's layer chain",
+		Long:    "Build a template's layer chain bottom-up with ephemeral KVM builder VMs.",
+		Example: `  microvm template build opencode`,
+		Args:    cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runTemplateBuild(args[0], buildKernel, false, "")
+		},
+	}
+	build.Flags().StringVar(&buildKernel, "kernel", "", "builder kernel version (default: newest LTS)")
+	export := &cobra.Command{
+		Use:     "export NAME <out.qcow2>",
+		Short:   "Flatten a template chain into one qcow2",
+		Long:    "Flatten a template's whole layer chain into one self-contained qcow2 image.",
+		Example: `  microvm template export opencode out.qcow2`,
+		Args:    cobra.ExactArgs(2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runTemplateBuild(args[0], exportKernel, true, args[1])
+		},
+	}
+	export.Flags().StringVar(&exportKernel, "kernel", "", "builder kernel version (default: newest LTS)")
+	cmd.AddCommand(ls, show, build, export)
+	return cmd
+}
+
+func runTemplateList(jsonFlag bool, outFmt string) error {
+	{
+		format, ferr := outputFormat(outFmt, jsonFlag)
 		if ferr != nil {
 			return ferr
 		}
@@ -912,10 +652,10 @@ func cmdTemplate(args []string) error {
 		}
 		return nil
 	}
-	if args[0] == "show" {
-		if len(args) != 2 {
-			return usageErr("usage: microvm template show NAME")
-		}
+}
+
+func runTemplateShow(name string) error {
+	{
 		e, err := newEngine()
 		if err != nil {
 			// Surface the config load error instead of misdiagnosing
@@ -924,46 +664,29 @@ func cmdTemplate(args []string) error {
 		}
 		// FindTemplate covers project, global AND built-in presets,
 		// so `template show opencode` works like `template list`.
-		if t, ok := e.Loaded.FindTemplate(args[1]); ok {
+		if t, ok := e.Loaded.FindTemplate(name); ok {
 			b, merr := yaml.Marshal(templateView(t))
 			if merr != nil {
 				return merr
 			}
-			fmt.Printf("# config template %q\n%s", args[1], b)
+			fmt.Printf("# config template %q\n%s", name, b)
 			return nil
 		}
-		content, src, err := templates.Resolve(args[1])
+		content, src, err := templates.Resolve(name)
 		if err != nil {
 			return err
 		}
-		fmt.Printf("# template %q (%s)\n%s", args[1], src, content)
+		fmt.Printf("# template %q (%s)\n%s", name, src, content)
 		return nil
 	}
-	if args[0] == "build" || args[0] == "export" {
-		export := args[0] == "export"
-		fs := flag.NewFlagSet("template "+args[0], flag.ContinueOnError)
-		usageLine := "usage: microvm template build NAME [--kernel <version>]"
+}
+
+func runTemplateBuild(name, kver string, export bool, out string) error {
+	{
+		pos := []string{name}
 		if export {
-			usageLine = "usage: microvm template export NAME <out.qcow2> [--kernel <version>]"
+			pos = append(pos, out)
 		}
-		if export {
-			setUsage(fs, usageLine, "Flatten a template's whole layer chain into one self-contained qcow2 image.\n\nExample:\n  microvm template export opencode out.qcow2")
-		} else {
-			setUsage(fs, usageLine, "Build a template's layer chain bottom-up with ephemeral KVM builder VMs.\n\nExample:\n  microvm template build opencode")
-		}
-		kver := fs.String("kernel", "", "builder kernel version (default: newest LTS)")
-		pos, err := parseInterleaved(fs, args[1:])
-		if err != nil {
-			return err
-		}
-		if export {
-			if len(pos) != 2 {
-				return usageErr("usage: microvm template export NAME <out.qcow2> [--kernel <version>]")
-			}
-		} else if len(pos) != 1 {
-			return usageErr("usage: microvm template build NAME [--kernel <version>]")
-		}
-		name := pos[0]
 		e, err := newEngine()
 		if err != nil {
 			return err
@@ -976,7 +699,7 @@ func cmdTemplate(args []string) error {
 			fmt.Printf("template %q has no build recipe (no mise/packages/run) — nothing to build\n", name)
 			return nil
 		}
-		kernelPath, kerr := kernel.Ensure(kernel.Opts{Version: *kver, Logf: logf2})
+		kernelPath, kerr := kernel.Ensure(kernel.Opts{Version: kver, Logf: logf2})
 		if kerr != nil {
 			return kerr
 		}
@@ -992,17 +715,16 @@ func cmdTemplate(args []string) error {
 			}
 		}
 		if export {
-			cmd := exec.Command("qemu-img", "convert", "-c", "-O", "qcow2", top, pos[1]) //nolint:gosec
+			cmd := exec.Command("qemu-img", "convert", "-c", "-O", "qcow2", top, out) //nolint:gosec
 			if o, cerr := cmd.CombinedOutput(); cerr != nil {
 				return fmt.Errorf("qemu-img convert: %w (%s)", cerr, strings.TrimSpace(string(o)))
 			}
-			fmt.Printf("exported template %q → %s\n", name, pos[1])
+			fmt.Printf("exported template %q → %s\n", name, out)
 			return nil
 		}
 		fmt.Printf("template %q ready: %s\n", name, top)
 		return nil
 	}
-	return usageErr("usage: microvm template [list] | template show NAME | template build NAME [--kernel <version>] | template export NAME <out.qcow2>")
 }
 
 func containsStr(s []string, v string) bool {
@@ -1014,20 +736,27 @@ func containsStr(s []string, v string) bool {
 	return false
 }
 
-func cmdCheck(args []string) error {
-	fs := flag.NewFlagSet("check", flag.ContinueOnError)
-	setUsage(fs, "usage: microvm check [-o text|json|yaml] [--json]", "Load configs and show merged VMs; exits 1 if any VM fails validation.\n\nExamples:\n  microvm check\n  microvm check --diff")
-	jsonFlag := fs.Bool("json", false, "output as JSON (shorthand for -o json)")
-	outFmt := fs.String("output", "text", "output format: text|json|yaml")
-	fs.StringVar(outFmt, "o", "text", "shorthand for --output")
-	diffFlag := fs.Bool("diff", false, "show differences between config and persisted ad-hoc specs (spec.yaml)")
-	if err := parseFlags(fs, args); err != nil {
-		return err
+func newCheckCmd() *cobra.Command {
+	var jsonFlag, diffFlag bool
+	var outFmt string
+	cmd := &cobra.Command{
+		Use:   "check",
+		Short: "Load configs, show merged VMs (exit 1 if any fails)",
+		Long:  "Load configs and show merged VMs; exits 1 if any VM fails validation.",
+		Example: `  microvm check
+  microvm check --diff`,
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runCheck(jsonFlag, outFmt, diffFlag)
+		},
 	}
-	if len(fs.Args()) > 0 {
-		return usageErr("usage: microvm check [-o text|json|yaml] [--json] [--diff]")
-	}
-	format, ferr := outputFormat(*outFmt, *jsonFlag)
+	addOutputFlags(cmd, &jsonFlag, &outFmt)
+	cmd.Flags().BoolVar(&diffFlag, "diff", false, "show differences between config and persisted ad-hoc specs (spec.yaml)")
+	return cmd
+}
+
+func runCheck(jsonFlag bool, outFmt string, diffFlag bool) error {
+	format, ferr := outputFormat(outFmt, jsonFlag)
 	if ferr != nil {
 		return ferr
 	}
@@ -1121,7 +850,7 @@ func cmdCheck(args []string) error {
 			return err
 		}
 	}
-	if *diffFlag && format == "text" {
+	if diffFlag && format == "text" {
 		printCheckDiff(loaded)
 	}
 	if failed > 0 {
@@ -1176,30 +905,52 @@ func printCheckDiff(loaded *config.Loaded) {
 	}
 }
 
-// cmdKernel shows kernel cache status. Building the kernel is done outside the
+// newKernelCmd shows kernel cache status. Building the kernel is done outside the
 // binary (`make kernel`), so there is no `kernel build` subcommand.
-func cmdKernel(args []string) error {
-	if err := helpOrNil(args, "usage: microvm kernel [status | list] | kernel prune [--dry-run]", "Show cached guest kernels. Building a kernel is done outside the binary (`make kernel`).\n\nExamples:\n  microvm kernel status\n  microvm kernel list -o json"); err != nil {
-		return err
+func newKernelCmd() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "kernel",
+		Short: "Show cached guest kernels",
+		Long:  "Show cached guest kernels. Building a kernel is done outside the binary (`make kernel`).",
+		Example: `  microvm kernel status
+  microvm kernel list -o json`,
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runKernelList("status", false, "text")
+		},
 	}
-	sub := "status"
-	if len(args) > 0 {
-		sub = args[0]
+	for _, sub := range []string{"status", "list"} {
+		sub := sub
+		var jsonFlag bool
+		var outFmt string
+		c := &cobra.Command{
+			Use:   sub,
+			Short: "List cached kernels",
+			Args:  cobra.NoArgs,
+			RunE: func(cmd *cobra.Command, args []string) error {
+				return runKernelList(sub, jsonFlag, outFmt)
+			},
+		}
+		addOutputFlags(c, &jsonFlag, &outFmt)
+		cmd.AddCommand(c)
 	}
-	switch sub {
-	case "list", "status":
-		fs := flag.NewFlagSet("kernel "+sub, flag.ContinueOnError)
-		setUsage(fs, "usage: microvm kernel "+sub+" [-o text|json|yaml] [--json]")
-		jsonFlag := fs.Bool("json", false, "output as JSON (shorthand for -o json)")
-		outFmt := fs.String("output", "text", "output format: text|json|yaml")
-		fs.StringVar(outFmt, "o", "text", "shorthand for --output")
-		if err := parseFlags(fs, args[1:]); err != nil {
-			return err
-		}
-		if len(fs.Args()) > 0 {
-			return usageErr("usage: microvm kernel %s [-o text|json|yaml] [--json]", sub)
-		}
-		format, ferr := outputFormat(*outFmt, *jsonFlag)
+	var dryRun bool
+	prune := &cobra.Command{
+		Use:     "prune",
+		Short:   "Keep only the newest cached kernel",
+		Long:    "Keep only the newest cached kernel and delete the rest.",
+		Example: `  microvm kernel prune --dry-run`,
+		Args:    cobra.NoArgs,
+		RunE:    func(cmd *cobra.Command, args []string) error { return runKernelPrune(dryRun) },
+	}
+	prune.Flags().BoolVarP(&dryRun, "dry-run", "n", false, "show what would be deleted, without deleting it")
+	cmd.AddCommand(prune)
+	return cmd
+}
+
+func runKernelList(sub string, jsonFlag bool, outFmt string) error {
+	{
+		format, ferr := outputFormat(outFmt, jsonFlag)
 		if ferr != nil {
 			return ferr
 		}
@@ -1244,79 +995,83 @@ func cmdKernel(args []string) error {
 			fmt.Printf("  %s built %s\n    %s\n", r.Version, r.Built, r.Path)
 		}
 		return nil
-	case "prune":
-		fs := flag.NewFlagSet("kernel prune", flag.ContinueOnError)
-		setUsage(fs, "usage: microvm kernel prune [--dry-run]", "Keep only the newest cached kernel and delete the rest.\n\nExample:\n  microvm kernel prune --dry-run")
-		dryRun := fs.Bool("dry-run", false, "show what would be deleted, without deleting it")
-		fs.BoolVar(dryRun, "n", false, "shorthand for --dry-run")
-		if err := parseFlags(fs, args[1:]); err != nil {
-			return err
-		}
-		if len(fs.Args()) > 0 {
-			return usageErr("usage: microvm kernel prune [--dry-run]")
-		}
-		cached, err := kernel.CachedKernels()
-		if err != nil {
-			return err
-		}
-		if len(cached) <= 1 {
-			fmt.Println("nothing to prune — at most one cached kernel")
-			return nil
-		}
-		// CachedKernels is newest-first: keep the newest, drop the rest.
-		keep := cached[0]
-		removed := 0
-		for _, c := range cached[1:] {
-			if *dryRun {
-				fmt.Printf("would remove %s (%s)\n", c.Meta.Version, c.Dir)
-			} else {
-				if err := os.RemoveAll(c.Dir); err != nil {
-					return fmt.Errorf("kernel prune %s: %w", c.Dir, err)
-				}
-			}
-			removed++
-		}
-		if *dryRun {
-			fmt.Printf("dry run: would prune %d kernel(s), keeping %s (%s)\n", removed, keep.Meta.Version, keep.Dir)
-		} else {
-			fmt.Printf("pruned %d kernel(s), kept %s (%s)\n", removed, keep.Meta.Version, keep.Dir)
-		}
-		return nil
-	default:
-		return usageErr("usage: microvm kernel [status | list] | kernel prune [--dry-run]")
 	}
+}
+
+func runKernelPrune(dryRun bool) error {
+	cached, err := kernel.CachedKernels()
+	if err != nil {
+		return err
+	}
+	if len(cached) <= 1 {
+		fmt.Println("nothing to prune — at most one cached kernel")
+		return nil
+	}
+	// CachedKernels is newest-first: keep the newest, drop the rest.
+	keep := cached[0]
+	removed := 0
+	for _, c := range cached[1:] {
+		if dryRun {
+			fmt.Printf("would remove %s (%s)\n", c.Meta.Version, c.Dir)
+		} else {
+			if err := os.RemoveAll(c.Dir); err != nil {
+				return fmt.Errorf("kernel prune %s: %w", c.Dir, err)
+			}
+		}
+		removed++
+	}
+	if dryRun {
+		fmt.Printf("dry run: would prune %d kernel(s), keeping %s (%s)\n", removed, keep.Meta.Version, keep.Dir)
+	} else {
+		fmt.Printf("pruned %d kernel(s), kept %s (%s)\n", removed, keep.Meta.Version, keep.Dir)
+	}
+	return nil
 }
 
 // cmdImage manages cached guest images: `show` lists them, `prune` deletes base
 // images nothing references anymore. Building is done outside the binary
 // (`make image`), so there is no `image build` subcommand.
-func cmdImage(args []string) error {
-	// Only a leading help flag shows the dispatcher usage; `image prune --help`
-	// goes through the prune FlagSet instead.
-	if len(args) > 0 && isHelpFlag(args[0]) {
-		fmt.Fprintln(os.Stdout, "usage: microvm image [ls | prune]")
-		fmt.Fprintln(os.Stdout)
-		fmt.Fprintln(os.Stdout, "List cached guest rootfs images, or prune unreferenced base images. Building images is done outside the binary (`make image`).\n\nExamples:\n  microvm image ls\n  microvm image prune --dry-run")
-		return errHelpRequested
+func newImageCmd() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "image",
+		Short: "List cached guest rootfs images",
+		Long:  "List cached guest rootfs images, or prune unreferenced base images. Building images is done outside the binary (`make image`).",
+		Example: `  microvm image ls
+  microvm image prune --dry-run`,
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runImageList(false, "text")
+		},
 	}
-	sub := "show"
-	if len(args) > 0 {
-		sub = args[0]
+	var jsonFlag bool
+	var outFmt string
+	ls := &cobra.Command{
+		Use:     "ls",
+		Aliases: []string{"show"},
+		Short:   "List cached guest rootfs images",
+		Args:    cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runImageList(jsonFlag, outFmt)
+		},
 	}
-	switch sub {
-	case "show", "ls":
-		fs := flag.NewFlagSet("image ls", flag.ContinueOnError)
-		setUsage(fs, "usage: microvm image ls [-o text|json|yaml] [--json]")
-		jsonFlag := fs.Bool("json", false, "output as JSON (shorthand for -o json)")
-		outFmt := fs.String("output", "text", "output format: text|json|yaml")
-		fs.StringVar(outFmt, "o", "text", "shorthand for --output")
-		if err := parseFlags(fs, args[1:]); err != nil {
-			return err
-		}
-		if len(fs.Args()) > 0 {
-			return usageErr("usage: microvm image ls [-o text|json|yaml] [--json]")
-		}
-		format, ferr := outputFormat(*outFmt, *jsonFlag)
+	addOutputFlags(ls, &jsonFlag, &outFmt)
+	var dryRun bool
+	prune := &cobra.Command{
+		Use:     "prune",
+		Short:   "Delete base images no VM or cache entry references",
+		Long:    "Delete base images no VM or cache entry references anymore.",
+		Example: `  microvm image prune --dry-run`,
+		Args:    cobra.NoArgs,
+		RunE:    func(cmd *cobra.Command, args []string) error { return runImagePrune(dryRun) },
+	}
+	prune.Flags().BoolVarP(&dryRun, "dry-run", "n", false, "show what would be deleted, without deleting it")
+	cmd.AddCommand(ls, prune)
+	return cmd
+}
+
+func runImageList(jsonFlag bool, outFmt string) error {
+	{
+		format, ferr := outputFormat(outFmt, jsonFlag)
 		if ferr != nil {
 			return ferr
 		}
@@ -1357,37 +1112,30 @@ func cmdImage(args []string) error {
 			fmt.Printf("  %s init=%s\n    disk: %s\n", r.Name, r.Init, r.Disk)
 		}
 		return nil
-	case "prune":
-		fs := flag.NewFlagSet("image prune", flag.ContinueOnError)
-		setUsage(fs, "usage: microvm image prune [--dry-run]", "Delete base images no VM or cache entry references anymore.\n\nExample:\n  microvm image prune --dry-run")
-		dryRun := fs.Bool("dry-run", false, "show what would be deleted, without deleting it")
-		fs.BoolVar(dryRun, "n", false, "shorthand for --dry-run")
-		if err := parseFlags(fs, args[1:]); err != nil {
-			return err
-		}
-		if len(fs.Args()) > 0 {
-			return usageErr("usage: microvm image prune [--dry-run]")
-		}
-		count, bytes, err := image.Prune(logf2, *dryRun)
+	}
+}
+
+func runImagePrune(dryRun bool) error {
+	{
+		count, bytes, err := image.Prune(logf2, dryRun)
 		if err != nil {
 			return err
 		}
 		if count == 0 {
 			fmt.Println("nothing to prune — all cached base images are referenced")
-		} else if *dryRun {
+		} else if dryRun {
 			fmt.Printf("dry run: would prune %d base image(s), would free %s\n", count, humanBytes(bytes))
 		} else {
 			fmt.Printf("pruned %d base image(s), freed %s\n", count, humanBytes(bytes))
 		}
 		return nil
-	default:
-		return usageErr("usage: microvm image [ls | prune]")
 	}
 }
 
 type forwardList []string
 
 func (f *forwardList) String() string     { return strings.Join(*f, ",") }
+func (f *forwardList) Type() string       { return "string" }
 func (f *forwardList) Set(v string) error { *f = append(*f, v); return nil }
 
 // parseForward parses "8080:80" or "8080:80/udp".
@@ -1528,24 +1276,32 @@ func injectTsAuthkey(e *vm.Engine, name string) {
 	}
 }
 
-func cmdStart(args []string) error {
-	fs := flag.NewFlagSet("start", flag.ContinueOnError)
-	setUsage(fs, "usage: microvm start [--time] <vm>", "Boot a configured VM (from global/project config).\n\nExample:\n  microvm start devbox")
-	timeFlag := fs.Bool("time", false, "print boot timing")
-	pos, err := parseInterleaved(fs, args)
-	if err != nil {
-		return err
+func newStartCmd() *cobra.Command {
+	var timeFlag bool
+	cmd := &cobra.Command{
+		Use:     "start <vm>",
+		Short:   "Boot a configured VM",
+		Long:    "Boot a configured VM (from global/project config).",
+		Example: `  microvm start devbox`,
+		Args:    cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runStart(args[0], timeFlag)
+		},
 	}
-	name, err := requireVM(pos)
-	if err != nil {
-		return err
+	cmd.Flags().BoolVar(&timeFlag, "time", false, "print boot timing")
+	return cmd
+}
+
+func runStart(name string, timeFlag bool) error {
+	if verr := validateName(name); verr != nil {
+		return usageErr("%v", verr)
 	}
 	e, err := newEngine()
 	if err != nil {
 		return err
 	}
 	injectTsAuthkey(e, name)
-	st, err := e.Start(name, vm.StartOptions{Time: *timeFlag})
+	st, err := e.Start(name, vm.StartOptions{Time: timeFlag})
 	if err != nil {
 		return err
 	}
@@ -1561,18 +1317,18 @@ func cmdStart(args []string) error {
 	return nil
 }
 
-func cmdStop(args []string) error {
-	if err := helpOrNil(args, "usage: microvm stop <vm>...", "Gracefully shut down VMs (QMP, then SIGTERM, then SIGKILL). Ad-hoc sandboxes are removed entirely.\n\nExample:\n  microvm stop devbox other"); err != nil {
-		return err
+func newStopCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:     "stop <vm>...",
+		Short:   "Gracefully shut down VMs",
+		Long:    "Gracefully shut down VMs (QMP, then SIGTERM, then SIGKILL). Ad-hoc sandboxes are removed entirely.",
+		Example: `  microvm stop devbox other`,
+		Args:    cobra.MinimumNArgs(1),
+		RunE:    func(cmd *cobra.Command, args []string) error { return runStop(args) },
 	}
-	if len(args) == 0 {
-		return usageErr("usage: microvm stop <vm>...")
-	}
-	for _, a := range args {
-		if strings.HasPrefix(a, "-") {
-			return usageErr("usage: microvm stop <vm>...")
-		}
-	}
+}
+
+func runStop(args []string) error {
 	e, err := newEngine()
 	if err != nil {
 		return err
@@ -1625,25 +1381,28 @@ func isAdhocVM(e *vm.Engine, name string) bool {
 }
 
 // cmdReset discards a VM's disk overlay (factory reset of guest state).
-func cmdReset(args []string) error {
-	fs := flag.NewFlagSet("reset", flag.ContinueOnError)
-	setUsage(fs, "usage: microvm reset [--dry-run] [--force] <vm>", "Discard a VM's disk overlay so the next start boots a fresh filesystem; the base image is untouched.\n\nExample:\n  microvm reset devbox")
-	dryRun := fs.Bool("dry-run", false, "show what would be discarded, without discarding it")
-	fs.BoolVar(dryRun, "n", false, "shorthand for --dry-run")
-	force := fs.Bool("force", false, "discard even if the VM cannot be stopped")
-	fs.BoolVar(force, "f", false, "shorthand for --force")
-	pos, err := parseInterleaved(fs, args)
-	if err != nil {
-		return err
+func newResetCmd() *cobra.Command {
+	var dryRun, force bool
+	cmd := &cobra.Command{
+		Use:     "reset <vm>",
+		Short:   "Discard a VM's disk overlay (fresh state on next start)",
+		Long:    "Discard a VM's disk overlay so the next start boots a fresh filesystem; the base image is untouched.",
+		Example: `  microvm reset devbox`,
+		Args:    cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runReset(args[0], dryRun, force)
+		},
 	}
-	name, err := requireVM(pos)
-	if err != nil {
-		return err
+	cmd.Flags().BoolVarP(&dryRun, "dry-run", "n", false, "show what would be discarded, without discarding it")
+	cmd.Flags().BoolVarP(&force, "force", "f", false, "discard even if the VM cannot be stopped")
+	return cmd
+}
+
+func runReset(name string, dryRun, force bool) error {
+	if verr := validateName(name); verr != nil {
+		return usageErr("%v", verr)
 	}
-	if len(pos) > 1 {
-		return usageErr("usage: microvm reset [--dry-run] [--force] <vm>")
-	}
-	if *dryRun {
+	if dryRun {
 		fmt.Printf("would discard disk overlay of VM %q\n", name)
 		return nil
 	}
@@ -1651,7 +1410,7 @@ func cmdReset(args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := e.Reset(name, *force); err != nil {
+	if err := e.Reset(name, force); err != nil {
 		return err
 	}
 	fmt.Printf("VM %q reset\n", name)
@@ -1661,24 +1420,32 @@ func cmdReset(args []string) error {
 // cmdRm removes one or more VMs and all their host state (overlay, keys,
 // launchers, autostart service). `--all` removes every defined VM; running VMs
 // are stopped first.
-func cmdRm(args []string) error {
-	fs := flag.NewFlagSet("rm", flag.ContinueOnError)
-	setUsage(fs, "usage: microvm rm <vm>... | --all [--force] [--dry-run]", "Remove VMs and all their host state (overlay, keys, launchers). Running VMs are stopped first.\n\nExamples:\n  microvm rm devbox\n  microvm rm --all --dry-run")
-	all := fs.Bool("all", false, "remove every defined VM")
-	force := fs.Bool("force", false, "remove even if a VM cannot be stopped")
-	fs.BoolVar(force, "f", false, "shorthand for --force")
-	dryRun := fs.Bool("dry-run", false, "show what would be removed, without removing it")
-	fs.BoolVar(dryRun, "n", false, "shorthand for --dry-run")
-	pos, err := parseInterleaved(fs, args)
-	if err != nil {
-		return err
+func newRmCmd() *cobra.Command {
+	var all, force, dryRun bool
+	cmd := &cobra.Command{
+		Use:   "rm <vm>... | --all",
+		Short: "Remove VMs and all their host state",
+		Long:  "Remove VMs and all their host state (overlay, keys, launchers). Running VMs are stopped first.",
+		Example: `  microvm rm devbox
+  microvm rm --all --dry-run`,
+		Args: cobra.ArbitraryArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runRm(args, all, force, dryRun)
+		},
 	}
+	cmd.Flags().BoolVar(&all, "all", false, "remove every defined VM")
+	cmd.Flags().BoolVarP(&force, "force", "f", false, "remove even if a VM cannot be stopped")
+	cmd.Flags().BoolVarP(&dryRun, "dry-run", "n", false, "show what would be removed, without removing it")
+	return cmd
+}
+
+func runRm(pos []string, all, force, dryRun bool) error {
 	names := pos
 	e, err := newEngine()
 	if err != nil {
 		return err
 	}
-	if *all {
+	if all {
 		names = e.Loaded.VMNames()
 	}
 	if len(names) == 0 {
@@ -1691,7 +1458,7 @@ func cmdRm(args []string) error {
 			return err
 		}
 	}
-	if *dryRun {
+	if dryRun {
 		for _, name := range names {
 			fmt.Printf("would remove VM %q\n", name)
 		}
@@ -1699,7 +1466,7 @@ func cmdRm(args []string) error {
 	}
 	failed := 0
 	for _, name := range names {
-		if err := e.Rm(name, *force); err != nil {
+		if err := e.Rm(name, force); err != nil {
 			fmt.Fprintf(os.Stderr, "rm %s: %v\n", name, err)
 			failed++
 			continue
@@ -1716,21 +1483,18 @@ func cmdRm(args []string) error {
 // cmdSnapshot manages qcow2 snapshots of a VM's disk overlay:
 // list | create <tag> | restore <tag> | delete <tag> (aliases: save, rm).
 // Mutating actions require the VM to be stopped (qemu-img refuses an in-use image).
-func cmdSnapshot(args []string) error {
-	if err := helpOrNil(args, "usage: microvm snapshot <vm> [list | create <tag> | restore <tag> | delete <tag>]", "Manage qcow2 snapshots of a VM's disk overlay. The VM must be stopped to create, restore or delete.\n\nExample:\n  microvm snapshot devbox create before-upgrade"); err != nil {
-		return err
+func newSnapshotCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:     "snapshot <vm> [list | create <tag> | restore <tag> | delete <tag>]",
+		Short:   "Manage qcow2 snapshots of a VM's disk overlay",
+		Long:    "Manage qcow2 snapshots of a VM's disk overlay. The VM must be stopped to create, restore or delete.",
+		Example: `  microvm snapshot devbox create before-upgrade`,
+		Args:    cobra.RangeArgs(1, 3),
+		RunE:    func(cmd *cobra.Command, args []string) error { return runSnapshot(args) },
 	}
-	// Empty FlagSet: any flag is rejected instead of being read as a
-	// positional (e.g. `snapshot --bogus`).
-	fs := flag.NewFlagSet("snapshot", flag.ContinueOnError)
-	setUsage(fs, "usage: microvm snapshot <vm> [list | create <tag> | restore <tag> | delete <tag>]")
-	pos, err := parseInterleaved(fs, args)
-	if err != nil {
-		return err
-	}
-	if len(pos) < 1 || len(pos) > 3 {
-		return usageErr("usage: microvm snapshot <vm> [list | create <tag> | restore <tag> | delete <tag>]")
-	}
+}
+
+func runSnapshot(pos []string) error {
 	name := pos[0]
 	sub := "list"
 	tag := ""
@@ -1806,6 +1570,13 @@ func printStructured(format string, data any) error {
 	}
 }
 
+// addOutputFlags registers the shared -o/--output + --json flags.
+func addOutputFlags(cmd *cobra.Command, jsonFlag *bool, outFmt *string) {
+	cmd.Flags().BoolVar(jsonFlag, "json", false, "output as JSON (shorthand for -o json)")
+	cmd.Flags().StringVar(outFmt, "output", "text", "output format: text|json|yaml")
+	cmd.Flags().StringVarP(outFmt, "o", "o", "text", "shorthand for --output")
+}
+
 func outputFormat(out string, jsonFlag bool) (string, error) {
 	if jsonFlag {
 		return "json", nil
@@ -1820,19 +1591,27 @@ func outputFormat(out string, jsonFlag bool) (string, error) {
 	}
 }
 
-func cmdList(args []string) error {
-	fs := flag.NewFlagSet("list", flag.ContinueOnError)
-	setUsage(fs, "usage: microvm list [-o text|json|yaml] [--json]", "List sandboxes, running first. Alias: `ls`.\n\nExamples:\n  microvm ls\n  microvm ls -o json")
-	jsonFlag := fs.Bool("json", false, "output as JSON (shorthand for -o json)")
-	outFmt := fs.String("output", "text", "output format: text|json|yaml")
-	fs.StringVar(outFmt, "o", "text", "shorthand for --output")
-	if err := parseFlags(fs, args); err != nil {
-		return err
+func newListCmd() *cobra.Command {
+	var jsonFlag bool
+	var outFmt string
+	cmd := &cobra.Command{
+		Use:     "list",
+		Aliases: []string{"ls"},
+		Short:   "List sandboxes (running first)",
+		Long:    "List sandboxes, running first. Alias: `ls`.",
+		Example: `  microvm ls
+  microvm ls -o json`,
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runList(jsonFlag, outFmt)
+		},
 	}
-	if len(fs.Args()) > 0 {
-		return usageErr("usage: microvm list [-o text|json|yaml] [--json]")
-	}
-	format, ferr := outputFormat(*outFmt, *jsonFlag)
+	addOutputFlags(cmd, &jsonFlag, &outFmt)
+	return cmd
+}
+
+func runList(jsonFlag bool, outFmt string) error {
+	format, ferr := outputFormat(outFmt, jsonFlag)
 	if ferr != nil {
 		return ferr
 	}
@@ -1927,26 +1706,31 @@ func cmdList(args []string) error {
 	return nil
 }
 
-func cmdStatus(args []string) error {
-	fs := flag.NewFlagSet("status", flag.ContinueOnError)
-	setUsage(fs, "usage: microvm status [-o text|json|yaml] [--json] <vm>", "Show one VM's state (running, ssh port, QMP info). Alias: `inspect`.\n\nExample:\n  microvm status devbox")
-	jsonFlag := fs.Bool("json", false, "output as JSON (shorthand for -o json)")
-	outFmt := fs.String("output", "text", "output format: text|json|yaml")
-	fs.StringVar(outFmt, "o", "text", "shorthand for --output")
-	pos, err := parseInterleaved(fs, args)
-	if err != nil {
-		return err
+func newStatusCmd() *cobra.Command {
+	var jsonFlag bool
+	var outFmt string
+	cmd := &cobra.Command{
+		Use:     "status <vm>",
+		Aliases: []string{"inspect"},
+		Short:   "Show one VM's state (running, ssh port, QMP info)",
+		Long:    "Show one VM's state (running, ssh port, QMP info). Alias: `inspect`.",
+		Example: `  microvm status devbox`,
+		Args:    cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runStatus(args[0], jsonFlag, outFmt)
+		},
 	}
-	format, ferr := outputFormat(*outFmt, *jsonFlag)
+	addOutputFlags(cmd, &jsonFlag, &outFmt)
+	return cmd
+}
+
+func runStatus(name string, jsonFlag bool, outFmt string) error {
+	if verr := validateName(name); verr != nil {
+		return usageErr("%v", verr)
+	}
+	format, ferr := outputFormat(outFmt, jsonFlag)
 	if ferr != nil {
 		return ferr
-	}
-	name, err := requireVM(pos)
-	if err != nil {
-		return err
-	}
-	if len(pos) > 1 {
-		return usageErr("usage: microvm status [-o text|json|yaml] [--json] <vm>")
 	}
 	e, err := newEngine()
 	if err != nil {
@@ -2006,25 +1790,30 @@ func cmdStatus(args []string) error {
 	return nil
 }
 
-func cmdLogs(args []string) error {
-	fs := flag.NewFlagSet("logs", flag.ContinueOnError)
-	setUsage(fs, "usage: microvm logs [-n N] [-f|--follow] <vm>", "Tail the guest serial console. Without -f, a stopped VM prints its last lines and exits.\n\nExample:\n  microvm logs -n 100 devbox")
-	n := fs.Int("n", 100, "lines to show from the end")
-	follow := fs.Bool("follow", false, "follow the log even when the VM is stopped")
-	fs.BoolVar(follow, "f", false, "shorthand for --follow")
-	pos, err := parseInterleaved(fs, args)
-	if err != nil {
-		return err
+func newLogsCmd() *cobra.Command {
+	var n int
+	var follow bool
+	cmd := &cobra.Command{
+		Use:     "logs <vm>",
+		Short:   "Tail the guest serial console",
+		Long:    "Tail the guest serial console. Without -f, a stopped VM prints its last lines and exits.",
+		Example: `  microvm logs -n 100 devbox`,
+		Args:    cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runLogs(args[0], n, follow)
+		},
 	}
-	if *n < 1 {
+	cmd.Flags().IntVarP(&n, "n", "n", 100, "lines to show from the end")
+	cmd.Flags().BoolVarP(&follow, "follow", "f", false, "follow the log even when the VM is stopped")
+	return cmd
+}
+
+func runLogs(name string, n int, follow bool) error {
+	if n < 1 {
 		return usageErr("logs: -n must be at least 1")
 	}
-	name, err := requireVM(pos)
-	if err != nil {
-		return err
-	}
-	if len(pos) > 1 {
-		return usageErr("usage: microvm logs [-n N] [-f|--follow] <vm>")
+	if verr := validateName(name); verr != nil {
+		return usageErr("%v", verr)
 	}
 	st := vm.LoadState(name)
 	if st == nil || st.SerialLog == "" {
@@ -2032,14 +1821,14 @@ func cmdLogs(args []string) error {
 	}
 	// A stopped VM will never append again: print the tail and exit
 	// instead of hanging in follow mode (unless -f was given explicitly).
-	if !st.Running() && !*follow {
-		if err := followFile(st.SerialLog, *n, false); err != nil {
+	if !st.Running() && !follow {
+		if err := followFile(st.SerialLog, n, false); err != nil {
 			return err
 		}
-		fmt.Fprintf(os.Stderr, "VM %q not running — last %d lines\n", name, *n)
+		fmt.Fprintf(os.Stderr, "VM %q not running — last %d lines\n", name, n)
 		return nil
 	}
-	return followFile(st.SerialLog, *n, true)
+	return followFile(st.SerialLog, n, true)
 }
 
 // followFile tails a file and, when follow is true, keeps following it.
@@ -2102,21 +1891,30 @@ func followFile(path string, tailLines int, follow bool) error {
 // there is no project config. When starting from a project, the current
 // directory is mounted as the shared dir (unless one is already configured),
 // so "cd project && microvm shell" is a one-command dev workflow.
-func cmdShell(args []string) error {
-	fs := flag.NewFlagSet("shell", flag.ContinueOnError)
-	setUsage(fs, "usage: microvm shell [--time] [vm]", "Attach the serial console (Ctrl-] to detach); starts the VM if needed. Without a name: project mode.\n\nExamples:\n  microvm shell devbox\n  microvm shell")
-	timeFlag := fs.Bool("time", false, "print boot timing when starting")
-	if err := parseFlags(fs, args); err != nil {
-		return err
+func newShellCmd() *cobra.Command {
+	var timeFlag bool
+	cmd := &cobra.Command{
+		Use:     "shell [vm]",
+		Aliases: []string{"console"},
+		Short:   "Attach the serial console (starts the VM if needed)",
+		Long:    "Attach the serial console (Ctrl-] to detach); starts the VM if needed. Without a name: project mode.",
+		Example: `  microvm shell devbox
+  microvm shell`,
+		Args: cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runShell(args, timeFlag)
+		},
 	}
-	if len(fs.Args()) > 1 {
-		return usageErr("usage: microvm shell [--time] [vm]")
-	}
+	cmd.Flags().BoolVar(&timeFlag, "time", false, "print boot timing when starting")
+	return cmd
+}
+
+func runShell(pos []string, timeFlag bool) error {
 	e, err := newEngine()
 	if err != nil {
 		return err
 	}
-	name, err := resolveShellVM(e, fs.Args())
+	name, err := resolveShellVM(e, pos)
 	if err != nil {
 		return err
 	}
@@ -2125,7 +1923,7 @@ func cmdShell(args []string) error {
 		return attachConsole(sock)
 	}
 	injectTsAuthkey(e, name)
-	st, err := e.Start(name, vm.StartOptions{Time: *timeFlag})
+	st, err := e.Start(name, vm.StartOptions{Time: timeFlag})
 	if err != nil {
 		return err
 	}
@@ -2260,19 +2058,18 @@ func attachConsole(sock string) error {
 	return nil
 }
 
-func cmdBalloon(args []string) error {
-	if err := helpOrNil(args, "usage: microvm balloon <vm> <bytes|size> | stats", "Set the virtio-balloon size (guest gives up that much memory) or show balloon stats.\n\nExample:\n  microvm balloon devbox 512M"); err != nil {
-		return err
+func newBalloonCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:     "balloon <vm> <bytes|size> | stats",
+		Short:   "Set virtio-balloon size or show balloon stats",
+		Long:    "Set the virtio-balloon size (guest gives up that much memory) or show balloon stats.",
+		Example: `  microvm balloon devbox 512M`,
+		Args:    cobra.ExactArgs(2),
+		RunE:    func(cmd *cobra.Command, args []string) error { return runBalloon(args) },
 	}
-	fs := flag.NewFlagSet("balloon", flag.ContinueOnError)
-	setUsage(fs, "usage: microvm balloon <vm> <bytes|size> | stats")
-	pos, err := parseInterleaved(fs, args)
-	if err != nil {
-		return err
-	}
-	if len(pos) != 2 {
-		return usageErr("usage: microvm balloon <vm> <bytes|size> | stats")
-	}
+}
+
+func runBalloon(pos []string) error {
 	name, rest := pos[0], pos[1:]
 	st := vm.LoadState(name)
 	if st == nil || !st.Running() {
@@ -2312,13 +2109,18 @@ func cmdBalloon(args []string) error {
 // cmdMem resizes a virtio-mem VM's requested-size via QMP qom-set
 // (host-side property; the guest cannot grow on its own). Only valid
 // for memory_mode: virtio-mem VMs.
-func cmdMem(args []string) error {
-	if err := helpOrNil(args, "usage: microvm mem <vm> <size>", "Resize a virtio-mem VM's requested memory (host-side QMP qom-set).\n\nExample:\n  microvm mem devbox 6G"); err != nil {
-		return err
+func newMemCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:     "mem <vm> <size>",
+		Short:   "Resize a virtio-mem VM's requested memory",
+		Long:    "Resize a virtio-mem VM's requested memory (host-side QMP qom-set).",
+		Example: `  microvm mem devbox 6G`,
+		Args:    cobra.ExactArgs(2),
+		RunE:    func(cmd *cobra.Command, args []string) error { return runMem(args) },
 	}
-	if len(args) != 2 {
-		return usageErr("usage: microvm mem <vm> <size>")
-	}
+}
+
+func runMem(args []string) error {
 	name, sizeArg := args[0], args[1]
 	st := vm.LoadState(name)
 	if st == nil || !st.Running() {
@@ -2341,152 +2143,205 @@ func cmdMem(args []string) error {
 	return nil
 }
 
-func cmdSSH(args []string) error {
-	if err := helpOrNil(args, "usage: microvm ssh config-install|config-uninstall|refresh|<vm> [-- ssh-args]", "SSH into a VM, or manage the generated ~/.ssh/config include.\n\nExamples:\n  microvm ssh devbox\n  microvm ssh devbox -- uptime"); err != nil {
-		return err
+func newSSHCmd() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "ssh <vm> [-- ssh-args]",
+		Short: "SSH into a VM, or manage the generated ~/.ssh/config include",
+		Long:  "SSH into a VM, or manage the generated ~/.ssh/config include.",
+		Example: `  microvm ssh devbox
+  microvm ssh devbox -- uptime`,
+		Args: cobra.MinimumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runSSH(args)
+		},
 	}
-	if len(args) == 0 {
-		return usageErr("usage: microvm ssh config-install|config-uninstall|<vm> [-- ssh-args]")
-	}
-	switch args[0] {
-	case "config-install":
-		e, err := newEngine()
-		if err != nil {
-			return err
-		}
-		return sshcfg.Install(e.Loaded)
-	case "config-uninstall":
-		return sshcfg.Uninstall()
-	case "refresh":
-		e, err := newEngine()
-		if err != nil {
-			return err
-		}
-		out, err := sshcfg.Generate(e.Loaded)
-		if err != nil {
-			return err
-		}
-		fmt.Printf("regenerated %s\n", out)
-		return nil
-	case "key":
-		if len(args) < 2 {
-			return usageErr("usage: microvm ssh key add|list|rm <vm> [pubkey-file]")
-		}
-		switch args[1] {
-		case "add":
-			if len(args) != 4 {
-				return usageErr("usage: microvm ssh key add <vm> <pubkey-file>")
-			}
-			name, kf := args[2], args[3]
-			if err := validateName(name); err != nil {
-				return usageErr("%v", err)
-			}
-			data, err := os.ReadFile(kf)
-			if err != nil {
-				return err
-			}
-			boot := paths.BootstrapDir(name)
-			if err := os.MkdirAll(boot, 0o755); err != nil {
-				return err
-			}
-			dst := filepath.Join(boot, "cli-"+strconv.FormatInt(time.Now().Unix(), 10)+".pub")
-			if err := os.WriteFile(dst, data, 0o644); err != nil {
-				return err
-			}
-			fmt.Printf("key stored in %s — it will be injected on the next `microvm start %s`%s\n",
-				boot, name, liveHint(name))
-			return nil
-		case "list":
-			if len(args) != 3 {
-				return usageErr("usage: microvm ssh key list <vm>")
-			}
-			if err := validateName(args[2]); err != nil {
-				return usageErr("%v", err)
-			}
-			keys, _ := filepath.Glob(filepath.Join(paths.BootstrapDir(args[2]), "*.pub"))
-			sort.Strings(keys)
-			if len(keys) == 0 {
-				fmt.Printf("no staged ssh keys for VM %q (bootstrap dir empty)\n", args[2])
+	cmd.AddCommand(
+		&cobra.Command{
+			Use:   "config-install",
+			Short: "Install the generated ssh_config include in ~/.ssh/config",
+			Args:  cobra.NoArgs,
+			RunE: func(cmd *cobra.Command, args []string) error {
+				e, err := newEngine()
+				if err != nil {
+					return err
+				}
+				return sshcfg.Install(e.Loaded)
+			},
+		},
+		&cobra.Command{
+			Use:   "config-uninstall",
+			Short: "Remove the generated ssh_config include from ~/.ssh/config",
+			Args:  cobra.NoArgs,
+			RunE:  func(cmd *cobra.Command, args []string) error { return sshcfg.Uninstall() },
+		},
+		&cobra.Command{
+			Use:   "refresh",
+			Short: "Regenerate the generated ssh_config",
+			Args:  cobra.NoArgs,
+			RunE: func(cmd *cobra.Command, args []string) error {
+				e, err := newEngine()
+				if err != nil {
+					return err
+				}
+				out, err := sshcfg.Generate(e.Loaded)
+				if err != nil {
+					return err
+				}
+				fmt.Printf("regenerated %s\n", out)
 				return nil
-			}
-			for _, k := range keys {
-				fmt.Println(k)
-			}
+			},
+		},
+		newSSHKeyCmd(),
+	)
+	return cmd
+}
+
+func newSSHKeyCmd() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "key",
+		Short: "Manage staged ssh keys for a VM",
+		Args:  cobra.NoArgs,
+	}
+	add := &cobra.Command{
+		Use:   "add <vm> <pubkey-file>",
+		Short: "Stage a pubkey for injection on the next start",
+		Args:  cobra.ExactArgs(2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runSSHKeyAdd(args[0], args[1])
+		},
+	}
+	list := &cobra.Command{
+		Use:   "list <vm>",
+		Short: "List staged ssh keys for a VM",
+		Args:  cobra.ExactArgs(1),
+		RunE:  func(cmd *cobra.Command, args []string) error { return runSSHKeyList(args[0]) },
+	}
+	rm := &cobra.Command{
+		Use:   "rm <vm> <staged-key-name>",
+		Short: "Remove a staged ssh key",
+		Args:  cobra.ExactArgs(2),
+		RunE:  func(cmd *cobra.Command, args []string) error { return runSSHKeyRm(args[0], args[1]) },
+	}
+	cmd.AddCommand(add, list, rm)
+	return cmd
+}
+
+func runSSHKeyAdd(name, kf string) error {
+	{
+		if err := validateName(name); err != nil {
+			return usageErr("%v", err)
+		}
+		data, err := os.ReadFile(kf)
+		if err != nil {
+			return err
+		}
+		boot := paths.BootstrapDir(name)
+		if err := os.MkdirAll(boot, 0o755); err != nil {
+			return err
+		}
+		dst := filepath.Join(boot, "cli-"+strconv.FormatInt(time.Now().Unix(), 10)+".pub")
+		if err := os.WriteFile(dst, data, 0o644); err != nil {
+			return err
+		}
+		fmt.Printf("key stored in %s — it will be injected on the next `microvm start %s`%s\n",
+			boot, name, liveHint(name))
+		return nil
+	}
+}
+
+func runSSHKeyList(name string) error {
+	{
+		if err := validateName(name); err != nil {
+			return usageErr("%v", err)
+		}
+		keys, _ := filepath.Glob(filepath.Join(paths.BootstrapDir(name), "*.pub"))
+		sort.Strings(keys)
+		if len(keys) == 0 {
+			fmt.Printf("no staged ssh keys for VM %q (bootstrap dir empty)\n", name)
 			return nil
-		case "rm":
-			if len(args) != 4 {
-				return usageErr("usage: microvm ssh key rm <vm> <staged-key-name>")
-			}
-			if err := validateName(args[2]); err != nil {
-				return usageErr("%v", err)
-			}
-			// Only remove a file directly inside the bootstrap dir
-			// (basename, no traversal).
-			dst := filepath.Join(paths.BootstrapDir(args[2]), filepath.Base(args[3]))
-			if err := os.Remove(dst); err != nil {
-				return err
-			}
-			fmt.Printf("removed staged ssh key %s for VM %q\n", dst, args[2])
-			return nil
 		}
-		return usageErr("usage: microvm ssh key add|list|rm <vm> [pubkey-file]")
-	}
-	// default: ssh into VM
-	e, err := newEngine()
-	if err != nil {
-		return err
-	}
-	name := args[0]
-	rest := args[1:]
-	conn, err := sshcfg.ResolveConn(e.Loaded, name)
-	if err != nil {
-		return err
-	}
-	sshArgs := []string{
-		"-p", strconv.Itoa(conn.Port),
-		"-o", "StrictHostKeyChecking=accept-new",
-		"-o", "UserKnownHostsFile=/dev/null",
-		// Fail fast instead of hanging when the guest is wedged (e.g. an
-		// agent OOM-thrashing the kernel before sshd can even banner).
-		"-o", "ConnectTimeout=5",
-		"-o", "ServerAliveInterval=5",
-		"-o", "ServerAliveCountMax=3",
-		// connection multiplexing: the first ssh becomes a persistent master,
-		// later ones ride the same connection (~4ms instead of a full handshake)
-		"-o", "ControlMaster=auto",
-		"-o", "ControlPath=" + filepath.Join(paths.VMStateDir(name), "ssh.ctl"),
-		"-o", "ControlPersist=60s",
-		"-o", "LogLevel=ERROR",
-	}
-	for _, id := range conn.Identity {
-		sshArgs = append(sshArgs, "-i", id)
-	}
-	target := conn.User + "@" + conn.Host
-	restArgs := rest
-	if i := indexOf(rest, "--"); i >= 0 {
-		restArgs = rest[i+1:]
-	}
-	full := append([]string{}, sshArgs...)
-	if len(restArgs) > 0 {
-		remote := quoteArgs(restArgs)
-		// run the command in the VM's workspace, as `exec` does, when it has one
-		if ws := guestWorkspace(conn.VM); ws != "" {
-			remote = "cd " + shQuote(ws) + " 2>/dev/null; " + remote
+		for _, k := range keys {
+			fmt.Println(k)
 		}
-		full = append(full, target, remote)
-	} else {
-		full = append(full, target)
+		return nil
 	}
-	cmd := exec.CommandContext(signalCtx, "ssh", full...)
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-	if err := cmd.Run(); err != nil {
-		var ee *exec.ExitError
-		if errors.As(err, &ee) && ee.ExitCode() != 0 {
-			os.Exit(ee.ExitCode())
+}
+
+func runSSHKeyRm(name, staged string) error {
+	{
+		if err := validateName(name); err != nil {
+			return usageErr("%v", err)
 		}
-		return err
+		// Only remove a file directly inside the bootstrap dir
+		// (basename, no traversal).
+		dst := filepath.Join(paths.BootstrapDir(name), filepath.Base(staged))
+		if err := os.Remove(dst); err != nil {
+			return err
+		}
+		fmt.Printf("removed staged ssh key %s for VM %q\n", dst, name)
+		return nil
 	}
-	return nil
+}
+
+func runSSH(args []string) error {
+	{
+		// ssh into VM
+		e, err := newEngine()
+		if err != nil {
+			return err
+		}
+		name := args[0]
+		rest := args[1:]
+		conn, err := sshcfg.ResolveConn(e.Loaded, name)
+		if err != nil {
+			return err
+		}
+		sshArgs := []string{
+			"-p", strconv.Itoa(conn.Port),
+			"-o", "StrictHostKeyChecking=accept-new",
+			"-o", "UserKnownHostsFile=/dev/null",
+			// Fail fast instead of hanging when the guest is wedged (e.g. an
+			// agent OOM-thrashing the kernel before sshd can even banner).
+			"-o", "ConnectTimeout=5",
+			"-o", "ServerAliveInterval=5",
+			"-o", "ServerAliveCountMax=3",
+			// connection multiplexing: the first ssh becomes a persistent master,
+			// later ones ride the same connection (~4ms instead of a full handshake)
+			"-o", "ControlMaster=auto",
+			"-o", "ControlPath=" + filepath.Join(paths.VMStateDir(name), "ssh.ctl"),
+			"-o", "ControlPersist=60s",
+			"-o", "LogLevel=ERROR",
+		}
+		for _, id := range conn.Identity {
+			sshArgs = append(sshArgs, "-i", id)
+		}
+		target := conn.User + "@" + conn.Host
+		restArgs := rest
+		if i := indexOf(rest, "--"); i >= 0 {
+			restArgs = rest[i+1:]
+		}
+		full := append([]string{}, sshArgs...)
+		if len(restArgs) > 0 {
+			remote := quoteArgs(restArgs)
+			// run the command in the VM's workspace, as `exec` does, when it has one
+			if ws := guestWorkspace(conn.VM); ws != "" {
+				remote = "cd " + shQuote(ws) + " 2>/dev/null; " + remote
+			}
+			full = append(full, target, remote)
+		} else {
+			full = append(full, target)
+		}
+		cmd := exec.CommandContext(signalCtx, "ssh", full...)
+		cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+		if err := cmd.Run(); err != nil {
+			var ee *exec.ExitError
+			if errors.As(err, &ee) && ee.ExitCode() != 0 {
+				os.Exit(ee.ExitCode())
+			}
+			return err
+		}
+		return nil
+	}
 }
 
 func liveHint(name string) string {
@@ -2512,9 +2367,19 @@ const vsockPortOffset = 1024
 // runs independently of SSH). The guest needs XDG_RUNTIME_DIR for waypipe's
 // runtime socket; init creates /run/user/<uid> and the guest uid matches the
 // host uid (see provision.sh).
-func cmdGUI(args []string) error {
-	if err := helpOrNil(args, "usage: microvm gui [--no-gpu] <vm> -- <app> [args...]", "Run a GUI app from a gui: true VM on the host desktop (via waypipe/vsock).\n\nExample:\n  microvm gui dev -- foot"); err != nil {
-		return err
+func newGUICmd() *cobra.Command {
+	var noGPU bool
+	cmd := &cobra.Command{
+		Use:     "gui <vm> -- <app> [args...]",
+		Short:   "Run a GUI app in a (gui: true) VM on the host desktop",
+		Long:    "Run a GUI app from a gui: true VM on the host desktop (via waypipe/vsock).",
+		Example: `  microvm gui dev -- foot`,
+		Args:    cobra.MinimumNArgs(2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			// Cobra consumes `--`; the VM name is the first positional,
+			// everything after it is the guest app + its arguments.
+			return runGUI(args[0], args[1:], noGPU)
+		},
 	}
 	// --no-gpu blocks waypipe's DMABUF (GPU-memory) transfers, falling back to
 	// shared memory. Needed for apps rendering through virtio-gpu Venus: their
@@ -2522,18 +2387,11 @@ func cmdGUI(args []string) error {
 	// (ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT), which kills the
 	// Wayland connection. The guest still renders on the GPU (Venus); only the
 	// host transfer path changes from zero-copy dmabuf to a shm copy.
-	fs := flag.NewFlagSet("gui", flag.ContinueOnError)
-	setUsage(fs, "usage: microvm gui [--no-gpu] <vm> -- <app> [args...]", "Run a GUI app from a gui: true VM on the host desktop (via waypipe/vsock).\n\nExample:\n  microvm gui dev -- foot")
-	noGPU := fs.Bool("no-gpu", false, "block DMABUF transfers (shared-memory fallback for Venus apps)")
-	before, app := splitDashDash(args)
-	pos, err := parseInterleaved(fs, before)
-	if err != nil {
-		return err
-	}
-	if len(pos) != 1 || len(app) == 0 {
-		return usageErr("usage: microvm gui [--no-gpu] <vm> -- <app> [args...]")
-	}
-	name := pos[0]
+	cmd.Flags().BoolVar(&noGPU, "no-gpu", false, "block DMABUF transfers (shared-memory fallback for Venus apps)")
+	return cmd
+}
+
+func runGUI(name string, app []string, noGPU bool) error {
 
 	st := vm.LoadState(name)
 	if st == nil || !st.Running() {
@@ -2555,7 +2413,7 @@ func cmdGUI(args []string) error {
 	}
 	defer os.Remove(clientLog.Name()) //nolint:errcheck
 	clientArgs := []string{"--vsock", "-s", strconv.Itoa(port)}
-	if *noGPU {
+	if noGPU {
 		clientArgs = append(clientArgs, "--no-gpu")
 	}
 	client := exec.Command("waypipe", append(clientArgs, "client")...)
@@ -2598,7 +2456,7 @@ func cmdGUI(args []string) error {
 		quoted[i] = shellQuote(a)
 	}
 	gpuArg := ""
-	if *noGPU {
+	if noGPU {
 		gpuArg = "--no-gpu "
 	}
 	remote := fmt.Sprintf("XDG_RUNTIME_DIR=/run/user/%d waypipe --vsock -s 2:%d %sserver %s",
@@ -2656,89 +2514,6 @@ func splitDashDash(args []string) (before, after []string) {
 	return args, nil
 }
 
-// parseInterleaved parses flags interleaved with positional arguments, unlike
-// flag.FlagSet.Parse which stops at the first non-flag (so `run opencode -e
-// K=V .` used to swallow -e as a command token). Positionals are returned in
-// order. The caller must split off anything after "--" first.
-func parseInterleaved(fs *flag.FlagSet, args []string) ([]string, error) {
-	if helpRequested(args) {
-		printFlagHelp(fs)
-		return nil, errHelpRequested
-	}
-	var pos []string
-	rest := args
-	for len(rest) > 0 {
-		if err := fs.Parse(rest); err != nil {
-			if errors.Is(err, flag.ErrHelp) {
-				return nil, errHelpRequested
-			}
-			return nil, errFlagParse
-		}
-		if len(fs.Args()) == 0 {
-			break
-		}
-		pos = append(pos, fs.Args()[0])
-		rest = fs.Args()[1:]
-	}
-	return pos, nil
-}
-
-type flagGroup struct {
-	title string
-	names []string
-}
-
-// printGroupedFlags prints FlagSet defaults grouped by heading (long
-// names only, short aliases in parentheses) instead of the alphabetical
-// PrintDefaults wall.
-func printGroupedFlags(fs *flag.FlagSet, groups []flagGroup) {
-	seen := map[string]bool{}
-	for _, g := range groups {
-		var lines []string
-		for _, name := range g.names {
-			f := fs.Lookup(name)
-			if f == nil || seen[name] {
-				continue
-			}
-			seen[name] = true
-			line := "  -" + name
-			if f.DefValue != zeroDefValue(f) {
-				line += fmt.Sprintf(" (default %s)", f.DefValue)
-			}
-			if f.Usage != "" {
-				line += "  " + f.Usage
-			}
-			lines = append(lines, line)
-		}
-		if len(lines) > 0 {
-			fmt.Fprintln(fs.Output(), g.title+":")
-			for _, l := range lines {
-				fmt.Fprintln(fs.Output(), l)
-			}
-			fmt.Fprintln(fs.Output())
-		}
-	}
-	// Any flag not listed in a group goes last, ungrouped.
-	fs.VisitAll(func(f *flag.Flag) {
-		if seen[f.Name] {
-			return
-		}
-		seen[f.Name] = true
-		fmt.Fprintf(fs.Output(), "  -%s  %s\n", f.Name, f.Usage)
-	})
-}
-
-func zeroDefValue(f *flag.Flag) string {
-	// Compare by value only: the concrete flag.Value types are unexported,
-	// and these literals cover every flag type used in this CLI.
-	switch f.DefValue {
-	case "false", "0", "0s", `""`, "":
-		return f.DefValue
-	default:
-		return ""
-	}
-}
-
 // classifyRunPositional splits `run` positional arguments into a primary
 // workspace, extra mounts, guest command tokens, and at most one
 // positional template name (a known template before any command token).
@@ -2787,89 +2562,93 @@ func classifyRunPositional(posArgs []string, findTemplate func(string) (config.S
 // The VM persists across terminals (spec.yaml in its state dir). By default the
 // VM is stopped when the attached session ends (you started it); a VM that was
 // already running is left running (you joined it). -d never stops it.
-func cmdRun(args []string) error {
-	fs := flag.NewFlagSet("run", flag.ContinueOnError)
-	fs.Usage = func() {
-		fmt.Fprintln(fs.Output(), "usage: microvm run [flags] [dir] [-- command...]")
-		fmt.Fprintln(fs.Output())
-		printGroupedFlags(fs, []flagGroup{
-			{"Sandbox", []string{"name", "template", "base", "from", "detach", "wait", "rm", "clone", "autostart", "create", "shared", "workdir", "group"}},
-			{"Resources", []string{"cpus", "mem", "max-mem", "init"}},
-			{"Network", []string{"vpn", "wg-conf", "forward"}},
-			{"Sharing", []string{"mount", "ssh-key", "ssh-user", "allow-sensitive"}},
-			{"Session", []string{"console", "env", "env-file", "time"}},
-		})
-		fmt.Fprintln(fs.Output(), `
-examples:
-  microvm run --name my-sandbox .
+type runFlags struct {
+	name, group, tmpl, base, from, vpn, wgConf, initMode, memS, maxMemS, sshKey, sshUser, shared, workdir string
+	cpus                                                                                                  int
+	detach, wait, create, clone, autostart, rm, allowSensitive, console, timeFlag                         bool
+	fwdFlags                                                                                              forwardList
+	envFlags, envFiles                                                                                    envList
+	mountFlags                                                                                            mountList
+}
+
+func newRunCmd() *cobra.Command {
+	var rf runFlags
+	cmd := &cobra.Command{
+		Use:   "run [flags] [dir] [-- command...]",
+		Short: "Create/reconnect a named sandbox (workspace mounted at the same path in the guest), then attach a shell",
+		Long: `Create (or reconnect to) a named sandbox with the workspace mounted at
+the same absolute path inside the guest, then attach an interactive shell.
+
+The VM persists across terminals (spec.yaml in its state dir). By default
+the VM is stopped when the attached session ends (you started it); a VM
+that was already running is left running (you joined it). -d never stops it.`,
+		Example: `  microvm run --name my-sandbox .
   microvm run -d --name srv .
   microvm run --rm --name tmp .
-  microvm run --name x -- make build`)
+  microvm run --name x -- make build`,
+		Args: cobra.ArbitraryArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			flagSet := map[string]bool{}
+			cmd.Flags().Visit(func(f *pflag.Flag) { flagSet[f.Name] = true })
+			return runRun(args, &rf, flagSet)
+		},
 	}
 	// every flag has a long and a short form; both write the same variable.
-	name := fs.String("name", "", "sandbox name (default: workspace dir basename)")
-	fs.StringVar(name, "n", "", "shorthand for --name")
-	group := fs.String("group", "", "VM group (group-scoped secrets apply to all VMs in the group)")
-	tmpl := fs.String("template", "", "config template preset (templates: in microvm.yaml), comma-separated list allowed")
-	fs.StringVar(tmpl, "t", "", "shorthand for --template")
-	fs.StringVar(tmpl, "use", "", "alias for --template (compose presets via use:)")
-	base := fs.String("base", config.DefaultBase, "rootfs template (debian|ubuntu|alpine)")
-	from := fs.String("from", "", "layer or template to build on (a layers: entry)")
-	fs.StringVar(from, "f", "", "shorthand for --from")
-	vpn := fs.String("vpn", "none", "none|wg|tailscale|openconnect (built-in VPN layer)")
-	fs.StringVar(vpn, "v", "none", "shorthand for --vpn")
-	wgConf := fs.String("wg-conf", "", "wg: host path to a WireGuard .conf delivered read-only into the guest")
+	cmd.Flags().StringVarP(&rf.name, "name", "n", "", "sandbox name (default: workspace dir basename)")
+	cmd.Flags().StringVar(&rf.group, "group", "", "VM group (group-scoped secrets apply to all VMs in the group)")
+	cmd.Flags().StringVarP(&rf.tmpl, "template", "t", "", "config template preset (templates: in microvm.yaml), comma-separated list allowed")
+	cmd.Flags().StringVar(&rf.tmpl, "use", "", "alias for --template (compose presets via use:)")
+	cmd.Flags().StringVar(&rf.base, "base", config.DefaultBase, "rootfs template (debian|ubuntu|alpine)")
+	cmd.Flags().StringVarP(&rf.from, "from", "f", "", "layer or template to build on (a layers: entry)")
+	cmd.Flags().StringVarP(&rf.vpn, "vpn", "v", "none", "none|wg|tailscale|openconnect (built-in VPN layer)")
+	cmd.Flags().StringVar(&rf.wgConf, "wg-conf", "", "wg: host path to a WireGuard .conf delivered read-only into the guest")
 	// NOTE: tailscale auth keys deliberately have no CLI flag (argv leaks
 	// into history/ps). Store one with `microvm secret set TS_AUTHKEY`
 	// (stdin → keyring); injectTsAuthkey picks it up at start.
-	initMode := fs.String("init", "auto", "auto|busybox|systemd|/path")
-	cpus := fs.Int("cpus", 2, "vCPUs")
-	fs.IntVar(cpus, "c", 2, "shorthand for --cpus")
-	memS := fs.String("mem", "2G", "start memory")
-	fs.StringVar(memS, "m", "2G", "shorthand for --mem")
-	maxMemS := fs.String("max-mem", "4G", "max memory")
-	fs.StringVar(maxMemS, "M", "4G", "shorthand for --max-mem")
-	detachFlag := fs.Bool("detach", false, "start in the background and return without attaching (VM keeps running)")
-	fs.BoolVar(detachFlag, "d", false, "shorthand for --detach")
-	waitFlag := fs.Bool("wait", false, "with -d: wait for the guest ready marker before returning (exit 1 on timeout)")
-	createFlag := fs.Bool("create", false, "create the workspace directory if it does not exist")
-	clone := fs.Bool("clone", false, "clone the workspace git repo into the guest (host tree stays read-only)")
-	fs.BoolVar(clone, "l", false, "shorthand for --clone")
-	autostart := fs.Bool("autostart", false, "start this VM automatically at boot (systemd user service)")
-	fs.BoolVar(autostart, "a", false, "shorthand for --autostart")
-	sshKey := fs.String("ssh-key", "", "pubkey file for ssh access (default: auto-detect ~/.ssh/*.pub)")
-	fs.StringVar(sshKey, "i", "", "shorthand for --ssh-key")
-	sshUser := fs.String("ssh-user", "guest", "guest user")
-	fs.StringVar(sshUser, "u", "guest", "shorthand for --ssh-user")
-	var fwdFlags forwardList
-	fs.Var(&fwdFlags, "forward", "host:guest[/proto] port forward (repeatable)")
-	fs.Var(&fwdFlags, "p", "shorthand for --forward (repeatable)")
-	rmFlag := fs.Bool("rm", false, "throwaway: ephemeral snapshot + remove all state when the session ends")
-	fs.BoolVar(rmFlag, "r", false, "shorthand for --rm")
-	allowSensitive := fs.Bool("allow-sensitive", false, "allow a workspace overlapping host state/config/credential dirs (~/.ssh, ~/.config/microvm, state)")
-	console := fs.Bool("console", false, "attach the serial console instead of ssh")
-	fs.BoolVar(console, "s", false, "shorthand for --console")
-	timeFlag := fs.Bool("time", false, "print boot timing")
-	shared := fs.String("shared", "", "workspace dir (default: current dir; a positional path also works)")
-	workdir := fs.String("workdir", "", "directory to start the session in (relative to the workspace)")
-	fs.StringVar(workdir, "w", "", "shorthand for --workdir")
-	var envFlags envList
-	fs.Var(&envFlags, "env", "environment variable KEY=VALUE (or bare KEY: value from host env) for the session (repeatable)")
-	fs.Var(&envFlags, "e", "shorthand for --env (repeatable)")
-	var envFiles envList
-	fs.Var(&envFiles, "env-file", "env file with KEY=VALUE lines for the session (repeatable)")
-	var mountFlags mountList
-	fs.Var(&mountFlags, "mount", "extra workspace HOST[:TARGET][:ro] (repeatable)")
-	// flags may be interleaved with positionals (`run opencode -e K=V .`);
-	// anything after "--" is the guest command, never flags.
-	before, cmdArgs := splitDashDash(args)
-	posArgs, err := parseInterleaved(fs, before)
-	if err != nil {
-		return err
+	cmd.Flags().StringVar(&rf.initMode, "init", "auto", "auto|busybox|systemd|/path")
+	cmd.Flags().IntVarP(&rf.cpus, "cpus", "c", 2, "vCPUs")
+	cmd.Flags().StringVarP(&rf.memS, "mem", "m", "2G", "start memory")
+	cmd.Flags().StringVarP(&rf.maxMemS, "max-mem", "M", "4G", "max memory")
+	cmd.Flags().BoolVarP(&rf.detach, "detach", "d", false, "start in the background and return without attaching (VM keeps running)")
+	cmd.Flags().BoolVar(&rf.wait, "wait", false, "with -d: wait for the guest ready marker before returning (exit 1 on timeout)")
+	cmd.Flags().BoolVar(&rf.create, "create", false, "create the workspace directory if it does not exist")
+	cmd.Flags().BoolVarP(&rf.clone, "clone", "l", false, "clone the workspace git repo into the guest (host tree stays read-only)")
+	cmd.Flags().BoolVarP(&rf.autostart, "autostart", "a", false, "start this VM automatically at boot (systemd user service)")
+	cmd.Flags().StringVarP(&rf.sshKey, "ssh-key", "i", "", "pubkey file for ssh access (default: auto-detect ~/.ssh/*.pub)")
+	cmd.Flags().StringVarP(&rf.sshUser, "ssh-user", "u", "guest", "guest user")
+	cmd.Flags().VarP(&rf.fwdFlags, "forward", "p", "host:guest[/proto] port forward (repeatable)")
+	cmd.Flags().BoolVarP(&rf.rm, "rm", "r", false, "throwaway: ephemeral snapshot + remove all state when the session ends")
+	cmd.Flags().BoolVar(&rf.allowSensitive, "allow-sensitive", false, "allow a workspace overlapping host state/config/credential dirs (~/.ssh, ~/.config/microvm, state)")
+	cmd.Flags().BoolVarP(&rf.console, "console", "s", false, "attach the serial console instead of ssh")
+	cmd.Flags().BoolVar(&rf.timeFlag, "time", false, "print boot timing")
+	cmd.Flags().StringVar(&rf.shared, "shared", "", "workspace dir (default: current dir; a positional path also works)")
+	cmd.Flags().StringVarP(&rf.workdir, "workdir", "w", "", "directory to start the session in (relative to the workspace)")
+	cmd.Flags().VarP(&rf.envFlags, "env", "e", "environment variable KEY=VALUE (or bare KEY: value from host env) for the session (repeatable)")
+	cmd.Flags().Var(&rf.envFiles, "env-file", "env file with KEY=VALUE lines for the session (repeatable)")
+	cmd.Flags().Var(&rf.mountFlags, "mount", "extra workspace HOST[:TARGET][:ro] (repeatable)")
+	return cmd
+}
+
+func newCreateCmd() *cobra.Command {
+	cmd := newRunCmd()
+	cmd.Use = "create"
+	cmd.Hidden = true
+	cmd.Short = "Alias for `run -d`"
+	cmd.PreRun = func(cmd *cobra.Command, args []string) {
+		// Equivalent to `run -d`: force detach unless explicitly set.
+		_ = cmd.Flags().Set("detach", "true")
 	}
-	detach := *detachFlag
-	flagSet := map[string]bool{}
-	fs.Visit(func(f *flag.Flag) { flagSet[f.Name] = true })
+	return cmd
+}
+
+func runRun(args []string, rf *runFlags, flagSet map[string]bool) error {
+	// Cobra has already parsed flags (interspersed); args are positionals
+	// only, with `--` consumed. Guest command tokens are therefore
+	// positionals after the workspace, handled by classifyRunPositional.
+	posArgs := args
+	cmdArgs := []string{}
+	detach := rf.detach
+
 	e, err := newEngine()
 	if err != nil {
 		return err
@@ -2880,8 +2659,8 @@ examples:
 	}
 	explicitShell := false
 	if workspace == "" {
-		if *shared != "" {
-			workspace = *shared
+		if rf.shared != "" {
+			workspace = rf.shared
 		} else {
 			cwd, err := os.Getwd()
 			if err != nil {
@@ -2895,7 +2674,7 @@ examples:
 		return err
 	}
 	if fi, serr := os.Stat(ws); serr != nil {
-		if !*createFlag {
+		if !rf.create {
 			return fmt.Errorf("workspace %s does not exist (pass --create to create it)", ws)
 		}
 		if err := os.MkdirAll(ws, 0o755); err != nil {
@@ -2906,9 +2685,9 @@ examples:
 	}
 	if detach {
 		switch {
-		case *rmFlag:
+		case rf.rm:
 			return usageErr("-d and --rm conflict: a detached VM is kept running, --rm removes it at session end")
-		case *console:
+		case rf.console:
 			return usageErr("-d and --console conflict: detach returns immediately, console attaches")
 		case len(cmdArgs) > 0:
 			return usageErr("-d with a guest command after -- is not supported: use --wait, or attach later")
@@ -2937,7 +2716,7 @@ examples:
 		}
 	}
 
-	vmName := *name
+	vmName := rf.name
 	if vmName == "" {
 		vmName = filepath.Base(ws)
 		if vmName == "" || vmName == "." || vmName == string(filepath.Separator) {
@@ -2964,31 +2743,31 @@ examples:
 		if !flagSet["cpus"] && !flagSet["c"] {
 			if v, ok := os.LookupEnv("MICROVM_CPUS"); ok && v != "" {
 				if n, cerr := strconv.Atoi(v); cerr == nil && n >= 1 {
-					*cpus = n
+					rf.cpus = n
 					flagSet["cpus"] = true
 				}
 			}
 		}
 		if !flagSet["mem"] && !flagSet["m"] {
 			if v, ok := os.LookupEnv("MICROVM_MEM"); ok && v != "" {
-				*memS = v
+				rf.memS = v
 				flagSet["mem"] = true
 			}
 		}
 		if !flagSet["base"] {
 			if v, ok := os.LookupEnv("MICROVM_BASE"); ok && v != "" {
-				*base = v
+				rf.base = v
 				flagSet["base"] = true
 			}
 		}
 		if !flagSet["template"] && !flagSet["t"] && !flagSet["use"] {
 			if v, ok := os.LookupEnv("MICROVM_TEMPLATE"); ok && v != "" {
-				*tmpl = v
+				rf.tmpl = v
 				flagSet["template"] = true
 			}
 		}
 		if flagSet["template"] || flagSet["t"] || flagSet["use"] {
-			for _, part := range strings.Split(*tmpl, ",") {
+			for _, part := range strings.Split(rf.tmpl, ",") {
 				part = strings.TrimSpace(part)
 				if part != "" {
 					spec.Use.Items = append(spec.Use.Items, part)
@@ -3003,33 +2782,34 @@ examples:
 			spec.Use.Set = true
 		}
 		if flagSet["base"] {
-			spec.Base = *base
+			spec.Base = rf.base
 		}
 		if flagSet["cpus"] || flagSet["c"] {
-			spec.CPUs = cpus
+			c := rf.cpus
+			spec.CPUs = &c
 		}
 		if flagSet["mem"] || flagSet["m"] {
-			mem, perr := config.ParseSize(*memS)
+			mem, perr := config.ParseSize(rf.memS)
 			if perr != nil {
 				return perr
 			}
 			spec.Mem = m2s(int(mem))
 		}
 		if flagSet["max-mem"] || flagSet["M"] {
-			maxMem, perr := config.ParseSize(*maxMemS)
+			maxMem, perr := config.ParseSize(rf.maxMemS)
 			if perr != nil {
 				return perr
 			}
 			spec.MaxMem = m2s(int(maxMem))
 		}
 		if flagSet["vpn"] || flagSet["v"] {
-			spec.VPN = strPtr(*vpn)
+			spec.VPN = strPtr(rf.vpn)
 		}
 		if flagSet["init"] {
-			spec.Init = strPtr(*initMode)
+			spec.Init = strPtr(rf.initMode)
 		}
 		var forwards []config.Forward
-		for _, f := range fwdFlags {
+		for _, f := range rf.fwdFlags {
 			parsed, perr := parseForward(f)
 			if perr != nil {
 				return perr
@@ -3039,7 +2819,7 @@ examples:
 		if len(forwards) > 0 {
 			spec.Forwards = forwards
 		}
-		keys, kerr := resolveSSHKeys(*sshKey)
+		keys, kerr := resolveSSHKeys(rf.sshKey)
 		if kerr != nil {
 			return kerr
 		}
@@ -3051,17 +2831,17 @@ examples:
 		// defaults: ssh.user still applies.
 		spec.SSH = &config.SSHSpec{Keys: keys}
 		if flagSet["ssh-user"] || flagSet["u"] {
-			spec.SSH.User = *sshUser
+			spec.SSH.User = rf.sshUser
 		}
-		if *from != "" {
-			spec.From = *from
+		if rf.from != "" {
+			spec.From = rf.from
 		}
 		if flagSet["group"] {
-			spec.Group = strPtr(*group)
+			spec.Group = strPtr(rf.group)
 		}
 		var allMounts []config.Mount
 		allMounts = append(allMounts, extraMounts...)
-		for _, f := range mountFlags {
+		for _, f := range rf.mountFlags {
 			m, merr := config.ParseMountString(f)
 			if merr != nil {
 				return fmt.Errorf("invalid --mount %q: %w", f, merr)
@@ -3071,19 +2851,19 @@ examples:
 		if len(allMounts) > 0 {
 			spec.Mounts = allMounts
 		}
-		if *clone {
+		if rf.clone {
 			spec.SharedMode = strPtr("clone")
 		}
-		if *wgConf != "" {
-			spec.VpnConf = strPtr(*wgConf)
+		if rf.wgConf != "" {
+			spec.VpnConf = strPtr(rf.wgConf)
 		}
-		if *rmFlag {
+		if rf.rm {
 			spec.Ephemeral = boolPtr(true)
 		}
-		if *autostart {
+		if rf.autostart {
 			spec.Autostart = boolPtr(true)
 		}
-		if *allowSensitive {
+		if rf.allowSensitive {
 			spec.AllowSensitive = boolPtr(true)
 		}
 		// Validate the merged spec before persisting anything: an
@@ -3101,7 +2881,7 @@ examples:
 			delete(e.Loaded.Adhoc.VMs, vmName)
 			return serr
 		}
-		if *autostart {
+		if rf.autostart {
 			if aerr := enableAutostart(vmName); aerr != nil {
 				e.Logf("autostart: %v", aerr)
 			}
@@ -3111,7 +2891,7 @@ examples:
 	startedByUs := false
 	if !wasRunning {
 		injectTsAuthkey(e, vmName)
-		st, err = e.Start(vmName, vm.StartOptions{Time: *timeFlag})
+		st, err = e.Start(vmName, vm.StartOptions{Time: rf.timeFlag})
 		if err != nil {
 			return err
 		}
@@ -3132,11 +2912,11 @@ examples:
 				return
 			}
 			cleanedUp = true
-			if *rmFlag {
+			if rf.rm {
 				if rerr := e.Rm(vmName, false); rerr != nil {
 					fmt.Fprintf(os.Stderr, "rm: %v\n", rerr)
 				}
-				if *autostart {
+				if rf.autostart {
 					disableAutostart(vmName)
 				}
 			} else if serr := e.Stop(vmName); serr != nil {
@@ -3164,7 +2944,7 @@ examples:
 	if detach {
 		// -d returns as soon as QEMU is up; --wait additionally blocks
 		// until the guest reports MICROVM_READY (exit 1 on timeout).
-		if *waitFlag && !waitGuestReady(vmName, 25*time.Second) {
+		if rf.wait && !waitGuestReady(vmName, 25*time.Second) {
 			return guestNotReadyErr(vmName)
 		}
 		fmt.Printf("VM %q running (ssh: microvm ssh %s, port %d)\n", vmName, vmName, st.SSHPort)
@@ -3199,27 +2979,27 @@ examples:
 	}
 	// env_file: from config (defaults + VM) first; CLI
 	// --env-file then -e override it. Template env entries sit below both.
-	sessionEnv, envErr := mergeSessionEnv(append(append([]string{}, v.EnvFiles...), envFiles...), resolveBareSecrets(v, envFlags))
+	sessionEnv, envErr := mergeSessionEnv(append(append([]string{}, v.EnvFiles...), rf.envFiles...), resolveBareSecrets(v, rf.envFlags))
 	sessionEnv = withTemplateEnv(v, sessionEnv)
 	if envErr != nil {
 		return envErr
 	}
 	exitCode, aerr := runSession(e, vmName, sessionOpts{
-		workspace: guestWorkspace(v), workdir: *workdir, command: command,
+		workspace: guestWorkspace(v), workdir: rf.workdir, command: command,
 		// Only force a PTY when stdin is a terminal: `ssh -t` in a script or
 		// pipe (e.g. `run opencode . -- opencode run ...`) fails or breaks
 		// output capture. runSession still allocates one for a bare shell.
-		tty: term.IsTerminal(int(os.Stdin.Fd())), env: sessionEnv, console: *console,
+		tty: term.IsTerminal(int(os.Stdin.Fd())), env: sessionEnv, console: rf.console,
 	})
 
 	// Explicit cleanup here (not only in the defer) because os.Exit below
 	// skips defers; the defer above covers error returns before this point.
 	cleanedUp = true
-	if *rmFlag {
+	if rf.rm {
 		if rerr := e.Rm(vmName, false); rerr != nil {
 			fmt.Fprintf(os.Stderr, "rm: %v\n", rerr)
 		}
-		if *autostart {
+		if rf.autostart {
 			disableAutostart(vmName)
 		}
 		fmt.Printf("VM %q removed (throwaway session)\n", vmName)
@@ -3661,47 +3441,76 @@ func secretList() ([]string, error) {
 	return out, nil
 }
 
-// secretScopeFlags parses --vm/--group for secret subcommands.
-func secretScopeFlags(fs *flag.FlagSet, args []string) (secretScope, []string, error) {
-	var vm, group string
-	fs.StringVar(&vm, "vm", "", "store/lookup the secret for this VM only")
-	fs.StringVar(&group, "group", "", "store/lookup the secret for this VM group only")
-	pos, err := parseInterleaved(fs, args)
-	if err != nil {
-		return secretScope{}, nil, err
+func newSecretCmd() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "secret",
+		Short: "Host-side secret store (values from stdin)",
+		Long:  "Host-side secret store (OS keyring, falling back to 0600 files). Values are read from stdin only.",
+		Example: `  printf '%s' "$TOKEN" | microvm secret set TOKEN
+  microvm secret list`,
+		Args: cobra.NoArgs,
 	}
-	sc, err := parseSecretScope(vm, group)
-	if err != nil {
-		return secretScope{}, nil, usageErr("%v", err)
+	var setVM, setGroup string
+	setCmd := &cobra.Command{
+		Use:     "set [--vm <name>|--group <name>] <NAME>",
+		Short:   "Store a secret (value read from stdin)",
+		Long:    "Store a secret (OS keyring, falling back to a 0600 file). The value is read from stdin, never from argv.",
+		Example: `  printf '%s' "$TOKEN" | microvm secret set TOKEN --group dev`,
+		Args:    cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			sc, err := parseSecretScope(setVM, setGroup)
+			if err != nil {
+				return usageErr("%v", err)
+			}
+			return runSecretSet(sc, args[0])
+		},
 	}
-	return sc, pos, nil
+	setCmd.Flags().StringVar(&setVM, "vm", "", "store/lookup the secret for this VM only")
+	setCmd.Flags().StringVar(&setGroup, "group", "", "store/lookup the secret for this VM group only")
+	var listVM, listGroup string
+	var listJSON bool
+	var listOutFmt string
+	listCmd := &cobra.Command{
+		Use:     "list [-o text|json|yaml]",
+		Aliases: []string{"ls"},
+		Short:   "List stored secret names (values are never printed)",
+		Long:    "List stored secret names (values are never printed).",
+		Example: `  microvm secret list -o json`,
+		Args:    cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			sc, err := parseSecretScope(listVM, listGroup)
+			if err != nil {
+				return usageErr("%v", err)
+			}
+			return runSecretList(sc, listJSON, listOutFmt)
+		},
+	}
+	addOutputFlags(listCmd, &listJSON, &listOutFmt)
+	listCmd.Flags().StringVar(&listVM, "vm", "", "store/lookup the secret for this VM only")
+	listCmd.Flags().StringVar(&listGroup, "group", "", "store/lookup the secret for this VM group only")
+	var rmVM, rmGroup string
+	rmCmd := &cobra.Command{
+		Use:     "rm [--vm <name>|--group <name>] <NAME>",
+		Short:   "Delete a secret from the keyring and/or the file store",
+		Example: `  microvm secret rm TOKEN`,
+		Args:    cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			sc, err := parseSecretScope(rmVM, rmGroup)
+			if err != nil {
+				return usageErr("%v", err)
+			}
+			return runSecretRm(sc, args[0])
+		},
+	}
+	rmCmd.Flags().StringVar(&rmVM, "vm", "", "store/lookup the secret for this VM only")
+	rmCmd.Flags().StringVar(&rmGroup, "group", "", "store/lookup the secret for this VM group only")
+	cmd.AddCommand(setCmd, listCmd, rmCmd)
+	return cmd
 }
 
-func cmdSecret(args []string) error {
-	// Only a leading help flag shows the dispatcher usage; `secret set --help`
-	// goes through the set FlagSet (via secretScopeFlags) instead.
-	if len(args) > 0 && isHelpFlag(args[0]) {
-		fmt.Fprintln(os.Stdout, "usage: microvm secret set <NAME> [--vm <name>|--group <name>] | list | rm <NAME> [--vm|--group]  (value read from stdin)")
-		fmt.Fprintln(os.Stdout)
-		secretHelp := "Host-side secret store (OS keyring, falling back to 0600 files). Values are read from stdin only.\n\n" +
-			"Examples:\n  printf '%s' \"$TOKEN\" | microvm secret set TOKEN\n  microvm secret list"
-		fmt.Fprintln(os.Stdout, secretHelp)
-		return errHelpRequested
-	}
-	if len(args) == 0 {
-		return usageErr("usage: microvm secret set <NAME> [--vm <name>|--group <name>] | list | rm <NAME> [--vm|--group]  (value read from stdin)")
-	}
-	switch args[0] {
-	case "set":
-		fs := flag.NewFlagSet("secret set", flag.ContinueOnError)
-		setUsage(fs, "usage: microvm secret set [--vm <name>|--group <name>] <NAME>  (value read from stdin)", "Store a secret (OS keyring, falling back to a 0600 file). The value is read from stdin, never from argv.\n\nExample:\n  printf '%s' \"$TOKEN\" | microvm secret set TOKEN --group dev")
-		sc, rest, err := secretScopeFlags(fs, args[1:])
-		if err != nil {
-			return err
-		}
-		if len(rest) != 1 {
-			return usageErr("usage: microvm secret set [--vm <name>|--group <name>] <NAME>  (value read from stdin)")
-		}
+func runSecretSet(sc secretScope, name string) error {
+	{
+		rest := []string{name}
 		b, err := io.ReadAll(os.Stdin)
 		if err != nil {
 			return err
@@ -3714,20 +3523,12 @@ func cmdSecret(args []string) error {
 		}
 		fmt.Printf("secret %q stored (%s)\n", rest[0], sc.label())
 		return nil
-	case "list", "ls":
-		fs := flag.NewFlagSet("secret list", flag.ContinueOnError)
-		setUsage(fs, "usage: microvm secret list [-o text|json|yaml] [--vm <name>|--group <name>]", "List stored secret names (values are never printed).\n\nExample:\n  microvm secret list -o json")
-		jsonFlag := fs.Bool("json", false, "output as JSON (shorthand for -o json)")
-		outFmt := fs.String("output", "text", "output format: text|json|yaml")
-		fs.StringVar(outFmt, "o", "text", "shorthand for --output")
-		sc, rest, err := secretScopeFlags(fs, args[1:])
-		if err != nil {
-			return err
-		}
-		if len(rest) != 0 {
-			return usageErr("usage: microvm secret list [-o text|json|yaml] [--vm <name>|--group <name>]")
-		}
-		format, ferr := outputFormat(*outFmt, *jsonFlag)
+	}
+}
+
+func runSecretList(sc secretScope, jsonFlag bool, outFmt string) error {
+	{
+		format, ferr := outputFormat(outFmt, jsonFlag)
 		if ferr != nil {
 			return ferr
 		}
@@ -3762,27 +3563,17 @@ func cmdSecret(args []string) error {
 			fmt.Println(r.Scope + " " + r.Name)
 		}
 		return nil
-	case "rm":
-		fs := flag.NewFlagSet("secret rm", flag.ContinueOnError)
-		setUsage(fs, "usage: microvm secret rm [--vm <name>|--group <name>] <NAME>", "Delete a secret from the keyring and/or the file store.\n\nExample:\n  microvm secret rm TOKEN")
-		sc, rest, err := secretScopeFlags(fs, args[1:])
-		if err != nil {
-			return err
-		}
-		if len(rest) != 1 {
-			return usageErr("usage: microvm secret rm [--vm <name>|--group <name>] <NAME>")
-		}
+	}
+}
+
+func runSecretRm(sc secretScope, name string) error {
+	{
+		rest := []string{name}
 		if err := secretDelete(sc, rest[0]); err != nil {
 			return err
 		}
 		fmt.Printf("secret %q removed (%s)\n", rest[0], sc.label())
 		return nil
-	default:
-		msg := fmt.Sprintf("unknown secret subcommand %q (set|list|rm)", args[0])
-		if suggestion := suggestCommand(args[0], []string{"set", "list", "rm"}); suggestion != "" {
-			msg += fmt.Sprintf("\nDid you mean %q?", suggestion)
-		}
-		return usageErr("%s", msg)
 	}
 }
 
@@ -3842,12 +3633,14 @@ func withTemplateEnv(v *config.VM, sessionEnv []string) []string {
 type envList []string
 
 func (e *envList) String() string     { return strings.Join(*e, ",") }
+func (e *envList) Type() string       { return "string" }
 func (e *envList) Set(v string) error { *e = append(*e, v); return nil }
 
 // mountList collects repeatable --mount HOST[:TARGET][:ro] flags.
 type mountList []string
 
 func (m *mountList) String() string     { return strings.Join(*m, ",") }
+func (m *mountList) Type() string       { return "string" }
 func (m *mountList) Set(v string) error { *m = append(*m, v); return nil }
 
 // resolveSSHKeys returns the pubkey files for ssh access: the explicit one, or
@@ -3984,69 +3777,74 @@ func m2s(v int) *config.Size {
 
 // cmdAttach reconnects to a VM (starting it if stopped) and attaches a shell —
 // canonical reconnect entry for locally defined VMs.
-func cmdAttach(args []string) error {
-	fs := flag.NewFlagSet("attach", flag.ContinueOnError)
-	setUsage(fs, "usage: microvm attach [--shell] [-w dir] [-e K=V] [--env-file f] <vm>  (starts the VM if stopped and leaves it running after the session)", "Reconnect to a sandbox from anywhere (start if stopped). Unlike `run`, the VM keeps running after the session ends.\n\nExample:\n  microvm attach devbox")
+func newAttachCmd() *cobra.Command {
 	var workdir string
-	fs.StringVar(&workdir, "workdir", "", "directory to start the session in (relative to the workspace)")
-	fs.StringVar(&workdir, "w", "", "shorthand for --workdir")
-	var envFlags envList
-	fs.Var(&envFlags, "env", "environment variable KEY=VALUE (or bare KEY: value from host env) for the session (repeatable)")
-	fs.Var(&envFlags, "e", "shorthand for --env (repeatable)")
-	var envFiles envList
-	fs.Var(&envFiles, "env-file", "env file with KEY=VALUE lines for the session (repeatable)")
-	shellFlag := fs.Bool("shell", false, "interactive shell instead of the VM's default command")
-	rest, err := parseInterleaved(fs, args)
-	if err != nil {
-		return err
+	var envFlags, envFiles envList
+	var shellFlag bool
+	cmd := &cobra.Command{
+		Use:     "attach [--shell] [-w dir] [-e K=V] [--env-file f] <vm>",
+		Short:   "Reconnect to a sandbox (start if stopped, keep it running)",
+		Long:    "Reconnect to a sandbox from anywhere (start if stopped). Unlike `run`, the VM keeps running after the session ends.",
+		Example: `  microvm attach devbox`,
+		Args:    cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runAttach(args[0], workdir, envFlags, envFiles, shellFlag)
+		},
 	}
-	if len(rest) != 1 {
-		return usageErr("usage: microvm attach [--shell] [-w dir] [-e K=V] [--env-file f] <vm>")
-	}
-	name := rest[0]
-	e, err := newEngine()
-	if err != nil {
-		return err
-	}
-	if !vmDefined(e, name) {
-		return fmt.Errorf("VM %q is not defined — see `microvm list`", name)
-	}
-	st := vm.LoadState(name)
-	startedByUs := st == nil || !st.Running()
-	if startedByUs {
-		injectTsAuthkey(e, name)
-		if _, serr := e.Start(name, vm.StartOptions{}); serr != nil {
-			return serr
+	cmd.Flags().StringVarP(&workdir, "workdir", "w", "", "directory to start the session in (relative to the workspace)")
+	cmd.Flags().VarP(&envFlags, "env", "e", "environment variable KEY=VALUE (or bare KEY: value from host env) for the session (repeatable)")
+	cmd.Flags().Var(&envFiles, "env-file", "env file with KEY=VALUE lines for the session (repeatable)")
+	cmd.Flags().BoolVar(&shellFlag, "shell", false, "interactive shell instead of the VM's default command")
+	return cmd
+}
+
+func runAttach(name string, workdir string, envFlags, envFiles envList, shellFlag bool) error {
+	{
+		_ = shellFlag
+		e, err := newEngine()
+		if err != nil {
+			return err
 		}
-		if !waitGuestReady(name, 25*time.Second) {
-			// Don't orphan a VM we just started.
-			_ = e.Stop(name)
-			return guestNotReadyErr(name)
+		if !vmDefined(e, name) {
+			return fmt.Errorf("VM %q is not defined — see `microvm list`", name)
 		}
-	}
-	v, merr := e.Loaded.Merge(name)
-	if merr != nil {
+		st := vm.LoadState(name)
+		startedByUs := st == nil || !st.Running()
 		if startedByUs {
-			_ = e.Stop(name)
+			injectTsAuthkey(e, name)
+			if _, serr := e.Start(name, vm.StartOptions{}); serr != nil {
+				return serr
+			}
+			if !waitGuestReady(name, 25*time.Second) {
+				// Don't orphan a VM we just started.
+				_ = e.Stop(name)
+				return guestNotReadyErr(name)
+			}
 		}
-		return merr
+		v, merr := e.Loaded.Merge(name)
+		if merr != nil {
+			if startedByUs {
+				_ = e.Stop(name)
+			}
+			return merr
+		}
+		command := ""
+		if !shellFlag && v.Command != "" {
+			command = v.Command
+		}
+		// env_file: from config (defaults + VM) first; CLI
+		// --env-file then -e override it. Template env entries sit below both.
+		sessionEnv, envErr := mergeSessionEnv(append(append([]string{}, v.EnvFiles...), envFiles...), resolveBareSecrets(v, envFlags))
+		sessionEnv = withTemplateEnv(v, sessionEnv)
+		if envErr != nil {
+			return envErr
+		}
+		_, aerr := runSession(e, name, sessionOpts{
+			workspace: guestWorkspace(v), workdir: workdir, command: command,
+			tty: term.IsTerminal(int(os.Stdin.Fd())), env: sessionEnv,
+		})
+		return aerr
 	}
-	command := ""
-	if !*shellFlag && v.Command != "" {
-		command = v.Command
-	}
-	// env_file: from config (defaults + VM) first; CLI
-	// --env-file then -e override it. Template env entries sit below both.
-	sessionEnv, envErr := mergeSessionEnv(append(append([]string{}, v.EnvFiles...), envFiles...), resolveBareSecrets(v, envFlags))
-	sessionEnv = withTemplateEnv(v, sessionEnv)
-	if envErr != nil {
-		return envErr
-	}
-	_, aerr := runSession(e, name, sessionOpts{
-		workspace: guestWorkspace(v), workdir: workdir, command: command,
-		tty: term.IsTerminal(int(os.Stdin.Fd())), env: sessionEnv,
-	})
-	return aerr
 }
 
 // cmdExec runs a command inside a VM: starts the VM
@@ -4054,92 +3852,95 @@ func cmdAttach(args []string) error {
 // docker-style flags: -i (stdin, default with ssh), -t (tty), -it (both),
 // -w (workdir), -e (env). Exits 125 when the VM could not be reached, else the
 // command's own status (127 = command not found, from the guest shell).
-func cmdExec(args []string) error {
-	fs := flag.NewFlagSet("exec", flag.ContinueOnError)
-	setUsage(fs, "usage: microvm exec [-i] [-t] [-it] [-w dir] [-e K=V] [--env-file f] <vm> [-- command...]  (exit code propagates; 125 = infra failure, incl. guest exit 255, which ssh cannot distinguish from its own errors)", "Run a command in a VM's workspace and propagate its exit code (125 = infra failure, e.g. VM not running).\n\nExample:\n  microvm exec devbox -- make test")
-	var tty, itBoth bool
-	fs.BoolVar(&tty, "t", false, "allocate a pseudo-TTY")
-	fs.BoolVar(&tty, "tty", false, "shorthand for -t")
-	fs.BoolVar(&itBoth, "it", false, "equivalent to -i -t")
-	var interactive bool // accepted for docker parity; ssh passes stdin by default
-	fs.BoolVar(&interactive, "i", false, "accepted for docker parity (no-op: ssh keeps stdin open by default)")
-	fs.BoolVar(&interactive, "interactive", false, "shorthand for -i")
+func newExecCmd() *cobra.Command {
+	var tty, itBoth, interactive bool
 	var workdir string
-	fs.StringVar(&workdir, "workdir", "", "working directory inside the sandbox")
-	fs.StringVar(&workdir, "w", "", "shorthand for --workdir")
-	var envFlags envList
-	fs.Var(&envFlags, "e", "environment variable KEY=VALUE (repeatable)")
-	fs.Var(&envFlags, "env", "shorthand for -e")
-	var envFiles envList
-	fs.Var(&envFiles, "env-file", "env file with KEY=VALUE lines (repeatable)")
-	before, cmdArgs := splitDashDash(args)
-	rest, err := parseInterleaved(fs, before)
-	if err != nil {
-		return err
+	var envFlags, envFiles envList
+	cmd := &cobra.Command{
+		Use:     "exec [-i] [-t] [-it] [-w dir] [-e K=V] [--env-file f] <vm> [-- command...]",
+		Short:   "Run a command in a VM and propagate its exit code",
+		Long:    "Run a command in a VM's workspace and propagate its exit code (125 = infra failure, e.g. VM not running).",
+		Example: `  microvm exec devbox -- make test`,
+		Args:    cobra.MinimumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			before, cmdArgs := splitDashDash(args)
+			if len(before) == 0 {
+				return usageErr("usage: microvm exec [-i] [-t] [-it] [-w dir] [-e K=V] [--env-file f] <vm> [-- command...]")
+			}
+			name := before[0]
+			// Positional tokens after the VM name (without --) are treated
+			// as the guest command; -- <cmd> takes precedence.
+			if len(cmdArgs) == 0 {
+				cmdArgs = before[1:]
+			}
+			return runExec(name, cmdArgs, tty || itBoth, workdir, envFlags, envFiles)
+		},
 	}
-	if len(rest) == 0 {
-		return usageErr("usage: microvm exec [-i] [-t] [-it] [-w dir] [-e K=V] [--env-file f] <vm> [-- command...]")
-	}
-	name := rest[0]
-	// Positional tokens after the VM name (without --) are treated as
-	// the guest command; -- <cmd> takes precedence.
-	if len(cmdArgs) == 0 {
-		cmdArgs = rest[1:]
-	}
-	tty = tty || itBoth
-	_ = interactive // -i is accepted; ssh already keeps stdin open
+	cmd.Flags().BoolVarP(&tty, "tty", "t", false, "allocate a pseudo-TTY")
+	cmd.Flags().BoolVar(&itBoth, "it", false, "equivalent to -i -t")
+	cmd.Flags().BoolVarP(&interactive, "interactive", "i", false, "accepted for docker parity (no-op: ssh keeps stdin open by default)")
+	cmd.Flags().StringVarP(&workdir, "workdir", "w", "", "working directory inside the sandbox")
+	cmd.Flags().VarP(&envFlags, "env", "e", "environment variable KEY=VALUE (repeatable)")
+	cmd.Flags().Var(&envFiles, "env-file", "env file with KEY=VALUE lines (repeatable)")
+	_ = interactive
+	return cmd
+}
 
-	e, err := newEngine()
-	if err != nil {
-		return err
-	}
-	if !vmDefined(e, name) {
-		fmt.Fprintf(os.Stderr, "microvm: VM %q is not defined — see `microvm list`\n", name)
-		os.Exit(125)
-	}
-	st := vm.LoadState(name)
-	startedByUs := st == nil || !st.Running()
-	if startedByUs {
-		injectTsAuthkey(e, name)
-		if _, serr := e.Start(name, vm.StartOptions{}); serr != nil {
-			fmt.Fprintf(os.Stderr, "microvm: start %s: %v\n", name, serr)
+func runExec(name string, cmdArgs []string, tty bool, workdir string, envFlags, envFiles envList) error {
+	{
+		_ = tty
+		e, err := newEngine()
+		if err != nil {
+			return err
+		}
+		if !vmDefined(e, name) {
+			fmt.Fprintf(os.Stderr, "microvm: VM %q is not defined — see `microvm list`\n", name)
 			os.Exit(125)
 		}
-		if !waitGuestReady(name, 25*time.Second) {
-			// Don't orphan a VM we just started.
-			_ = e.Stop(name)
-			fmt.Fprintf(os.Stderr, "microvm: %v\n", guestNotReadyErr(name))
-			os.Exit(125)
-		}
-	}
-	v, merr := e.Loaded.Merge(name)
-	if merr != nil {
+		st := vm.LoadState(name)
+		startedByUs := st == nil || !st.Running()
 		if startedByUs {
-			_ = e.Stop(name)
+			injectTsAuthkey(e, name)
+			if _, serr := e.Start(name, vm.StartOptions{}); serr != nil {
+				fmt.Fprintf(os.Stderr, "microvm: start %s: %v\n", name, serr)
+				os.Exit(125)
+			}
+			if !waitGuestReady(name, 25*time.Second) {
+				// Don't orphan a VM we just started.
+				_ = e.Stop(name)
+				fmt.Fprintf(os.Stderr, "microvm: %v\n", guestNotReadyErr(name))
+				os.Exit(125)
+			}
 		}
-		return merr
+		v, merr := e.Loaded.Merge(name)
+		if merr != nil {
+			if startedByUs {
+				_ = e.Stop(name)
+			}
+			return merr
+		}
+		// env_file: from config (defaults + VM) first; CLI
+		// --env-file then -e override it. Template env entries sit below both.
+		sessionEnv, envErr := mergeSessionEnv(append(append([]string{}, v.EnvFiles...), envFiles...), resolveBareSecrets(v, envFlags))
+		sessionEnv = withTemplateEnv(v, sessionEnv)
+		if envErr != nil {
+			return envErr
+		}
+		code, serr := runSession(e, name, sessionOpts{
+			workspace: guestWorkspace(v), workdir: workdir,
+			command: quoteArgs(cmdArgs), tty: tty, env: sessionEnv,
+		})
+		if serr != nil {
+			return serr
+		}
+		if code == 255 { // ssh's own error (connection/auth): count as an infra failure
+			os.Exit(125)
+		}
+		if code != 0 {
+			os.Exit(code)
+		}
+		return nil
 	}
-	// env_file: from config (defaults + VM) first; CLI
-	// --env-file then -e override it. Template env entries sit below both.
-	sessionEnv, envErr := mergeSessionEnv(append(append([]string{}, v.EnvFiles...), envFiles...), resolveBareSecrets(v, envFlags))
-	sessionEnv = withTemplateEnv(v, sessionEnv)
-	if envErr != nil {
-		return envErr
-	}
-	code, serr := runSession(e, name, sessionOpts{
-		workspace: guestWorkspace(v), workdir: workdir,
-		command: quoteArgs(cmdArgs), tty: tty, env: sessionEnv,
-	})
-	if serr != nil {
-		return serr
-	}
-	if code == 255 { // ssh's own error (connection/auth): count as an infra failure
-		os.Exit(125)
-	}
-	if code != 0 {
-		os.Exit(code)
-	}
-	return nil
 }
 
 // validateName checks a sandbox/VM name (relaxed for file paths):
@@ -4164,17 +3965,23 @@ func validateName(n string) error {
 // Only sandboxes created by `microvm run` (persisted as spec.yaml in the Adhoc
 // layer) are pruned — config-defined VMs are intentional and left alone. Running
 // VMs are never removed.
-func cmdPrune(args []string) error {
-	fs := flag.NewFlagSet("prune", flag.ContinueOnError)
-	setUsage(fs, "usage: microvm prune [--dry-run]", "Remove all stopped ad-hoc sandboxes (config-defined VMs are kept).\n\nExample:\n  microvm prune --dry-run")
-	dryRun := fs.Bool("dry-run", false, "show what would be removed, without removing it")
-	fs.BoolVar(dryRun, "n", false, "shorthand for --dry-run")
-	if err := parseFlags(fs, args); err != nil {
-		return err
+func newPruneCmd() *cobra.Command {
+	var dryRun bool
+	cmd := &cobra.Command{
+		Use:     "prune",
+		Short:   "Remove all stopped ad-hoc sandboxes",
+		Long:    "Remove all stopped ad-hoc sandboxes (config-defined VMs are kept).",
+		Example: `  microvm prune --dry-run`,
+		Args:    cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runPrune(dryRun)
+		},
 	}
-	if len(fs.Args()) > 0 {
-		return usageErr("usage: microvm prune [--dry-run]")
-	}
+	cmd.Flags().BoolVarP(&dryRun, "dry-run", "n", false, "show what would be removed, without removing it")
+	return cmd
+}
+
+func runPrune(dryRun bool) error {
 	e, err := newEngine()
 	if err != nil {
 		return err
@@ -4192,7 +3999,7 @@ func cmdPrune(args []string) error {
 		if st := vm.LoadState(name); st != nil && st.Running() {
 			continue // never remove a running sandbox
 		}
-		if *dryRun {
+		if dryRun {
 			fmt.Printf("would remove %s\n", name)
 			continue
 		}
@@ -4204,7 +4011,7 @@ func cmdPrune(args []string) error {
 		disableAutostart(name)
 		removed = append(removed, name)
 	}
-	if *dryRun {
+	if dryRun {
 		return nil
 	}
 	if failed > 0 {
@@ -4220,13 +4027,19 @@ func cmdPrune(args []string) error {
 
 // cmdCP copies files between the host and a VM over scp (one side is
 // <vm>:/abs/path).
-func cmdCP(args []string) error {
-	if err := helpOrNil(args, "usage: microvm cp <src> <dst>   (one side must be <vm>:/abs/path)", "Copy a file between the host and a running VM (sftp batch, scp fallback).\n\nExamples:\n  microvm cp ./f devbox:/home/guest/f\n  microvm cp devbox:/tmp/x ./x"); err != nil {
-		return err
+func newCPCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "cp <src> <dst>",
+		Short: "Copy a file between the host and a VM",
+		Long:  "Copy a file between the host and a running VM (sftp batch, scp fallback). One side must be <vm>:/abs/path.",
+		Example: `  microvm cp ./f devbox:/home/guest/f
+  microvm cp devbox:/tmp/x ./x`,
+		Args: cobra.ExactArgs(2),
+		RunE: func(cmd *cobra.Command, args []string) error { return runCP(args) },
 	}
-	if len(args) != 2 {
-		return usageErr("usage: microvm cp <src> <dst>   (one side must be <vm>:/abs/path)")
-	}
+}
+
+func runCP(args []string) error {
 	e, err := newEngine()
 	if err != nil {
 		return err
@@ -4365,19 +4178,25 @@ func parseVMRef(e *vm.Engine, s string) vmRef {
 
 // cmdDF shows microvm's disk usage: base images, layers, kernels, and per-VM
 // overlays.
-func cmdDF(args []string) error {
-	fs := flag.NewFlagSet("df", flag.ContinueOnError)
-	setUsage(fs, "usage: microvm df [-o text|json|yaml] [--json]", "Show microvm disk usage: base images, kernels, layers and per-VM overlays.\n\nExample:\n  microvm df -o json")
-	jsonFlag := fs.Bool("json", false, "output as JSON (shorthand for -o json)")
-	outFmt := fs.String("output", "text", "output format: text|json|yaml")
-	fs.StringVar(outFmt, "o", "text", "shorthand for --output")
-	if err := parseFlags(fs, args); err != nil {
-		return err
+func newDFCmd() *cobra.Command {
+	var jsonFlag bool
+	var outFmt string
+	cmd := &cobra.Command{
+		Use:     "df",
+		Short:   "Show microvm disk usage",
+		Long:    "Show microvm disk usage: base images, kernels, layers and per-VM overlays.",
+		Example: `  microvm df -o json`,
+		Args:    cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runDF(jsonFlag, outFmt)
+		},
 	}
-	if len(fs.Args()) > 0 {
-		return usageErr("usage: microvm df [-o text|json|yaml] [--json]")
-	}
-	format, ferr := outputFormat(*outFmt, *jsonFlag)
+	addOutputFlags(cmd, &jsonFlag, &outFmt)
+	return cmd
+}
+
+func runDF(jsonFlag bool, outFmt string) error {
+	format, ferr := outputFormat(outFmt, jsonFlag)
 	if ferr != nil {
 		return ferr
 	}

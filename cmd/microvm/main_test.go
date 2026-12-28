@@ -2,65 +2,59 @@ package main
 
 import (
 	"bytes"
-	"errors"
-	"flag"
 	"io"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	"microvm/internal/config"
 )
 
-func TestExtractGlobalFlagsConfigForms(t *testing.T) {
-	t.Setenv("MICROVM_CONFIG", "")
-	for _, tc := range []struct {
-		name string
-		argv []string
-		want string
-	}{
-		{"--config", []string{"--config", "/x/y.yaml", "check"}, "/x/y.yaml"},
-		{"--config=", []string{"--config=/x/y.yaml", "check"}, "/x/y.yaml"},
-		{"-c", []string{"-c", "/x/y.yaml", "check"}, "/x/y.yaml"},
-		{"-c=", []string{"-c=/x/y.yaml", "check"}, "/x/y.yaml"},
-		{"after subcommand", []string{"check", "--config", "/x/y.yaml"}, "/x/y.yaml"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			kept, err := extractGlobalFlags(tc.argv)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got := os.Getenv("MICROVM_CONFIG"); got != tc.want {
-				t.Fatalf("MICROVM_CONFIG = %q, want %q", got, tc.want)
-			}
-			if len(kept) != 1 || kept[0] != "check" {
-				t.Fatalf("kept = %v, want [check]", kept)
-			}
-		})
+func TestRootHelpAndUnknownCommand(t *testing.T) {
+	var out bytes.Buffer
+	root := newRootCmd()
+	root.SetOut(&out)
+	root.SetErr(&out)
+	root.SetArgs([]string{"--help"})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("--help: %v", err)
+	}
+	if !strings.Contains(out.String(), "microvm") {
+		t.Fatalf("help output missing microvm banner: %q", out.String()[:min(80, len(out.String()))])
+	}
+	root2 := newRootCmd()
+	root2.SetOut(&out)
+	root2.SetErr(&out)
+	root2.SetArgs([]string{"chek"})
+	err := root2.Execute()
+	if err == nil || !strings.Contains(err.Error(), "check") {
+		t.Fatalf("unknown command chek: err = %v, want suggestion mentioning check", err)
 	}
 }
 
-func TestExtractGlobalFlagsConfigMissingValue(t *testing.T) {
-	if _, err := extractGlobalFlags([]string{"--config"}); err == nil {
-		t.Fatal("expected error for --config without a value")
-	}
-	if _, err := extractGlobalFlags([]string{"-c"}); err == nil {
-		t.Fatal("expected error for -c without a value")
-	}
-	// A --config after -- is a guest argument, never a host flag.
-	kept, err := extractGlobalFlags([]string{"run", ".", "--", "--config", "x"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(kept) != 5 || kept[3] != "--config" {
-		t.Fatalf("kept = %v, want guest args untouched", kept)
+func TestPersistentConfigFlagSetsEnv(t *testing.T) {
+	t.Setenv("MICROVM_CONFIG", "")
+	root := newRootCmd()
+	root.SetOut(io.Discard)
+	root.SetErr(io.Discard)
+	root.SetArgs([]string{"check", "--config", filepath.Join(t.TempDir(), "alt.yaml")})
+	// check will fail on the missing explicit config, but the flag must
+	// have set MICROVM_CONFIG via PersistentPreRun before Load ran.
+	_ = root.Execute()
+	if got := os.Getenv("MICROVM_CONFIG"); got == "" || !strings.HasSuffix(got, "alt.yaml") {
+		t.Fatalf("MICROVM_CONFIG = %q after --config", got)
 	}
 }
 
 func TestConfigInitWritesPrivateFile(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "microvm.yaml")
-	if err := cmdConfig([]string{"init", "--path", p}); err != nil {
+	root := newRootCmd()
+	root.SetOut(io.Discard)
+	root.SetErr(io.Discard)
+	root.SetArgs([]string{"config", "init", "--path", p})
+	if err := root.Execute(); err != nil {
 		t.Fatal(err)
 	}
 	fi, err := os.Stat(p)
@@ -82,51 +76,6 @@ func TestReportConfigWarnings(t *testing.T) {
 	want := "warning [global.yaml]: unknown key: bogus (line 3)\nwarning [microvm.yaml]: deprecated: `layers:`\n"
 	if buf.String() != want {
 		t.Fatalf("warnings = %q, want %q", buf.String(), want)
-	}
-}
-
-func TestSuggestCommand(t *testing.T) {
-	cases := []struct{ in, want string }{
-		{"statsu", "status"}, // transposition: edit distance 2
-		{"chek", "check"},
-		{"stat", "status"}, // prefix
-		{"xyzzy", ""},      // no close match
-		{"-v", ""},         // flag-like: no suggestion
-	}
-	for _, c := range cases {
-		if got := suggestCommand(c.in, topCommands); got != c.want {
-			t.Errorf("suggestCommand(%q) = %q, want %q", c.in, got, c.want)
-		}
-	}
-	if got := suggestCommand("lst", []string{"set", "list", "rm"}); got != "list" {
-		t.Errorf("secret suggestCommand(%q) = %q, want list", "lst", got)
-	}
-}
-
-func TestParseFlagsHelpAndBadFlag(t *testing.T) {
-	newFS := func() *flag.FlagSet {
-		fs := flag.NewFlagSet("test", flag.ContinueOnError)
-		setUsage(fs, "usage: microvm test")
-		fs.Bool("time", false, "")
-		return fs
-	}
-	if err := parseFlags(newFS(), []string{"--help"}); !errors.Is(err, errHelpRequested) {
-		t.Fatalf("--help: err = %v, want errHelpRequested", err)
-	}
-	if err := parseFlags(newFS(), []string{"-h"}); !errors.Is(err, errHelpRequested) {
-		t.Fatalf("-h: err = %v, want errHelpRequested", err)
-	}
-	fs := newFS()
-	fs.SetOutput(io.Discard)
-	if err := parseFlags(fs, []string{"--bogus"}); !errors.Is(err, errFlagParse) {
-		t.Fatalf("--bogus: err = %v, want errFlagParse", err)
-	}
-	if err := parseFlags(newFS(), []string{"--time"}); err != nil {
-		t.Fatalf("--time: unexpected err %v", err)
-	}
-	// help after "--" is a guest argument, not a host help request.
-	if err := parseFlags(newFS(), []string{"--", "--help"}); err != nil {
-		t.Fatalf("-- --help: unexpected err %v", err)
 	}
 }
 
@@ -173,28 +122,6 @@ func TestSplitDashDash(t *testing.T) {
 	before, after = splitDashDash([]string{"-d", "."})
 	if !reflect.DeepEqual(before, []string{"-d", "."}) || after != nil {
 		t.Fatalf("no --: before=%v after=%v", before, after)
-	}
-}
-
-func TestParseInterleavedFlagsAfterPositional(t *testing.T) {
-	fs := flag.NewFlagSet("run", flag.ContinueOnError)
-	var envs envList
-	fs.Var(&envs, "env", "")
-	fs.Var(&envs, "e", "")
-	fs.Bool("detach", false, "")
-	fs.String("name", "", "")
-	pos, err := parseInterleaved(fs, []string{"opencode", "-e", "K=V", ".", "--name", "x"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(pos, []string{"opencode", "."}) {
-		t.Fatalf("pos = %v, want [opencode .]", pos)
-	}
-	if !reflect.DeepEqual([]string(envs), []string{"K=V"}) {
-		t.Fatalf("envs = %v", envs)
-	}
-	if fs.Lookup("name") == nil || fs.Lookup("name").Value.String() != "x" {
-		t.Fatalf("name flag not parsed: %v", fs.Lookup("name"))
 	}
 }
 
