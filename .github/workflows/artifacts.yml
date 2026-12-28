@@ -80,8 +80,11 @@ jobs:
     strategy:
       matrix:
         template: [alpine, debian, ubuntu]
-        include:
-          - template: debian
+        gui: ["", "1"]
+        exclude:
+          - template: alpine
+            gui: "1"
+          - template: ubuntu
             gui: "1"
     steps:
       - uses: actions/checkout@v4
