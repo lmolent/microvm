@@ -13,6 +13,11 @@
 #   ~/.cache/microvm/kernel-<version>-<hash12>/bzImage + meta.json
 #   hash12 = sha256(version + "\n" + kernel.fragment + extra)[0:12]
 set -eu
+# Deterministic build: no build timestamps, fixed user/host in the
+# kernel banner, locale-independent tooling. Same version + fragment +
+# toolchain then produces the same bzImage on every machine.
+export LC_ALL=C TZ=UTC
+export SOURCE_DATE_EPOCH=0 KBUILD_BUILD_USER=microvm KBUILD_BUILD_HOST=microvm
 
 REPO_ROOT=$(cd "$(dirname "$0")/.." && pwd)
 FRAGMENT_FILE="$REPO_ROOT/internal/kernel/kernel.fragment"
@@ -109,6 +114,17 @@ if [ ! -f "$SRC/.microvm-src-ok" ]; then
         curl -fsSL --max-time 600 "$URL" -o "$TARBALL.tmp" && mv "$TARBALL.tmp" "$TARBALL" \
             || fail "download failed (you can place the tarball manually at $TARBALL)"
     fi
+    # Pinned tarball digest (kernel.sha256 in the repo): a download that
+    # does not match the pin is not trusted. Without a pin, warn only.
+    if [ -f "$REPO_ROOT/kernel.sha256" ]; then
+        PIN=$(awk -v v="$VERSION" '$2 == "linux-" v ".tar.xz" || $2 == "linux-" v ".tar.xz" {print $1}' "$REPO_ROOT/kernel.sha256" | head -1)
+        [ -n "$PIN" ] || fail "kernel.sha256 has no pin for $VERSION (add it before building)"
+        ACTUAL=$(sha256sum "$TARBALL" | cut -d' ' -f1)
+        [ "$ACTUAL" = "$PIN" ] || fail "kernel tarball checksum mismatch for $VERSION (pinned $PIN, got $ACTUAL)"
+        log "kernel tarball checksum OK ($PIN)"
+    else
+        log "warning: no kernel.sha256 pin; tarball checksum not verified"
+    fi
     log "extracting kernel source..."
     tar -xJf "$TARBALL" -C "$CACHE/src" || fail "extract failed"
     touch "$SRC/.microvm-src-ok"
@@ -141,6 +157,10 @@ JOBS=$(nproc 2>/dev/null || echo 4)
 [ "$JOBS" -gt 64 ] && JOBS=64
 [ "$JOBS" -lt 2 ]  && JOBS=2
 log "building kernel -j$JOBS (this takes a few minutes)..."
+# The build counter (.version) persists in a reused source tree and
+# changes the kernel banner (Kernel: ... (#N)); reset it so every
+# build of the same inputs is numbered #1 and byte-identical.
+rm -f "$SRC/.version"
 make -C "$SRC" "-j$JOBS" bzImage || fail "kernel build failed"
 
 # --- cache result ------------------------------------------------------------

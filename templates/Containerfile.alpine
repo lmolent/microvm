@@ -3,4 +3,4 @@
 # The microvm pipeline appends its own provisioning steps (packages, user,
 # ssh keys, sudo, init) after this file. Customize freely: extra packages,
 # repos, environment — anything that must exist before provisioning.
-FROM docker.io/library/alpine:3.22
+FROM docker.io/library/alpine:3.22@sha256:9db2934886712d877c932e07249c75a59e6ca27adfbccc05261987a17bef2d63

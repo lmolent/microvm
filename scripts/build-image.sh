@@ -20,6 +20,11 @@
 #   ~/.cache/microvm/images/<template>-<user>[-gui]/base-<hash12>.qcow2 + meta.json
 # Delete that directory to force a rebuild.
 set -eu
+# Deterministic build: fixed epoch for extracted file mtimes, fixed
+# locale/timezone. Package drift from a fresh apt/apk update is the
+# remaining non-determinism (see README); the base image is pinned by
+# digest in templates/Containerfile.*.
+export LC_ALL=C TZ=UTC SOURCE_DATE_EPOCH=0
 
 REPO_ROOT=$(cd "$(dirname "$0")/.." && pwd)
 FILES="$REPO_ROOT/internal/image/files"
@@ -218,9 +223,19 @@ rm -rf "$EXTRACT" 2>/dev/null || true
 mkdir -p "$EXTRACT"
 log "extracting rootfs..."
 podman unshare tar -xf "$ROOTFS" -C "$EXTRACT" || fail "extract rootfs failed"
+# Normalize mtimes: podman export stamps files with build-time dates,
+# which would make the ext4 (and qcow2) differ on every build.
+podman unshare find "$EXTRACT" -exec touch -h -d @0 {} + 2>/dev/null || true
 log "creating ext4 raw disk ($(( VSIZE / 1024 / 1024 )) MB virtual)..."
 truncate -s "$VSIZE" "$RAW"
-podman unshare mkfs.ext4 -q -F -E lazy_itable_init=1,lazy_journal_init=1 -d "$EXTRACT" -L rootfs "$RAW" \
+# Fixed UUID + hash seed derived from the source hash: mkfs would
+# otherwise mint a random UUID and use the wall clock.
+FS_UUID=$(printf '%s-%s-%s-%s-%s' "$(printf '%s' "$SRC_HASH" | cut -c1-8)" \
+    "$(printf '%s' "$SRC_HASH" | cut -c9-12)" \
+    "$(printf '%s' "$SRC_HASH" | cut -c13-16)" \
+    "$(printf '%s' "$SRC_HASH" | cut -c17-20)" \
+    "$(printf '%s' "$SRC_HASH" | cut -c21-32)")
+podman unshare mkfs.ext4 -q -F -U "$FS_UUID" -E lazy_itable_init=1,lazy_journal_init=1,hash_seed="$SRC_HASH" -d "$EXTRACT" -L rootfs "$RAW" \
     || fail "mkfs.ext4 failed"
 
 # --- compress to an immutable zstd qcow2 base --------------------------------

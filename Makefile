@@ -27,9 +27,10 @@ GUEST_USER ?= guest
 
 all: build
 
-## build: zbuilduje microvm binárku
+## build: zbuilduje microvm binárku (reproducible: no build path or VCS
+## stamps; same source + toolchain => same binary)
 build:
-	$(GO) build -o $(BINARY) ./cmd/microvm
+	$(GO) build -trimpath -buildvcs=false -ldflags "-s -w" -o $(BINARY) ./cmd/microvm
 
 ## install: build + install do ~/.local/bin
 install: build
