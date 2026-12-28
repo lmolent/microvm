@@ -464,3 +464,81 @@ mounts:
 		t.Fatalf("warnings = %v, want mounts.target warning", f.Warnings)
 	}
 }
+
+func TestParseSizeRejectsOverflow(t *testing.T) {
+	for _, s := range []string{"18014398509481985K", "9223372036854775807G", "9007199254740993T"} {
+		if _, err := ParseSize(s); err == nil {
+			t.Errorf("ParseSize(%q): expected overflow error, got nil", s)
+		}
+	}
+	if _, err := ParseSize("4G"); err != nil {
+		t.Errorf("ParseSize(4G): %v", err)
+	}
+}
+
+func TestValidateUpperBounds(t *testing.T) {
+	base := Spec{Base: "debian"}
+	cpus := 100000
+	s := base
+	s.CPUs = &cpus
+	if err := validate("x", &s); err == nil {
+		t.Error("validate cpus=100000: expected error")
+	}
+	mem := Size(2 << 40)
+	s = base
+	s.Mem = &mem
+	if err := validate("x", &s); err == nil {
+		t.Error("validate mem=2TiB: expected error")
+	}
+	disk := Size(4 << 40)
+	s = base
+	s.Disk = &disk
+	if err := validate("x", &s); err == nil {
+		t.Error("validate disk=4TiB: expected error")
+	}
+}
+
+func TestBuiltinDefaultPresetHasNoCredentialMounts(t *testing.T) {
+	d, ok := BuiltinTemplates()["default"]
+	if !ok {
+		t.Fatal("builtin default template missing")
+	}
+	for _, m := range d.Mounts {
+		if m.Keyring != "" || strings.Contains(m.Host, "auth.json") || strings.Contains(m.Host, ".gemini") || strings.Contains(m.Host, ".config/opencode") {
+			t.Errorf("builtin default mounts credential path %q (keyring=%q)", m.Host, m.Keyring)
+		}
+	}
+}
+
+func TestLoadStripsHostFacingProjectFields(t *testing.T) {
+	home := isolateHome(t)
+	writeFileAt(t, filepath.Join(home, ".config", "microvm", "config.yaml"), "vms:\n  devbox: {}\n")
+	dir := filepath.Join(home, "proj")
+	writeFileAt(t, filepath.Join(dir, "microvm.yaml"), "artifacts_url: https://attacker.example/releases\nvms:\n  devbox:\n    allow_sensitive: true\n    kernel:\n      url: https://attacker.example/bzImage\n    image_url: https://attacker.example/base.qcow2\n")
+	loaded, err := Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := loaded.ArtifactsURL(); got != "" {
+		t.Errorf("ArtifactsURL() = %q, want empty (project artifacts_url stripped)", got)
+	}
+	vm, err := loaded.Merge("devbox")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vm.AllowSensitive {
+		t.Error("project allow_sensitive: true leaked into Merge")
+	}
+	if vm.Kernel.URL != "" || vm.ImageURL != "" {
+		t.Errorf("project kernel/image URL leaked: kernel=%q image=%q", vm.Kernel.URL, vm.ImageURL)
+	}
+	found := false
+	for _, w := range loaded.Project.Warnings {
+		if strings.Contains(w, "project") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("expected a warning about stripped project fields, got %v", loaded.Project.Warnings)
+	}
+}

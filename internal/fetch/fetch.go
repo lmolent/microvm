@@ -8,7 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,7 +18,44 @@ import (
 )
 
 // client bounds download time so a hung mirror cannot block a VM start.
-var client = &http.Client{Timeout: 10 * time.Minute}
+// Redirects may not downgrade https to plain http.
+var client = &http.Client{Timeout: 10 * time.Minute, CheckRedirect: checkRedirect}
+
+// maxDownloadBytes caps a single artifact download so a malicious or
+// compromised server cannot fill the host disk with a temp file.
+var maxDownloadBytes int64 = 4 << 30 // 4 GiB
+
+func checkRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("too many redirects")
+	}
+	if len(via) > 0 && via[0].URL.Scheme == "https" && req.URL.Scheme == "http" {
+		return fmt.Errorf("refusing https -> http redirect to %s", req.URL.Host)
+	}
+	return nil
+}
+
+// requireHTTPS rejects plaintext artifact downloads except for loopback
+// (local test servers and local mirrors).
+func requireHTTPS(rawURL string) error {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return fmt.Errorf("invalid artifact URL %q: %w", rawURL, err)
+	}
+	if u.Scheme == "https" {
+		return nil
+	}
+	if u.Scheme == "http" {
+		host := u.Hostname()
+		if host == "localhost" {
+			return nil
+		}
+		if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+			return nil
+		}
+	}
+	return fmt.Errorf("refusing non-https artifact URL %s (use https)", rawURL)
+}
 
 // ErrChecksum marks a download that failed SHA-256 verification. Callers treat
 // it as fatal (a corrupted or tampered artifact must not silently fall back).
@@ -27,6 +66,9 @@ var ErrChecksum = errors.New("checksum mismatch")
 // (sha256sum format "<hash>  <filename>" or a bare hash); a missing sidecar
 // (HTTP 404) is not an error — the artifact simply ships without a checksum.
 func Get(url, path string, logf func(string, ...any)) error {
+	if err := requireHTTPS(url); err != nil {
+		return err
+	}
 	if logf != nil {
 		logf("downloading %s", url)
 	}
@@ -47,10 +89,17 @@ func Get(url, path string, logf func(string, ...any)) error {
 	}
 	tmpName := tmp.Name()
 	h := sha256.New()
-	if _, err := io.Copy(io.MultiWriter(tmp, h), resp.Body); err != nil {
+	// Read one byte past the cap so an over-cap body is detected
+	// instead of silently truncated.
+	if _, err := io.Copy(io.MultiWriter(tmp, h), io.LimitReader(resp.Body, maxDownloadBytes+1)); err != nil {
 		tmp.Close()
 		os.Remove(tmpName)
 		return err
+	}
+	if fi, serr := tmp.Stat(); serr == nil && fi.Size() > maxDownloadBytes {
+		tmp.Close()
+		os.Remove(tmpName)
+		return fmt.Errorf("%s: download exceeds %d byte cap", url, maxDownloadBytes)
 	}
 	if err := tmp.Close(); err != nil {
 		os.Remove(tmpName)

@@ -126,7 +126,11 @@ func Sync(vmName, color string, group bool, apps []config.AppSpec, exePath, proj
 		}
 
 		// visible launcher entry
-		e := launcherEntry(wrapperPath(bin, id), vmName, name, icon, app)
+		e, lerr := launcherEntry(wrapperPath(bin, id), vmName, name, icon, app)
+		if lerr != nil {
+			warn("hosttags: VM %q: %v", vmName, lerr)
+			continue
+		}
 		wrote, werr = writeFile(desk, id+".desktop", []byte(e), 0o644)
 		if werr != nil {
 			warn("hosttags: VM %q: writing launcher %s.desktop: %v", vmName, id, werr)
@@ -190,7 +194,17 @@ func Clean(vmName string, warn func(string, ...any)) {
 
 // launcherEntry renders the visible .desktop content. StartupWMClass carries
 // the host window identity so the shell attributes forwarded windows to it.
-func launcherEntry(wrapper, vmName, name, icon string, app config.AppSpec) string {
+func launcherEntry(wrapper, vmName, name, icon string, app config.AppSpec) (string, error) {
+	// .desktop values are written verbatim on single lines; a newline
+	// (or other control char) in name/icon/WM class would inject new
+	// keys or a Desktop Action with an attacker Exec.
+	for _, v := range []string{name, icon, app.WMClass} {
+		for _, r := range v {
+			if r <= ' ' || r == 0x7f {
+				return "", fmt.Errorf("hosttags: VM %q: app %q has a control character in name/icon/wm_class", vmName, app.Name)
+			}
+		}
+	}
 	wm := strings.TrimSpace(app.WMClass)
 	if wm == "" {
 		wm = strings.TrimSpace(app.Name)
@@ -209,18 +223,16 @@ func launcherEntry(wrapper, vmName, name, icon string, app config.AppSpec) strin
 	if wm != "" {
 		lines = append(lines, "StartupWMClass="+wm)
 	}
-	return strings.Join(lines, "\n") + "\n"
+	return strings.Join(lines, "\n") + "\n", nil
 }
 
-// namespace maps a VM name to its owned asset namespace. Normalization
-// (lowercase, _ → -) is lossy, so a name that changes under it gets a short
-// hash suffix: VMs differing only in case or in _ vs - then own distinct
-// namespaces instead of silently sharing — and pruning each other's — assets.
+// namespace maps a VM name to its owned asset namespace. The hash suffix
+// is always included: normalization (lowercase, _ → -) is lossy, so a
+// plain prefix (microvm-foo) would also match the hashed namespace of a
+// case/underscore variant (microvm-foo-<hash>) and pruning one VM would
+// delete the other's launchers.
 func namespace(vmName string) string {
 	n := strings.ToLower(strings.ReplaceAll(vmName, "_", "-"))
-	if n == vmName {
-		return launcherPrefix + n
-	}
 	h := fnv.New32a()
 	_, _ = h.Write([]byte(vmName))
 	return fmt.Sprintf("%s%s-%06x", launcherPrefix, n, h.Sum32())

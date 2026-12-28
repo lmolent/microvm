@@ -13,6 +13,9 @@
 #   image:   i-<tmpl>[-gui]-<hash12>         base.qcow2, base.qcow2.sha256, meta.json
 name: artifacts
 
+permissions:
+  contents: read
+
 on:
   schedule:
     - cron: "30 4 * * 1"   # weekly (Mon 04:30 UTC) — refresh against base updates
@@ -27,6 +30,8 @@ on:
 jobs:
   kernel:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     strategy:
       matrix:
         variant: ["", "-gui"]   # headless + gui kernel
@@ -35,12 +40,18 @@ jobs:
         with:
           repository: ${{ github.repository_owner }}/microvm   # source tree
           path: microvm
+          persist-credentials: false
       - name: Build kernel
         working-directory: microvm
+        env:
+          KERNEL_VERSION: ${{ inputs.kernel_version }}
         run: |
           set -eu
-          V="${{ inputs.kernel_version }}"
+          V="$KERNEL_VERSION"
           [ -n "$V" ] || V="$(tr -d '[:space:]' < kernel.version)"
+          case "$V" in
+            *[!0-9.]*|'') echo "invalid kernel version: $V" >&2; exit 1 ;;
+          esac
           if [ -n "${{ matrix.variant }}" ]; then
             ./scripts/build-kernel.sh "$V" internal/kernel/kernel-gui.fragment
           else
@@ -65,6 +76,8 @@ jobs:
 
   image:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     strategy:
       matrix:
         template: [alpine, debian, ubuntu]
@@ -76,6 +89,7 @@ jobs:
         with:
           repository: ${{ github.repository_owner }}/microvm
           path: microvm
+          persist-credentials: false
       - name: Build base image
         working-directory: microvm
         run: |

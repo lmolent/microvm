@@ -164,13 +164,17 @@ function npmLock(text) {
 function yarnLock(text) {
   const out = [];
   let names = null;
+  let last = null;
   for (const line of text.split(/\r?\n/)) {
     if (/^\S.*:$/.test(line) && !line.startsWith("#")) {
       names = line.slice(0, -1).split(",").map((s) => s.trim().replace(/^"|"$/g, "")).map((s) => s.replace(/@(npm:)?[^@]*$/, "")).filter(Boolean);
+      last = null;
       continue;
     }
     const m = /^ {2}version:? "?([^"\s]+)"?/.exec(line);
-    if (m && names) { for (const name of new Set(names)) out.push({ ecosystem: "npm", name, version: m[1] }); names = null; }
+    if (m && names) { last = []; for (const name of new Set(names)) { const e = { ecosystem: "npm", name, version: m[1], source: "" }; out.push(e); last.push(e); } names = null; }
+    const r = /^ {2}resolved:? "?([^"\s]+)"?/.exec(line);
+    if (r && last) for (const e of last) e.source = r[1];
   }
   return out;
 }
@@ -692,7 +696,7 @@ function nugetPrivate(src, files) {
     let text;
     try { text = read(src, file); } catch (error) { return `${error.message}: not read`; }
     for (const [, block] of text.replace(/<!--[\s\S]*?-->/g, "").matchAll(/<packageSources>([\s\S]*?)<\/packageSources>/gi)) {
-      for (const [, value] of block.matchAll(/\bvalue\s*=\s*"([^"]*)"/gi)) if (!/^https:\/\/(api|www)\.nuget\.org\//i.test(value)) return `${file} names a package source that is not nuget.org`;
+      for (const [, , value] of block.matchAll(/\bvalue\s*=\s*(['"])(.*?)\1/gi)) if (!/^https:\/\/(api|www)\.nuget\.org\//i.test(value)) return `${file} names a package source that is not nuget.org`;
     }
   }
   return null;
@@ -971,12 +975,70 @@ async function archiveUrl(fetch, p) {
   }
   if (p.ecosystem === "packagist") {
     const x = (await packagistVersions(fetch, p.name)).find((e) => e.version === p.version);
-    return x && x.dist && x.dist.url ? { url: x.dist.url, kind: "zip" } : null;
+    if (!x || !x.dist || !x.dist.url) return null;
+    if (!publicArchiveUrl(x.dist.url)) return null; // author-supplied dist.url must be https on a public host
+    return { url: x.dist.url, kind: "zip" };
   }
   return null; // swift: no registry archive
 }
 
+// publicArchiveUrl accepts only https URLs on public hosts (no
+// loopback, link-local, or private addresses) for author-supplied
+// archive URLs such as Packagist dist.url.
+function publicArchiveUrl(raw) {
+  let u;
+  try { u = new URL(raw); } catch { return false; }
+  if (u.protocol !== "https:") return false;
+  const host = u.hostname.toLowerCase();
+  if (host === "localhost" || host.endsWith(".localhost") || host === "::1" || host === "[::1]") return false;
+  const m = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(host);
+  if (m) {
+    const [a, b] = [+m[1], +m[2]];
+    if (a === 10 || a === 127 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254) || a === 0) return false;
+  }
+  return true;
+}
+
 /** The directory that --fetch-sources unpacks a package version into (cross-unit.cjs sourceDirs reads the same name). */
+const MAX_ARCHIVE_BYTES = 200 * 1024 * 1024;
+const MAX_UNPACKED_BYTES = 1024 * 1024 * 1024;
+
+// readCapped reads a response body, returning null when it exceeds cap
+// instead of buffering an unbounded archive in memory.
+async function readCapped(res, cap) {
+  if (!res.body || typeof res.body.getReader !== "function") {
+    const buf = Buffer.from(await res.arrayBuffer());
+    return buf.length > cap ? null : buf;
+  }
+  const reader = res.body.getReader();
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.length;
+    if (total > cap) { try { await reader.cancel(); } catch { /* ignore */ } return null; }
+    chunks.push(Buffer.from(value));
+  }
+  return Buffer.concat(chunks);
+}
+
+// unpackedBytes sums regular-file sizes under dir.
+function unpackedBytes(dir) {
+  let total = 0;
+  const walk = (d) => {
+    let entries;
+    try { entries = fs.readdirSync(d, { withFileTypes: true }); } catch { return; } // mode-000 dirs are chmodded by removeSpecialFiles below
+    for (const e of entries) {
+      const p = path.join(d, e.name);
+      if (e.isDirectory()) walk(p);
+      else if (e.isFile()) total += fs.statSync(p).size;
+    }
+  };
+  walk(dir);
+  return total;
+}
+
 const sourceDirName = (ecosystem, name, version) => [ecosystem, name, version].map((s) => String(s).replace(/[^A-Za-z0-9._-]+/g, "_")).join("-");
 
 /** True when `file` is a direct child of `dir`. */
@@ -1024,9 +1086,13 @@ async function fetchSources(fetch, list, dir) {
       if (!where) { failed.push(`${name}: no archive for this ecosystem`); continue; }
       const res = await fetch(where.url, { headers: { "user-agent": "security-audit-skill scan-deps" } });
       if (!res.ok) { failed.push(`${name}: HTTP ${res.status}`); continue; }
+      const cl = Number((res.headers && typeof res.headers.get === "function" && res.headers.get("content-length")) || 0);
+      if (cl > MAX_ARCHIVE_BYTES) { failed.push(`${name}: archive too large (${cl} bytes)`); continue; }
       file = `${target}.${where.kind}`;
       if (!childOf(dir, file)) throw new Error("unsafe name or version");
-      fs.writeFileSync(file, Buffer.from(await res.arrayBuffer()));
+      const buf = await readCapped(res, MAX_ARCHIVE_BYTES);
+      if (!buf) { failed.push(`${name}: archive too large (> ${MAX_ARCHIVE_BYTES} bytes)`); continue; }
+      fs.writeFileSync(file, buf);
       fs.mkdirSync(target);
       // Unpack only: no install script, no build. tar refuses `..`; unzip strips it; both strip a leading `/`.
       if (where.kind === "zip") {
@@ -1047,6 +1113,7 @@ async function fetchSources(fetch, list, dir) {
         fs.rmSync(inner);
       } else childProcess.execFileSync("tar", ["-xzf", path.basename(file), "-C", name, "--no-same-owner", "--no-same-permissions"], { cwd: dir });
       fs.rmSync(file);
+      if (unpackedBytes(target) > MAX_UNPACKED_BYTES) throw new Error(`unpacked size exceeds ${MAX_UNPACKED_BYTES} bytes`);
       linksRemoved += removeSpecialFiles(target);
       done.push(name);
     } catch (error) {

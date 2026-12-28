@@ -4140,7 +4140,17 @@ func cpViaSftp(conn *sshcfg.Conn, hostPath, vmPath string, toVM bool) error {
 	if !toVM {
 		verb, src, dst = "get", vmPath, hostPath
 	}
-	if _, werr := fmt.Fprintf(batch, "%s -r %s %s\n", verb, sftpQuote(src), sftpQuote(dst)); werr != nil {
+	qs, qerr := sftpQuote(src)
+	if qerr != nil {
+		batch.Close() //nolint:errcheck
+		return qerr
+	}
+	qd, qerr := sftpQuote(dst)
+	if qerr != nil {
+		batch.Close() //nolint:errcheck
+		return qerr
+	}
+	if _, werr := fmt.Fprintf(batch, "%s -r %s %s\n", verb, qs, qd); werr != nil {
 		batch.Close()
 		return werr
 	}
@@ -4170,8 +4180,17 @@ func cpViaSftp(conn *sshcfg.Conn, hostPath, vmPath string, toVM bool) error {
 	return nil
 }
 
-func sftpQuote(p string) string {
-	return `"` + strings.ReplaceAll(p, `"`, `\"`) + `"`
+// sftpQuote quotes a path for one line of an sftp batch file. Control
+// characters (CR/LF/NUL) would start a new batch command — in
+// particular `!cmd` runs a local shell command — so they are rejected
+// outright; backslash is escaped before the double quote.
+func sftpQuote(p string) (string, error) {
+	if strings.ContainsAny(p, "\r\n\x00") {
+		return "", fmt.Errorf("sftp path %q contains a control character", p)
+	}
+	p = strings.ReplaceAll(p, `\`, `\\`)
+	p = strings.ReplaceAll(p, `"`, `\"`)
+	return `"` + p + `"`, nil
 }
 
 type vmRef struct {

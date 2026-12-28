@@ -151,6 +151,9 @@ function readUnit(dir, unit) {
     if (error instanceof gate.OutputError) return { error: error.message };
     throw error;
   }
+  if (!Array.isArray(review.findings) || review.findings.length > gate.LIMITS.findingsRead) {
+    return { error: `review holds ${Array.isArray(review.findings) ? review.findings.length : "?"} findings (limit ${gate.LIMITS.findingsRead})` };
+  }
   const out = { findings: [], leads: [], open: [], notes: typeof review.notes === "string" ? gate.cleanText(review.notes, LIMITS.noteChars) : "", rejected: 0 };
   // One finding that does not match the contract must not remove the other findings of the unit.
   for (const finding of review.findings) {
@@ -276,6 +279,7 @@ function applyVerdicts(dir, groups) {
 }
 
 function countLines(file) {
+  try { if (fs.statSync(file).size > gate.LIMITS.sourceFileBytes) return Infinity; } catch { return Infinity; }
   const data = fs.readFileSync(file);
   let lines = 0;
   for (let i = 0; i < data.length; i += 1) if (data[i] === 10) lines += 1;

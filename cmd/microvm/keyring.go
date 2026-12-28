@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"strings"
 
 	"github.com/godbus/dbus/v5"
@@ -79,6 +80,12 @@ func (k *keyringSession) Close() {
 	k.conn.Close()
 }
 
+// find returns every item for username, unlocked first then locked.
+// Locked items are included so set/delete cannot leave a stale secret
+// behind that resurfaces on unlock (reads prefer the keyring over the
+// file store). A locked item reports the same D-Bus error for
+// SetSecret/GetSecret/Delete as an absent one, so callers fall back
+// to the file store instead of reporting success.
 func (k *keyringSession) find(username string) ([]dbus.ObjectPath, error) {
 	svc := k.conn.Object("org.freedesktop.secrets", "/org/freedesktop/secrets")
 	var unlocked, locked []dbus.ObjectPath
@@ -86,7 +93,7 @@ func (k *keyringSession) find(username string) ([]dbus.ObjectPath, error) {
 		map[string]string{"service": keyringService, "username": username}).Store(&unlocked, &locked); err != nil {
 		return nil, err
 	}
-	return unlocked, nil
+	return append(unlocked, locked...), nil
 }
 
 // keyringSet stores value in the OS keyring. stored=false means the
@@ -103,9 +110,13 @@ func keyringSet(sc secretScope, name, value string) (bool, error) {
 		return false, nil
 	}
 	if len(existing) > 0 {
-		item := k.conn.Object("org.freedesktop.secrets", existing[0])
-		if resp := item.Call("org.freedesktop.Secret.Item.SetSecret", 0, k.session, []byte(value), "text/plain"); resp.Err != nil {
-			return false, nil
+		// Update every match (unlocked first): a stale locked copy
+		// must not survive a rotation.
+		for _, p := range existing {
+			if resp := k.conn.Object("org.freedesktop.secrets", p).
+				Call("org.freedesktop.Secret.Item.SetSecret", 0, k.session, []byte(value), "text/plain"); resp.Err != nil {
+				return false, nil
+			}
 		}
 		return true, nil
 	}
@@ -190,7 +201,10 @@ func keyringDelete(sc secretScope, name string) (bool, error) {
 	for _, p := range items {
 		if resp := k.conn.Object("org.freedesktop.secrets", p).
 			Call("org.freedesktop.Secret.Item.Delete", 0); resp.Err != nil {
-			return false, nil
+			// A locked item cannot be deleted; report failure so the
+			// caller keeps the file-store fallback in place instead
+			// of claiming the secret is gone.
+			return false, fmt.Errorf("keyring delete %s: %w", name, resp.Err)
 		}
 	}
 	return true, nil

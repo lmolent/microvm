@@ -485,6 +485,24 @@ function killTree(child, platform = process.platform, spawn = childProcess.spawn
 const unfinished = (run) => run.killed ? "was killed at the time limit" : run.signal ? `was ended by ${run.signal}` : run.code !== 0 ? `exited ${run.code}` : "";
 
 /** Runs one agent. Resolves with { code, signal, killed, reply }. */
+// agentEnv builds a minimal environment for a spawned audit agent: the
+// operator's full process environment may hold credentials that a
+// prompt-injected shell agent could print with `env`. Only the base
+// runtime and the provider credential variables each harness needs
+// are passed through.
+function agentEnv(extra) {
+  const keep = ["PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TERM", "TMPDIR", "SHELL",
+    "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY",
+    "CODEX_API_KEY", "COPILOT_TOKEN", "GH_TOKEN", "GITHUB_TOKEN", "OPENCODE_API_KEY",
+    "SYSTEMROOT", "WINDIR", "COMSPEC"];
+  const out = {};
+  for (const k of keep) if (process.env[k] !== undefined) out[k] = process.env[k];
+  // Test-only: the fake agents of run-agents.test.cjs are steered by
+  // FAKE_* variables; nothing else in the operator environment passes.
+  for (const [k, v] of Object.entries(process.env)) if (k.startsWith("FAKE_")) out[k] = v;
+  return { ...out, ...(extra || {}) };
+}
+
 async function runAgent(opts, prompt, rawFile) {
   const work = path.join(opts.replies, ".work");
   fs.mkdirSync(work, { recursive: true });
@@ -512,7 +530,7 @@ async function runAgent(opts, prompt, rawFile) {
     };
     if (!gateOpen) gateTimer = setTimeout(openGate, 5000);
     const stdio = [spec.stdin === undefined ? "ignore" : "pipe", opts.harness === "agy" ? "pipe" : out, err];
-    const child = childProcess.spawn(cmd, args, { cwd: work, env: { ...process.env, ...(env || {}) }, stdio, detached: true });
+    const child = childProcess.spawn(cmd, args, { cwd: work, env: agentEnv(env), stdio, detached: true });
     let stdinError;
     if (child.stdin) {
       child.stdin.on("error", (error) => { stdinError = error.message; });

@@ -164,6 +164,7 @@ EOF
 # --- cache hit? (source hash: any input change forces a rebuild) -------------
 SRC_HASH=$(cat "$CTX/Containerfile" "$CTX/provision.sh" "$CTX/init" \
                 "$CTX/microvm-net-start" "$CTX/udhcpc-default.script" "$CTX/options" \
+                "$CTX/ssh-keys.txt" \
              | sha256sum | cut -d' ' -f1)
 HASH12=$(printf '%s' "$SRC_HASH" | cut -c1-12)
 # Content-addressed, immutable base image. Old base-<oldhash>.qcow2 files are

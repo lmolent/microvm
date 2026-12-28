@@ -105,8 +105,12 @@ func Stop(pidFile string) {
 		os.Remove(pidFile)
 		return
 	}
-	if p, err := os.FindProcess(pid); err == nil {
-		_ = p.Signal(syscall.SIGTERM)
+	// Never signal a stale PID: after virtiofsd exits the PID can be
+	// reused by an unrelated process.
+	if cmdline, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid)); err == nil && strings.Contains(string(cmdline), "virtiofsd") {
+		if p, err := os.FindProcess(pid); err == nil {
+			_ = p.Signal(syscall.SIGTERM)
+		}
 	}
 	os.Remove(pidFile)
 	sock := SocketPath(filepath.Dir(pidFile))

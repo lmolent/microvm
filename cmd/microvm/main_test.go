@@ -277,3 +277,21 @@ func TestMergeSessionEnvOverride(t *testing.T) {
 		t.Fatalf("out = %v", out)
 	}
 }
+
+func TestSftpQuoteRejectsControlChars(t *testing.T) {
+	for _, p := range []string{"a\n!id", "a\rb", "a\x00b"} {
+		if _, err := sftpQuote(p); err == nil {
+			t.Errorf("sftpQuote(%q): expected error, got nil", p)
+		}
+	}
+	got, err := sftpQuote(`a"b\c`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != `"a\"b\\c"` {
+		t.Errorf("sftpQuote = %q, want %q", got, `"a\"b\\c"`)
+	}
+	if _, err := sftpQuote("/plain/path"); err != nil {
+		t.Errorf("sftpQuote plain path: %v", err)
+	}
+}

@@ -147,6 +147,13 @@ function driverOverrides(repo, env) {
 }
 
 /** The work tree check: a GitRefused, or null. Throws the error of a git that did not start. */
+// escapePath renders a hostile path safely for a diagnostic: control
+// characters (including newlines and ESC) become \uXXXX escapes so a
+// crafted core.worktree cannot forge stderr/terminal lines.
+function escapePath(p) {
+  return String(p).replace(/[<\u0000-\u001f\u007f-\u009f]/g, (c) => `\\u${c.codePointAt(0).toString(16).padStart(4, "0")}`);
+}
+
 function worktreeRefusal(key, base) {
   let top = null;
   try { top = run(key, ["rev-parse", "--show-toplevel"], base).toString("utf8").replace(/\r?\n$/, ""); } catch (error) {
@@ -159,8 +166,8 @@ function worktreeRefusal(key, base) {
   const root = real && discoveryRoot(real);
   const realTop = realOrNull(top);
   // No .git entry, but a work tree: the directory is a git directory (HEAD, objects, refs) with core.bare=false.
-  if (!root) return new GitRefused(`git refused: ${key} is a git directory with no .git entry, and its core.worktree points to ${top}; audit a fresh clone`);
-  if (!realTop || !samePath(realTop, root)) return new GitRefused(`git refused: the repository's core.worktree points outside it (${root} has the work tree ${top}); audit a fresh clone`);
+  if (!root) return new GitRefused(`git refused: ${escapePath(key)} is a git directory with no .git entry, and its core.worktree points to ${escapePath(top)}; audit a fresh clone`);
+  if (!realTop || !samePath(realTop, root)) return new GitRefused(`git refused: the repository's core.worktree points outside it (${escapePath(root)} has the work tree ${escapePath(top)}); audit a fresh clone`);
   return null;
 }
 

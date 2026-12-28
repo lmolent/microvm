@@ -4,14 +4,15 @@
 # a config uses it.
 templates:
   default:
+    # No host credential mounts: the default is applied automatically
+    # by `microvm run .` in any directory, so agent config, auth
+    # tokens and keyring credentials are opt-in via an explicit
+    # `use:` (opencode/agy presets) or your own templates.default.
     base: debian
     mise: [opencode, agy, tmux]
     packages: [git, ripgrep]
     command: tmux new-session -A -s main 'opencode'
     mounts:
-      - ~/.config/opencode:ro?
-      - ~/.gemini/config:ro?
-      - ~/.local/share/opencode/auth.json:copy?
       - inline: |
           unbind-key C-b
           set-option -g prefix C-a
@@ -42,8 +43,6 @@ templates:
           bind A new-window -n agy agy
 
         to: ~/.tmux.conf
-      - keyring: gemini/antigravity-unified
-        to: ~/.gemini/antigravity-cli/antigravity-oauth-token
     env:
       AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1"
       AGY_CLI_DISABLE_AUTO_UPDATE: "1"

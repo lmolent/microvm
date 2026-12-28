@@ -35,12 +35,29 @@ func sensitiveOverlap(workspace string) string {
 	if err != nil {
 		return ""
 	}
+	// Resolve symlinks before comparing: a workspace symlink pointing
+	// at ~/.ssh (or another sensitive dir) must not slip past the
+	// guard, because the share server follows the top-level link.
+	// Fail closed on resolution errors other than "not there yet"
+	// (the missing-dir check in Start reports those separately).
+	if resolved, rerr := filepath.EvalSymlinks(ws); rerr == nil {
+		ws = resolved
+	} else if !errors.Is(rerr, os.ErrNotExist) {
+		return "unresolvable workspace path " + ws
+	}
 	home, _ := os.UserHomeDir()
-	candidates := []struct{ path, label string }{
+	rawCandidates := []struct{ path, label string }{
 		{paths.StateDir(), "microvm state dir"},
 		{filepath.Dir(paths.GlobalConfig()), "microvm config dir"},
 		{paths.CacheDir(), "microvm cache dir"},
 		{filepath.Join(home, ".ssh"), "ssh credential dir (~/.ssh)"},
+	}
+	var candidates []struct{ path, label string }
+	for _, c := range rawCandidates {
+		if resolved, rerr := filepath.EvalSymlinks(c.path); rerr == nil {
+			c.path = resolved
+		}
+		candidates = append(candidates, c)
 	}
 	// flag when workspace == candidate, workspace contains it, or vice versa
 	within := func(parent, child string) bool {
@@ -851,6 +868,13 @@ func (e *Engine) stopVM(name string) error {
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
+	// Never signal a stale PID: after QEMU exits the PID can be
+	// reused by an unrelated process. Verify the cmdline is the
+	// qemu instance for this VM before signaling.
+	if !pidIsQEMU(st.PID, st.Name) {
+		cleanup(st)
+		return fmt.Errorf("VM %q: pid %d is not qemu for this VM (stale state); cleaned up", name, st.PID)
+	}
 	p, _ := os.FindProcess(st.PID)
 	p.Signal(syscall.SIGTERM)
 	deadline = time.Now().Add(5 * time.Second)
@@ -1124,6 +1148,28 @@ func readPidFile(path string) int {
 		return 0
 	}
 	return pid
+}
+
+// pidIsQEMU reports whether pid is a qemu-system process whose cmdline
+// names instName (the -name qemu argument). False when /proc is
+// unreadable: callers fail closed rather than signal a stale PID.
+func pidIsQEMU(pid int, instName string) bool {
+	cmdline, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+	if err != nil || !strings.Contains(string(cmdline), "qemu-system") {
+		return false
+	}
+	for _, tok := range strings.Split(string(cmdline), "\x00") {
+		if tok == instName {
+			return true
+		}
+	}
+	return false
+}
+
+// processCmdlineContains reports whether pid's /proc cmdline contains needle.
+func processCmdlineContains(pid int, needle string) bool {
+	cmdline, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+	return err == nil && strings.Contains(string(cmdline), needle)
 }
 
 // findQEMUPID locates the qemu pid for an instance via /proc cmdline scan.

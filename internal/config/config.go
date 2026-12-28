@@ -574,14 +574,19 @@ func ParseSize(s string) (int64, error) {
 	if err != nil {
 		return 0, fmt.Errorf("invalid size %q: %w", s, err)
 	}
+	var factor int64
 	switch strings.ToUpper(m[2]) {
 	case "K":
-		n *= 1024
+		factor = 1024
 	case "M":
-		n *= 1024 * 1024
+		factor = 1024 * 1024
 	case "G":
-		n *= 1024 * 1024 * 1024
+		factor = 1024 * 1024 * 1024
 	}
+	if factor > 0 && n > (1<<63-1)/factor {
+		return 0, fmt.Errorf("size %q overflows int64", s)
+	}
+	n *= factor
 	if n <= 0 {
 		return 0, fmt.Errorf("size %q must be positive", s)
 	}
@@ -719,6 +724,11 @@ func Load(projectDir string) (*Loaded, error) {
 		if err != nil {
 			return nil, fmt.Errorf("project config %s: %w", c, err)
 		}
+		// A project config is untrusted input: it may not grant host
+		// authority. allow_sensitive and artifact/kernel/image URLs
+		// belong to the global config (or --config), not to a cloned
+		// repository.
+		sanitizeProjectFile(p)
 		l.Project = p
 	}
 	l.Adhoc = loadAdhoc()
@@ -727,6 +737,36 @@ func Load(projectDir string) (*Loaded, error) {
 			"no config found: create one with `microvm config init`")
 	}
 	return l, nil
+}
+
+// sanitizeProjectFile drops host-authority fields from a project config:
+// allow_sensitive and artifact/kernel/image URLs. A warning records
+// every dropped field so the restriction is visible, not silent.
+func sanitizeProjectFile(f *File) {
+	drop := func(name string, spec *Spec) {
+		if spec.AllowSensitive != nil {
+			spec.AllowSensitive = nil
+			f.Warnings = append(f.Warnings, fmt.Sprintf("project: ignored allow_sensitive for %q (host-facing field; set it in the global config)", name))
+		}
+		if spec.ImageURL != "" {
+			spec.ImageURL = ""
+			f.Warnings = append(f.Warnings, fmt.Sprintf("project: ignored image_url for %q (host-facing field; set it in the global config)", name))
+		}
+		if spec.Kernel != nil && spec.Kernel.URL != "" {
+			spec.Kernel.URL = ""
+			f.Warnings = append(f.Warnings, fmt.Sprintf("project: ignored kernel.url for %q (host-facing field; set it in the global config)", name))
+		}
+	}
+	drop("defaults", &f.Defaults)
+	for name := range f.VMs {
+		v := f.VMs[name]
+		drop(name, &v)
+		f.VMs[name] = v
+	}
+	if f.ArtifactsURL != "" {
+		f.ArtifactsURL = ""
+		f.Warnings = append(f.Warnings, "project: ignored artifacts_url (host-facing field; set it in the global config)")
+	}
 }
 
 // loadAdhoc scans the VM state root for per-VM spec.yaml files (written by
@@ -1837,8 +1877,16 @@ func validate(name string, s *Spec) error {
 	if s.Mem != nil && s.MaxMem != nil && int64(*s.Mem) > int64(*s.MaxMem) {
 		return fmt.Errorf("VM %q: mem (%v) must be <= max_mem (%v)", name, *s.Mem, *s.MaxMem)
 	}
-	if s.CPUs != nil && *s.CPUs < 1 {
-		return fmt.Errorf("VM %q: cpus must be >= 1", name)
+	if s.CPUs != nil && (*s.CPUs < 1 || *s.CPUs > 256) {
+		return fmt.Errorf("VM %q: cpus must be 1..256", name)
+	}
+	// Upper bounds keep an auto-discovered project config from asking
+	// QEMU for absurd host resources.
+	if s.Mem != nil && int64(*s.Mem) > 1<<40 {
+		return fmt.Errorf("VM %q: mem must be <= 1T", name)
+	}
+	if s.MaxMem != nil && int64(*s.MaxMem) > 1<<40 {
+		return fmt.Errorf("VM %q: max_mem must be <= 1T", name)
 	}
 	for _, f := range s.Forwards {
 		if f.Host < 1 || f.Host > 65535 || f.Guest < 1 || f.Guest > 65535 {
@@ -1866,8 +1914,8 @@ func validate(name string, s *Spec) error {
 				"(QEMU limitation: microvm supports no hotplug); use machine: q35 or memory_mode: balloon", name)
 		}
 	}
-	if s.Disk != nil && int64(*s.Disk) <= 0 {
-		return fmt.Errorf("VM %q: disk must be positive (e.g. 20G)", name)
+	if s.Disk != nil && (int64(*s.Disk) <= 0 || int64(*s.Disk) > 2<<40) {
+		return fmt.Errorf("VM %q: disk must be positive and <= 2T (e.g. 20G)", name)
 	}
 	if s.SharedMode != nil {
 		switch *s.SharedMode {

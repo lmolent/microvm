@@ -185,3 +185,41 @@ func TestAllocPortSkipsUsed(t *testing.T) {
 		t.Fatal("allocPort with all 200 used: expected error")
 	}
 }
+
+func TestSensitiveOverlapSymlinkToSSH(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("XDG_STATE_HOME", filepath.Join(home, ".local", "state"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, ".cache"))
+	sshDir := filepath.Join(home, ".ssh")
+	if err := os.MkdirAll(sshDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ws := filepath.Join(home, "workspace")
+	if err := os.Symlink(sshDir, ws); err != nil {
+		t.Fatal(err)
+	}
+	if got := sensitiveOverlap(ws); got == "" {
+		t.Fatal("sensitiveOverlap(symlink -> ~/.ssh) = \"\", want overlap")
+	}
+	plain := filepath.Join(home, "proj")
+	if err := os.MkdirAll(plain, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := sensitiveOverlap(plain); got != "" {
+		t.Fatalf("sensitiveOverlap(plain dir) = %q, want \"\"", got)
+	}
+}
+
+func TestPidIsQEMURejectsSelf(t *testing.T) {
+	if pidIsQEMU(os.Getpid(), "microvm-devbox") {
+		t.Fatal("pidIsQEMU(self) = true, want false (test binary is not qemu)")
+	}
+	if pidIsQEMU(999999, "microvm-devbox") {
+		t.Fatal("pidIsQEMU(nonexistent) = true, want false")
+	}
+	if processCmdlineContains(999999, "qemu-system") {
+		t.Fatal("processCmdlineContains(nonexistent) = true, want false")
+	}
+}

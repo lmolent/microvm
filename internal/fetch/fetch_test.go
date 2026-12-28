@@ -6,6 +6,8 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"path/filepath"
 	"testing"
 )
 
@@ -52,4 +54,47 @@ func TestVerifySidecar(t *testing.T) {
 			t.Fatalf("mismatch: err = %v, want ErrChecksum", err)
 		}
 	})
+}
+
+func TestRequireHTTPS(t *testing.T) {
+	for _, u := range []string{"https://example.com/a", "http://127.0.0.1:8080/a", "http://localhost:8080/a", "http://[::1]:8080/a"} {
+		if err := requireHTTPS(u); err != nil {
+			t.Errorf("requireHTTPS(%s) = %v, want nil", u, err)
+		}
+	}
+	for _, u := range []string{"http://example.com/a", "http://192.168.1.5/a", "ftp://example.com/a", "http://169.254.169.254/latest"} {
+		if err := requireHTTPS(u); err == nil {
+			t.Errorf("requireHTTPS(%s) = nil, want error", u)
+		}
+	}
+}
+
+func TestGetEnforcesSizeCap(t *testing.T) {
+	old := maxDownloadBytes
+	maxDownloadBytes = 1024
+	defer func() { maxDownloadBytes = old }()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(make([]byte, 4096))
+	}))
+	defer srv.Close()
+	if err := Get(srv.URL+"/bzImage", filepath.Join(t.TempDir(), "out"), nil); err == nil {
+		t.Fatal("Get with body over cap: expected error, got nil")
+	}
+}
+
+func TestCheckRedirectRejectsDowngrade(t *testing.T) {
+	from := &http.Request{URL: mustURL(t, "https://example.com/a")}
+	to := &http.Request{URL: mustURL(t, "http://example.com/a")}
+	if err := checkRedirect(to, []*http.Request{from}); err == nil {
+		t.Fatal("https -> http redirect: expected error, got nil")
+	}
+}
+
+func mustURL(t *testing.T, s string) *url.URL {
+	t.Helper()
+	u, err := url.Parse(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return u
 }
