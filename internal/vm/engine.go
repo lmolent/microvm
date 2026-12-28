@@ -479,28 +479,32 @@ func (e *Engine) Start(name string, opt StartOptions) (st *State, err error) {
 					hostPath = p
 				}
 			}
-			// Lstat (not Stat): a top-level symlink must not be
-			// silently followed — a symlink to a dir would stage
-			// nothing via WalkDir, and a symlink to a file could
-			// stage host credentials into the guest.
-			fi, statErr := os.Lstat(hostPath)
-			if statErr != nil {
-				if errors.Is(statErr, os.ErrNotExist) {
-					if m.Optional {
-						continue
-					}
-					return nil, fmt.Errorf("VM %q: mount %s: not found on host (append '?' or set optional: true if optional)", name, m.Host)
-				}
-				return nil, fmt.Errorf("VM %q: mount %s: %w", name, m.Host, statErr)
+			// Resolve symlinks to their target: dotfiles-managed
+			// paths (e.g. ~/.local/share/opencode/auth.json ->
+			// ~/dotfiles/...) are symlinks by design, and the
+			// user explicitly named the path. Inner symlinks
+			// inside a copied dir are still never followed
+			// (see the WalkDir guard below).
+			origHostPath := hostPath
+			var skip bool
+			hostPath, skip, err = resolveMountHostPath(name, m.Host, hostPath, m.Optional)
+			if err != nil {
+				return nil, err
 			}
-			if fi.Mode()&os.ModeSymlink != 0 {
-				return nil, fmt.Errorf("VM %q: mount %s: symlinks are not mounted (point at the target directly)", name, m.Host)
+			if skip {
+				continue
+			}
+			fi, err := os.Stat(hostPath)
+			if err != nil {
+				return nil, fmt.Errorf("VM %q: mount %s: %w", name, m.Host, err)
 			}
 			// Guest target: explicit `to:`, the same ~/… path for home
 			// mounts, or /workspace/<basename> as a last resort.
 			guestTarget := m.EffectiveTo(vm.SharedAtHost)
 			if guestTarget == "" {
-				guestTarget = "/workspace/" + filepath.Base(hostPath)
+				// Guest name follows the path as written, not the
+				// resolved symlink target.
+				guestTarget = "/workspace/" + filepath.Base(origHostPath)
 			}
 			if fi.IsDir() {
 				switch m.Mode {
@@ -1049,6 +1053,24 @@ func expandGuestPath(p, guestUser string) string {
 		return "/home/" + guestUser + p[1:]
 	}
 	return p
+}
+
+// resolveMountHostPath resolves a mount's host path, following symlinks
+// to their target. It returns skip=true (no error) when the path does
+// not exist and the mount is optional; a required missing path or a
+// broken symlink loop is an error.
+func resolveMountHostPath(name, display, hostPath string, optional bool) (string, bool, error) {
+	resolved, err := filepath.EvalSymlinks(hostPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			if optional {
+				return "", true, nil
+			}
+			return "", false, fmt.Errorf("VM %q: mount %s: not found on host (append '?' or set optional: true if optional)", name, display)
+		}
+		return "", false, fmt.Errorf("VM %q: mount %s: %w", name, display, err)
+	}
+	return resolved, false, nil
 }
 
 // expandHostPath expands a leading ~ in a host path to the host home.
