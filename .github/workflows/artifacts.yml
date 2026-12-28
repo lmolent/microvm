@@ -100,6 +100,7 @@ jobs:
           D="$HOME/.cache/microvm/images/${{ matrix.template }}-guest"
           [ -n "${{ matrix.gui }}" ] && D="$D-gui"
           BASE="$(ls "$D"/base-*.qcow2 | tail -1)"
+          echo "D=$D" >> "$GITHUB_ENV"
           echo "BASE=$BASE" >> "$GITHUB_ENV"
           echo "HASHID=$(basename "$BASE" .qcow2 | sed 's/.*-//')" >> "$GITHUB_ENV"
       - name: Publish
