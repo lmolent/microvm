@@ -515,7 +515,9 @@ works.
 
 ## Shared directories
 
-Each VM's `shared` dir is mounted at guest `/workspace`. SSH keys for the VM are
+A config-defined VM's `shared` dir is mounted at guest `/workspace` by
+default (with `shared_at_host: true`, or for `microvm run` sandboxes,
+at the same absolute host path instead). SSH keys for the VM are
 additionally served read-only via a second 9p share and reconciled into
 `authorized_keys` at every boot (`microvm ssh key add <vm> <file>` stages keys
 for the next start).
