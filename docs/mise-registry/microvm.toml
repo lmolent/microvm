@@ -1,0 +1,18 @@
+# Mise registry entry proposal for microvm.
+#
+# This file is NOT part of this repository's build. It is the exact
+# file to submit as `registry/microvm.toml` in jdx/mise-registry:
+#   PR title: registry: add microvm (github:lmolent/microvm)
+#   Include a "## Popularity" section in the PR description.
+# After the PR is merged, `mise use -g microvm` and
+# `mise ls-remote microvm` work; until then use
+# `mise install github:lmolent/microvm`.
+#
+# Keys are alphabetical (taplo sorts them).
+backends = ["github:lmolent/microvm"]
+bins = ["microvm"]
+description = "A tiny wrapper for running QEMU microVMs on Linux/KVM"
+os = ["linux"]
+test = { cmd = "microvm --version", expected = "{{version}}" }
+url = "https://github.com/lmolent/microvm"
+version_order = "semver"

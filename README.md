@@ -11,6 +11,23 @@ artifacts is a separate, optional step (`make kernel` / `make image` from a
 source checkout) that works **without root** (rootless podman, `mkfs.ext4 -d`
 under `podman unshare`).
 
+## Install
+
+With [mise](https://mise.jdx.dev):
+
+```bash
+mise use -g microvm                    # after the registry entry lands
+mise install github:lmolent/microvm     # works today, straight from Releases
+```
+
+The guest kernel and base images download automatically from this
+repository's GitHub Releases (verified against `.sha256` sidecars) —
+no local builds needed. To use your own artifacts, set `artifacts_url`
+in `~/.config/microvm/config.yaml`, or set `source: local` in a VM
+definition to build them with `make kernel` / `make image` instead.
+The release asset is `microvm-linux-x86_64.tar.gz` (linux/amd64 only);
+the mise registry proposal lives in `docs/mise-registry/microvm.toml`.
+
 ## Quick start
 
 Zero-config — no config files needed. `microvm run .` opens a sandbox with
