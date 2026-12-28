@@ -1,11 +1,11 @@
-# microvm-artifacts CI — builds the guest kernel and rootfs base images and
-# publishes them to GitHub Releases (per-hash tags), so end users only need
-# `qemu` + `qemu-img` (no gcc/podman/mkfs, no multi-minute local builds).
+# Artifacts CI — builds the guest kernel and rootfs base images and
+# publishes them to this repository's GitHub Releases (per-hash tags),
+# so end users only need `qemu` + `qemu-img` (no gcc/podman/mkfs, no
+# multi-minute local builds).
 #
-# This workflow is the reference for the public `microvm-artifacts` repo. It
-# builds from the microvm source tree (checkout) using the same scripts the
-# local `make kernel` / `make image` use, then attaches the artifacts to a
-# release. Adapt REPO/trigger settings when placing it in microvm-artifacts.
+# Builds with the same scripts the local `make kernel` / `make image`
+# use, then attaches the artifacts to a release. The microvm binary
+# downloads them by default from this repository's Releases.
 #
 # Artifacts (VPN clients are layers stacked on the base at runtime, so there is
 # exactly one base image per template/gui):
@@ -38,11 +38,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          repository: ${{ github.repository_owner }}/microvm   # source tree
-          path: microvm
           persist-credentials: false
       - name: Build kernel
-        working-directory: microvm
         env:
           KERNEL_VERSION: ${{ inputs.kernel_version }}
         run: |
@@ -87,11 +84,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          repository: ${{ github.repository_owner }}/microvm
-          path: microvm
           persist-credentials: false
       - name: Build base image
-        working-directory: microvm
         run: |
           set -eu
           if [ -n "${{ matrix.gui }}" ]; then
