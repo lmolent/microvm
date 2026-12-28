@@ -16,8 +16,8 @@ under `podman unshare`).
 With [mise](https://mise.jdx.dev):
 
 ```bash
-mise use -g microvm                    # after the registry entry lands
-mise install github:lmolent/microvm     # works today, straight from Releases
+mise use -g github:lmolent/microvm     # works today, straight from Releases
+mise use -g microvm                    # once the registry entry lands
 ```
 
 The guest kernel and base images download automatically from this
