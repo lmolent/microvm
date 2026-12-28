@@ -102,6 +102,22 @@ kernel, RW shared host directories, virtio-mem memory and SSH/serial
 access. The binary only ever runs VMs: it finds the guest kernel and
 rootfs image in a local cache or downloads prebuilt ones.
 
+Quick start (zero-config, no config files needed):
+
+  cd ~/my-project
+  microvm run .                    # sandbox for the current project
+  microvm run opencode .           # built-in preset, no -t needed
+  microvm run -d --name srv .      # keep it running in the background
+  microvm ls                       # list sandboxes
+  microvm attach srv               # reconnect from anywhere
+  microvm rm srv                   # remove it
+
+Personal defaults (applied everywhere, once):
+
+  microvm config init --global     # $XDG_CONFIG_HOME/microvm/config.yaml
+  microvm config init              # ./microvm.yaml (project-only needs)
+  microvm config example           # full configuration reference
+
 Exit codes: 0 success/help, 1 error, 2 usage/flag error, 125 exec infra failure.`,
 		SilenceUsage:  true,
 		SilenceErrors: true,
