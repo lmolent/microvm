@@ -141,7 +141,7 @@ Exit codes: 0 success/help, 1 error, 2 usage/flag error, 125 exec infra failure.
 	root.PersistentFlags().StringVar(&configFlag, "config", "", "use only this config file (else $MICROVM_CONFIG, else nearest microvm.yaml upward merged over the global config)")
 	root.PersistentFlags().StringVar(&projectFlag, "project", "", "project directory (default: cwd; searched upward)")
 	root.PersistentFlags().BoolVarP(&globalQuiet, "quiet", "q", false, "suppress progress output")
-	root.PersistentFlags().BoolVar(&globalVerbose, "verbose", false, "accepted for compatibility (config warnings are always shown unless --quiet)")
+	root.PersistentFlags().BoolVar(&globalVerbose, "verbose", false, "show progress detail (cache hits, downloads, boot timing)")
 	root.PersistentFlags().BoolVar(&globalNoColor, "no-color", false, "accepted for compatibility (microvm never emits color)")
 	root.SetFlagErrorFunc(func(cmd *cobra.Command, err error) error {
 		fmt.Fprintf(os.Stderr, "%v\n", err)
@@ -1204,8 +1204,11 @@ func humanBytes(n int64) string {
 	}
 }
 
+// logf2 prints progress detail (cache hits, downloads, boot timing).
+// It is verbose-only: a normal boot stays quiet, pass --verbose to
+// see it. Warnings and errors bypass logf2 and always print.
 func logf2(format string, a ...any) {
-	if globalQuiet {
+	if globalQuiet || !globalVerbose {
 		return
 	}
 	fmt.Fprintf(os.Stderr, format+"\n", a...)
@@ -2840,7 +2843,7 @@ func runRun(args []string, rf *runFlags, flagSet map[string]bool) error {
 			return kerr
 		}
 		if len(keys) == 0 {
-			e.Logf("warning: no ssh public key found — pass --ssh-key <pub> for ssh access")
+			fmt.Fprintf(os.Stderr, "warning: no ssh public key found — pass --ssh-key <pub> for ssh access\n")
 		}
 		// SSH keys are runtime discovery (auto-detected ~/.ssh/*.pub), not a
 		// default — always stored. The user is only stored when explicit, so
@@ -2899,7 +2902,7 @@ func runRun(args []string, rf *runFlags, flagSet map[string]bool) error {
 		}
 		if rf.autostart {
 			if aerr := enableAutostart(vmName); aerr != nil {
-				e.Logf("autostart: %v", aerr)
+				fmt.Fprintf(os.Stderr, "autostart: %v\n", aerr)
 			}
 		}
 	}
@@ -4020,7 +4023,7 @@ func runPrune(dryRun bool) error {
 			continue
 		}
 		if rerr := e.Rm(name, false); rerr != nil {
-			e.Logf("prune %s: %v", name, rerr)
+			fmt.Fprintf(os.Stderr, "prune %s: %v\n", name, rerr)
 			failed++
 			continue
 		}

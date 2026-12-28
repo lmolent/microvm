@@ -208,7 +208,7 @@ func (e *Engine) Start(name string, opt StartOptions) (st *State, err error) {
 			}
 		}
 		if len(keys) == 0 {
-			logf("warning: no ssh public key found — pass --ssh-key <pub> for ssh access")
+			fmt.Fprintf(os.Stderr, "warning: no ssh public key found — pass --ssh-key <pub> for ssh access\n")
 		}
 	}
 	_, err = sshKeyContents(keys)
@@ -684,7 +684,7 @@ func (e *Engine) Start(name string, opt StartOptions) (st *State, err error) {
 	// machine fallback: microvm machine may be missing on old QEMU builds
 	machine := vm.Machine
 	if machine == "microvm" && !qemu.SupportedMachine("microvm") {
-		logf("warning: QEMU has no 'microvm' machine type; falling back to q35")
+		fmt.Fprintf(os.Stderr, "warning: QEMU has no 'microvm' machine type; falling back to q35\n")
 		machine = "q35"
 	}
 
@@ -749,7 +749,7 @@ func (e *Engine) Start(name string, opt StartOptions) (st *State, err error) {
 		go func() {
 			defer assets.Done()
 			hosttags.Sync(name, vm.WindowColor, vm.GroupApps, vm.Apps, exe, projectDir, func(f string, a ...any) {
-				logf(f, a...)
+				fmt.Fprintf(os.Stderr, f+"\n", a...)
 			})
 		}()
 		defer assets.Wait()
@@ -858,7 +858,7 @@ func (e *Engine) stopVM(name string) error {
 		return fmt.Errorf("VM %q: not running (cleaned up state)", name)
 	}
 	if err := qemu.Powerdown(st.QMPPath); err != nil {
-		e.Logf("QMP powerdown failed (%v) — signaling", err)
+		fmt.Fprintf(os.Stderr, "QMP powerdown failed (%v) — signaling\n", err)
 	}
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
