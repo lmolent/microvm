@@ -29,7 +29,7 @@ import (
 // reBuildExit picks the builder's exit code off the serial console.
 var reBuildExit = regexp.MustCompile(`MICROVM_BUILD_EXIT=(\d+)`)
 
-// Spec is one layer's declarative recipe (the `layers:` entry in config).
+// Spec is one layer's declarative recipe (a `templates:` entry in config).
 type Spec struct {
 	From     string            `yaml:"from"`     // base template (debian/ubuntu/alpine) or another layer name
 	Packages []string          `yaml:"packages"` // installed via microvm-pkg

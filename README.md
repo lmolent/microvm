@@ -320,8 +320,7 @@ vms:
 ```
 
 Legacy aliases are still read (`base:` for `from:`, `template:` for a
-preset name or an OS base, `layers:` merged into `templates:`) but
-`from:`/`use:`/`templates:` are canonical. Base images live in
+preset name or an OS base) but `from:`/`use:`/`templates:` are canonical. Base images live in
 `templates/Containerfile.<name>` (embedded in the binary) and can be
 overridden per-user at `~/.local/share/microvm/templates/` or system-wide
 at `/usr/share/microvm/templates/`. List them with `microvm template list`,
@@ -433,8 +432,8 @@ vms:
 `microvm template list` shows recipes (built-ins marked `(builtin)`),
 `template build <name>` builds a chain, and
 `template export <name> <out.qcow2>` flattens a chain into one
-self-contained image. (Legacy `layers:` entries are converted to
-`templates:` on load; `microvm layer` is a hidden alias.)
+self-contained image. (`microvm layer` is a hidden alias of
+`template`.)
 
 ### Built-in presets
 

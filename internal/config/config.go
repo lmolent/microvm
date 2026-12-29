@@ -54,7 +54,7 @@ type Spec struct {
 	// It is never a rootfs name — use From/Base for that.
 	Template string `yaml:"template"`
 	// From is a rootfs base image (debian|ubuntu|alpine|custom
-	// Containerfile) or another template name (layer chain). Defaults
+	// Containerfile) or another template name (template chain). Defaults
 	// to debian when empty.
 	From string `yaml:"from"`
 	// Base is the legacy alias for From (rootfs name only).
@@ -599,8 +599,7 @@ type File struct {
 	Version   int `yaml:"version"`
 	Defaults  Spec
 	VMs       map[string]Spec
-	Layers    map[string]layer.Spec // reusable layer recipes (name → spec)
-	Templates map[string]Spec       // named environment presets (name → preset)
+	Templates map[string]Spec // named environment presets (name → preset)
 	// ArtifactsURL is the base URL of prebuilt artifacts (GitHub Releases of
 	// the microvm-artifacts repo). On a kernel/image cache miss, "auto" mode
 	// downloads from <ArtifactsURL>/k-<version>-<hash12>/bzImage and
@@ -630,7 +629,7 @@ type VM struct {
 	// Effective definition
 	Template       string // preset name used ("" = no template)
 	Base           string // rootfs template (debian | ubuntu | alpine | custom)
-	From           string // a `layers:` entry ("" → boot on Base)
+	From           string // a template name ("" → boot on Base)
 	ImageURL       string
 	BuildSteps     []BuildStep       // cached layers to stack on the base image, in order
 	SessionEnv     map[string]string // template env for sessions (lowest priority)
@@ -827,7 +826,7 @@ func decodeFlat(data []byte) (Spec, bool, error) {
 	if top.Kind != yaml.MappingNode {
 		return Spec{}, false, nil
 	}
-	sections := map[string]bool{"version": true, "defaults": true, "vms": true, "layers": true, "templates": true, "artifacts_url": true}
+	sections := map[string]bool{"version": true, "defaults": true, "vms": true, "templates": true, "artifacts_url": true}
 	flat := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
 	any := false
 	for i := 0; i+1 < len(top.Content); i += 2 {
@@ -855,6 +854,10 @@ func loadFile(path string) (*File, error) {
 	if err := yaml.Unmarshal(data, f); err != nil {
 		return nil, err
 	}
+	// Legacy `layers:` was removed in favour of `templates:`.
+	if hasKey(data, "layers") {
+		return nil, fmt.Errorf("`layers:` is no longer supported — rename the block to `templates:`")
+	}
 	// Only schema version 1 exists; a future version must be rejected
 	// loudly instead of being silently misread. Absent (0) is the default.
 	if f.Version < 0 || f.Version > 1 {
@@ -872,23 +875,6 @@ func loadFile(path string) (*File, error) {
 		}
 		f.Defaults = flat
 	}
-	// Legacy `layers:` entries become templates (same schema).
-	for name, ls := range f.Layers {
-		if _, exists := f.Templates[name]; !exists {
-			mise := MiseList{Tools: map[string]string{}}
-			for k, v := range ls.Mise {
-				mise.Tools[k] = v
-			}
-			f.Templates[name] = Spec{
-				From:     ls.From,
-				Packages: ls.Packages,
-				Mise:     mise,
-				Run:      ls.Run,
-				Env:      ls.Env,
-			}
-		}
-	}
-	f.Layers = nil
 	dir := filepath.Dir(path)
 	for name, t := range f.Templates {
 		resolveSpecPaths(&t, dir)
@@ -898,9 +884,6 @@ func loadFile(path string) (*File, error) {
 	for name, v := range f.VMs {
 		resolveSpecPaths(&v, dir)
 		f.VMs[name] = v
-	}
-	if hasKey(data, "layers") {
-		f.Warnings = append(f.Warnings, "deprecated: `layers:` is merged into `templates:` — use `templates:` (from:/packages:/mise:/run:/env:)")
 	}
 	for _, u := range unknownKeys(data) {
 		f.Warnings = append(f.Warnings, "unknown key: "+u)
@@ -986,7 +969,6 @@ func unknownKeys(data []byte) []string {
 	topKnown["version"] = true
 	topKnown["defaults"] = true
 	topKnown["vms"] = true
-	topKnown["layers"] = true
 	topKnown["templates"] = true
 	topKnown["artifacts_url"] = true
 	specKnown := specKeys()
@@ -1050,11 +1032,6 @@ func unknownKeys(data []byte) []string {
 	if tmpls := value(top, "templates"); tmpls != nil && tmpls.Kind == yaml.MappingNode {
 		for i := 0; i+1 < len(tmpls.Content); i += 2 {
 			checkSpecBody(tmpls.Content[i+1], fmt.Sprintf("templates.%s.", tmpls.Content[i].Value))
-		}
-	}
-	if layers := value(top, "layers"); layers != nil && layers.Kind == yaml.MappingNode {
-		for i := 0; i+1 < len(layers.Content); i += 2 {
-			check(layers.Content[i+1], specKnown, fmt.Sprintf("layers.%s.", layers.Content[i].Value))
 		}
 	}
 	if vms := value(top, "vms"); vms != nil && vms.Kind == yaml.MappingNode {
@@ -1900,7 +1877,7 @@ func validate(name string, s *Spec) error {
 		}
 	}
 	if s.Base == "" && s.From == "" {
-		return fmt.Errorf("VM %q: needs base (e.g. debian) or from (a `layers:` entry)", name)
+		return fmt.Errorf("VM %q: needs base (e.g. debian) or from (a template)", name)
 	}
 	if s.Machine != nil {
 		switch *s.Machine {

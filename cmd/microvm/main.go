@@ -2618,7 +2618,7 @@ that was already running is left running (you joined it). -d never stops it.`,
 	cmd.Flags().StringVarP(&rf.tmpl, "template", "t", "", "config template preset (templates: in microvm.yaml), comma-separated list allowed")
 	cmd.Flags().StringVar(&rf.tmpl, "use", "", "alias for --template (compose presets via use:)")
 	cmd.Flags().StringVar(&rf.base, "base", config.DefaultBase, "rootfs template (debian|ubuntu|alpine)")
-	cmd.Flags().StringVarP(&rf.from, "from", "f", "", "layer or template to build on (a layers: entry)")
+	cmd.Flags().StringVarP(&rf.from, "from", "f", "", "template to build on")
 	cmd.Flags().StringVarP(&rf.vpn, "vpn", "v", "none", "none|wg|tailscale|openconnect (built-in VPN layer)")
 	cmd.Flags().StringVar(&rf.wgConf, "wg-conf", "", "wg: host path to a WireGuard .conf delivered read-only into the guest")
 	// NOTE: tailscale auth keys deliberately have no CLI flag (argv leaks

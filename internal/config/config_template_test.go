@@ -259,23 +259,18 @@ func TestMountParsing(t *testing.T) {
 	}
 }
 
-func TestLegacyLayersStillWork(t *testing.T) {
-	// `layers:` entries still convert into templates.
-	global := writeConfig(t, "config.yaml", `
+func TestLoadFileRejectsLegacyLayers(t *testing.T) {
+	// `layers:` was replaced by `templates:` and is no longer accepted.
+	p := writeConfig(t, "config.yaml", `
 layers:
   e2elayer:
     from: debian
-    run: echo layer-marker > /layer-marker
 vms:
   e2e:
     from: e2elayer
 `)
-	vm, err := loadLoaded(t, global).Merge("e2e")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if vm.Base != "debian" || len(vm.BuildSteps) != 2 || vm.BuildSteps[0].Name != "e2elayer" || vm.BuildSteps[1].Name != "default" {
-		t.Fatalf("vm base=%q steps=%+v", vm.Base, vm.BuildSteps)
+	if _, err := loadFile(p); err == nil {
+		t.Fatal("expected error for legacy `layers:` block, got none")
 	}
 }
 

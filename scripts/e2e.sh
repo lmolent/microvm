@@ -31,7 +31,7 @@ KVER=$(tr -d '[:space:]' < "$SCRIPT_DIR/../kernel.version" 2>/dev/null || true)
 
 cat > "$WORK/microvm.yaml" <<EOF
 version: 1
-layers:
+templates:
   e2elayer:
     from: debian
     run: echo layer-marker > /layer-marker
