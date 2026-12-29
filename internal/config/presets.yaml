@@ -50,6 +50,10 @@ templates:
     command: agy
     mounts:
       - ~/.gemini/config:ro?
+      # Pre-seed accepted onboarding state (ToS + workspace trust) from
+      # the host so a fresh guest does not prompt on every start.
+      - ~/.gemini/antigravity-cli/settings.json:copy?
+      - ~/.gemini/antigravity-cli/jetski_state.pbtxt:copy?
       - keyring: gemini/antigravity-unified
         to: ~/.gemini/antigravity-cli/antigravity-oauth-token
     env:

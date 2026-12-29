@@ -597,3 +597,27 @@ func TestBuiltinDefaultComposesPresets(t *testing.T) {
 		t.Fatalf("default command = %q, want tmux session", vm.Command)
 	}
 }
+
+func TestAgyPresetSeedsOnboardingState(t *testing.T) {
+	a, ok := BuiltinTemplates()["agy"]
+	if !ok {
+		t.Fatal("builtin agy template missing")
+	}
+	for _, suffix := range []string{
+		".gemini/antigravity-cli/settings.json",
+		".gemini/antigravity-cli/jetski_state.pbtxt",
+	} {
+		found := false
+		for _, m := range a.Mounts {
+			if strings.HasSuffix(m.Host, suffix) {
+				found = true
+				if m.Mode != "copy" || !m.Optional {
+					t.Errorf("state mount %s: mode %q optional %v, want copy + optional", m.Host, m.Mode, m.Optional)
+				}
+			}
+		}
+		if !found {
+			t.Errorf("agy preset missing onboarding state mount %s", suffix)
+		}
+	}
+}
