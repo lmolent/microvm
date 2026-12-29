@@ -31,9 +31,9 @@ all: build
 ## stamps; same source + toolchain => same binary). The version is
 ## injected from the newest git tag (release builds get their tag
 ## version; untagged trees fall back to 0.1.0).
-VERSION ?= $(shell git describe --tags --match 'v[0-9]*' --abbrev=0 2>/dev/null | sed 's/^v//')
+BIN_VERSION ?= $(shell git describe --tags --match 'v[0-9]*' --abbrev=0 2>/dev/null | sed 's/^v//')
 build:
-	$(GO) build -trimpath -buildvcs=false -ldflags "-s -w -X main.version=$(VERSION)" -o $(BINARY) ./cmd/microvm
+	$(GO) build -trimpath -buildvcs=false -ldflags "-s -w -X main.version=$(BIN_VERSION)" -o $(BINARY) ./cmd/microvm
 
 ## install: build + install do ~/.local/bin
 install: build
