@@ -449,6 +449,22 @@ vms:
 
 Everything mise can install (languages, CLIs, agents) belongs to **mise**,
 not recipes — it versions and upgrades tools, while recipes freeze system state.
+
+> **agy models in opencode (first run):** the `opencode-agy-auth` plugin
+> registers `google-agy-acp/*` models only after the provider is
+> connected once. In a fresh guest, run any `opencode` command first
+> (so the plugin installs), then connect it — `agy` itself is already
+> signed in via the staged keyring token:
+>
+> ```bash
+> opencode auth login google-agy-acp   # pick "Google login"
+> opencode models                      # google-agy-acp/* now listed
+> ```
+>
+> The confirmation is stored in the guest's `opencode.db`, so it
+> survives restarts of config-defined VMs but must be repeated in
+> throwaway `--rm` sandboxes.
+
 Recipes that work on a fresh base:
 
 ```bash
