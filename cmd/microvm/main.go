@@ -36,7 +36,7 @@ import (
 	"microvm/templates"
 )
 
-const version = "0.1.0"
+var version = "0.1.0" // overridden by -ldflags -X main.version at build time
 
 // Global options extracted from argv before the subcommand (C2):
 // --config PATH, --project DIR, -q/--quiet, --verbose, --no-color.
