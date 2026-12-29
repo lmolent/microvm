@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"gopkg.in/yaml.v3"
 	"microvm/internal/config"
 )
 
@@ -293,5 +294,29 @@ func TestSftpQuoteRejectsControlChars(t *testing.T) {
 	}
 	if _, err := sftpQuote("/plain/path"); err != nil {
 		t.Errorf("sftpQuote plain path: %v", err)
+	}
+}
+
+func TestTemplateViewHidesHomeInMounts(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	spec := config.Spec{Mounts: []config.Mount{
+		{Host: filepath.Join(home, ".tmux.conf"), To: "~/.tmux.conf", Mode: "copy", Optional: true},
+		{Host: "/etc/hostname", To: "/tmp/hostname", Mode: "ro"},
+	}}
+	b, err := yaml.Marshal(templateView(spec))
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := string(b)
+	if strings.Contains(out, home) {
+		t.Fatalf("templateView leaks host home %q:\n%s", home, out)
+	}
+	if !strings.Contains(out, "host: ~/.tmux.conf") {
+		t.Fatalf("templateView missing ~ form:\n%s", out)
+	}
+	if !strings.Contains(out, "host: /etc/hostname") {
+		t.Fatalf("non-home host path should stay absolute:\n%s", out)
 	}
 }

@@ -28,9 +28,9 @@ import (
 	"microvm/internal/config"
 	"microvm/internal/image"
 	"microvm/internal/kernel"
-	"microvm/internal/recipe"
 	"microvm/internal/paths"
 	"microvm/internal/qemu"
+	"microvm/internal/recipe"
 	"microvm/internal/sshcfg"
 	"microvm/internal/vm"
 	"microvm/templates"
@@ -353,6 +353,20 @@ func runConfigInit(pos []string, globalFlag bool, pathFlag string, force bool) e
 	return nil
 }
 
+// displayHostPath renders an absolute host path under the user's home
+// as ~/… for display only.
+func displayHostPath(p string) string {
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		if p == home {
+			return "~"
+		}
+		if strings.HasPrefix(p, home+"/") {
+			return "~" + p[len(home):]
+		}
+	}
+	return p
+}
+
 // templateView renders a Spec as a map with only set fields, for
 // `template show` (a clean YAML view instead of every zero value).
 func templateView(t config.Spec) map[string]any {
@@ -420,7 +434,15 @@ func templateView(t config.Spec) map[string]any {
 		put("shared_at_host", *t.SharedAtHost)
 	}
 	if len(t.Mounts) > 0 {
-		put("mounts", t.Mounts)
+		// Display host paths in ~ form: load-time resolution expands
+		// them to absolute paths, and `template show` output gets
+		// pasted into issues/chats — do not leak the host home dir.
+		mounts := make([]config.Mount, len(t.Mounts))
+		for i, m := range t.Mounts {
+			mounts[i] = m
+			mounts[i].Host = displayHostPath(m.Host)
+		}
+		put("mounts", mounts)
 	}
 	if t.Autostart != nil {
 		put("autostart", *t.Autostart)
@@ -537,9 +559,9 @@ func templateSummary(t config.Spec) string {
 // newTemplateCmd lists/shows guest image templates.
 func newTemplateCmd() *cobra.Command {
 	cmd := &cobra.Command{
-		Use:     "template",
-		Short:   "List, inspect, build or export templates",
-		Long:    "List, inspect, build or export templates (config templates and built-in presets).",
+		Use:   "template",
+		Short: "List, inspect, build or export templates",
+		Long:  "List, inspect, build or export templates (config templates and built-in presets).",
 		Example: `  microvm template list
   microvm template show opencode`,
 		Args: cobra.NoArgs,
