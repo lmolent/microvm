@@ -8,41 +8,14 @@ templates:
     # by `microvm run .` in any directory, so agent config, auth
     # tokens and keyring credentials are opt-in via an explicit
     # `use:` (opencode/agy presets) or your own templates.default.
+    # The tmux config is mounted from the host when present; without
+    # one, tmux runs with its defaults.
     base: debian
     mise: [opencode, agy, tmux]
     packages: [git, ripgrep]
     command: tmux new-session -A -s main 'opencode'
     mounts:
-      - inline: |
-          unbind-key C-b
-          set-option -g prefix C-a
-          bind-key C-a send-prefix
-
-          set -g history-limit 1000000
-          set -g mouse on
-          set -g renumber-windows on
-          set -g set-clipboard on
-          set -g status-interval 2
-          set -g status-position top
-          set -g status-style 'bg=#313244,fg=#cdd6f4'
-          set -g pane-active-border-style 'fg=magenta,bg=default'
-          set -g pane-border-style 'fg=brightblack,bg=default'
-          set -g popup-border-lines rounded
-          set-window-option -g mode-keys vi
-          set -g default-terminal screen-256color
-
-          set -g status-left '#[fg=orange,bold] #S '
-          set -g status-left-length 25
-          set -g window-status-current-format ''
-          set -g window-status-format ''
-          set -g status-right '#[fg=magenta,bg=#313244]#{?pane_synchronized,S,} #{?window_zoomed_flag,Z,} #{?mouse,M,} '
-
-          # bind m set mouse             # already a tmux default
-          # bind b setw synchronize-panes # already a tmux default
-          bind O new-window -n opencode opencode
-          bind A new-window -n agy agy
-
-        to: ~/.tmux.conf
+      - ~/.tmux.conf:copy?
     env:
       AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1"
       AGY_CLI_DISABLE_AUTO_UPDATE: "1"

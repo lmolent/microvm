@@ -542,3 +542,25 @@ func TestLoadStripsHostFacingProjectFields(t *testing.T) {
 		t.Errorf("expected a warning about stripped project fields, got %v", loaded.Project.Warnings)
 	}
 }
+
+func TestBuiltinDefaultMountsHostTmuxConf(t *testing.T) {
+	d, ok := BuiltinTemplates()["default"]
+	if !ok {
+		t.Fatal("builtin default template missing")
+	}
+	found := false
+	for _, m := range d.Mounts {
+		if m.Inline != "" {
+			t.Errorf("builtin default still has an inline mount (to=%q); want host tmux.conf mount", m.To)
+		}
+		if strings.HasSuffix(m.Host, ".tmux.conf") {
+			found = true
+			if m.Mode != "copy" || !m.Optional {
+				t.Errorf("tmux.conf mount = mode %q optional %v, want copy + optional", m.Mode, m.Optional)
+			}
+		}
+	}
+	if !found {
+		t.Error("builtin default has no ~/.tmux.conf host mount")
+	}
+}
