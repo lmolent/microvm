@@ -1,34 +1,34 @@
-package layer
+package recipe
 
 import (
 	"strings"
 	"testing"
 )
 
-func TestBuiltinVPNLayer(t *testing.T) {
+func TestBuiltinVPNRecipe(t *testing.T) {
 	for _, kind := range []string{"wg", "tailscale", "openconnect"} {
-		spec, ok := BuiltinVPNLayer(kind)
+		spec, ok := BuiltinVPNRecipe(kind)
 		if !ok {
-			t.Fatalf("BuiltinVPNLayer(%q): not found", kind)
+			t.Fatalf("BuiltinVPNRecipe(%q): not found", kind)
 		}
 		if len(spec.Packages) == 0 && spec.Run == "" {
-			t.Fatalf("BuiltinVPNLayer(%q): empty recipe", kind)
+			t.Fatalf("BuiltinVPNRecipe(%q): empty recipe", kind)
 		}
 	}
-	if _, ok := BuiltinVPNLayer("none"); ok {
-		t.Fatal("BuiltinVPNLayer(none) should not exist")
+	if _, ok := BuiltinVPNRecipe("none"); ok {
+		t.Fatal("BuiltinVPNRecipe(none) should not exist")
 	}
-	if _, ok := BuiltinVPNLayer("bogus"); ok {
-		t.Fatal("BuiltinVPNLayer(bogus) should not exist")
+	if _, ok := BuiltinVPNRecipe("bogus"); ok {
+		t.Fatal("BuiltinVPNRecipe(bogus) should not exist")
 	}
 	// same kind on different parents must hash differently (Merkle rooting)
-	spec, _ := BuiltinVPNLayer("wg")
+	spec, _ := BuiltinVPNRecipe("wg")
 	if Hash(spec, "parent-a") == Hash(spec, "parent-b") {
-		t.Fatal("VPN layer hash must depend on the parent hash")
+		t.Fatal("VPN recipe hash must depend on the parent hash")
 	}
 	// and deterministically on the same parent
 	if Hash(spec, "parent-a") != Hash(spec, "parent-a") {
-		t.Fatal("VPN layer hash must be deterministic")
+		t.Fatal("VPN recipe hash must be deterministic")
 	}
 }
 
@@ -74,8 +74,8 @@ func TestBuildScriptQuotesInterpolatedValues(t *testing.T) {
 	}
 }
 
-func TestVPNLayerNames(t *testing.T) {
-	// StackVPN names artifacts vpn-<kind>-<hash12>.qcow2 under the layers dir.
+func TestVPNRecipeNames(t *testing.T) {
+	// StackVPN names artifacts vpn-<kind>-<hash12>.qcow2 under the templates dir.
 	for _, kind := range []string{"wg", "tailscale", "openconnect"} {
 		p := CachePath("vpn-"+kind, "0123456789abcdef")
 		if len(p) == 0 {

@@ -125,7 +125,7 @@ case "$SHARE_MODE" in
     # dubious-ownership check passes and the clone needs no recursive chown.
     # Restarts keep the existing clone (local commits survive). Falls back to
     # a bind mount when the source is not a git repo or git is missing (add
-    # git via a layer/template for clone mode).
+    # git via a recipe/template for clone mode).
     mkdir -p /mnt/host
     if mounthost /mnt/host ro; then
       if [ -d "$WS_DEST/.git" ]; then
@@ -187,10 +187,10 @@ if busybox mount -t 9p -o trans=virtio,version=9p2000.L,rw hostpkgcache /var/cac
   echo "[init] /var/cache/microvm mounted RW (9p pkg cache)"
 fi
 
-# --- layer build mode (microvm.build=1) --------------------------------------
-# Ephemeral builder VM for `microvm layer build`: run the generated build script
-# (packages / mise / run) against the parent layer, then power off. The disk
-# overlay IS the new layer artifact. Skips sshd/getty/VPN/GUI — nothing here is
+# --- recipe build mode (microvm.build=1) --------------------------------------
+# Ephemeral builder VM for `microvm template build`: run the generated build script
+# (packages / mise / run) against the parent recipe, then power off. The disk
+# overlay IS the new recipe artifact. Skips sshd/getty/VPN/GUI — nothing here is
 # for interactive use. The exit code is reported on the serial console for the
 # host to pick up.
 BUILD_MODE=0
@@ -198,16 +198,16 @@ for _a in $(busybox cat /proc/cmdline 2>/dev/null); do
   case "$_a" in microvm.build=1) BUILD_MODE=1 ;; esac
 done
 if [ "$BUILD_MODE" = "1" ]; then
-  mkdir -p /layerbuild
-  busybox mount -t 9p -o trans=virtio,version=9p2000.L,ro hostlayerbuild /layerbuild 2>/dev/null
+  mkdir -p /recipebuild
+  busybox mount -t 9p -o trans=virtio,version=9p2000.L,ro hostrecipebuild /recipebuild 2>/dev/null
   RC=0
-  if [ -f /layerbuild/build.sh ]; then
-    echo "[build] running layer build script"
+  if [ -f /recipebuild/build.sh ]; then
+    echo "[build] running recipe build script"
     export MISE_DATA_DIR=/opt/mise MISE_CONFIG_DIR=/etc/mise MISE_CACHE_DIR=/var/cache/microvm/mise
     export PATH="/opt/mise/shims:$PATH"
-    sh /layerbuild/build.sh || RC=$?
+    sh /recipebuild/build.sh || RC=$?
   else
-    echo "[build] ERROR: no /layerbuild/build.sh provided"; RC=1
+    echo "[build] ERROR: no /recipebuild/build.sh provided"; RC=1
   fi
   echo "MICROVM_BUILD_EXIT=$RC"
   busybox sync
@@ -218,7 +218,7 @@ fi
 
 # --- VPN credentials share (hostvpn, RO 9p; engine stages them when --wg-conf
 # or --ts-authkey is given). microvm-net-start (below) mounts it and connects.
-# Never baked into images/layers.
+# Never baked into images/recipes.
 mkdir -p /run/microvm-vpn
 busybox mount -t 9p -o trans=virtio,version=9p2000.L,ro hostvpn /run/microvm-vpn 2>/dev/null
 

@@ -25,7 +25,7 @@ type VirtioFS struct {
 }
 
 // PortForward is a host:guest port mapping (qemu's own type, independent of
-// the config layer).
+// the config source).
 type PortForward struct {
 	Proto string // "tcp" (default) or "udp"
 	Host  int
@@ -54,7 +54,7 @@ type Launch struct {
 	PidFile      string // qemu writes its pid here (-pidfile)
 	ConsoleStdio bool   // foreground mode: serial on stdio
 	NoReboot     bool
-	NoDaemonize  bool // run in the foreground (wait for exit) instead of -daemonize — used by the layer builder
+	NoDaemonize  bool // run in the foreground (wait for exit) instead of -daemonize — used by the recipe builder
 	GPU          bool // gui profile: virtio-gpu (3D via host virglrenderer)
 	Audio        bool // gui profile: Intel HDA sound card -> host audio
 	AudioCapture bool // gui profile: microphone capture (hda-duplex); false = playback only (hda-output)

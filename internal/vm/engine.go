@@ -21,7 +21,7 @@ import (
 	"microvm/internal/hosttags"
 	"microvm/internal/image"
 	"microvm/internal/kernel"
-	"microvm/internal/layer"
+	"microvm/internal/recipe"
 	"microvm/internal/paths"
 	"microvm/internal/qemu"
 	"microvm/internal/virtiofs"
@@ -144,7 +144,7 @@ type StartOptions struct {
 func (e *Engine) Start(name string, opt StartOptions) (st *State, err error) {
 	logf := e.Logf
 	// Preflight: the only host runtime dependencies. Fail with an install
-	// hint before building layers or touching state.
+	// hint before building recipes or touching state.
 	for _, bin := range []string{"qemu-system-x86_64", "qemu-img"} {
 		if _, lerr := exec.LookPath(bin); lerr != nil {
 			return nil, fmt.Errorf("%s not found on PATH — install QEMU (e.g. `sudo apt install qemu-system qemu-utils`)", bin)
@@ -168,7 +168,7 @@ func (e *Engine) Start(name string, opt StartOptions) (st *State, err error) {
 	}
 	// The shared dir must already exist: silently creating it here hid
 	// typos in `shared:` and bypassed `run --create` gating. Fail early,
-	// before kernel/layer builds.
+	// before kernel/recipe builds.
 	if vm.Shared != "" {
 		if fi, err := os.Stat(vm.Shared); err != nil {
 			return nil, fmt.Errorf("VM %q: shared dir %s does not exist: %w (create it first, or pass --create to `microvm run`)", name, vm.Shared, err)
@@ -219,7 +219,7 @@ func (e *Engine) Start(name string, opt StartOptions) (st *State, err error) {
 	keyContents, _ := sshKeyContents(keys)
 	keys = keyContents
 	// Resolve the base disk, then stack BuildSteps (templates, global,
-	// project) and the VPN layer on top of it.
+	// project) and the VPN recipe on top of it.
 	built, err := image.Ensure(image.Spec{
 		Template: vm.Base, SSHUser: vm.SSH.User,
 		HostUID: os.Getuid(), ImageURL: vm.ImageURL, GUI: vm.GUI,
@@ -231,14 +231,14 @@ func (e *Engine) Start(name string, opt StartOptions) (st *State, err error) {
 	}
 	diskImg, topHash := built.DiskImg, built.BaseID
 	for _, step := range vm.BuildSteps {
-		top, th, err := layer.StackRecipe(step.Kind, step.Name, step.Spec, diskImg, topHash, kernelPath, logf)
+		top, th, err := recipe.Stack(step.Kind, step.Name, step.Spec, diskImg, topHash, kernelPath, logf)
 		if err != nil {
 			return nil, err
 		}
 		diskImg, topHash = top, th
 	}
 	if vm.VPN != "" && vm.VPN != "none" {
-		top, th, verr := layer.StackVPN(vm.VPN, diskImg, topHash, kernelPath, logf)
+		top, th, verr := recipe.StackVPN(vm.VPN, diskImg, topHash, kernelPath, logf)
 		if verr != nil {
 			return nil, verr
 		}
@@ -401,7 +401,7 @@ func (e *Engine) Start(name string, opt StartOptions) (st *State, err error) {
 	// VPN credentials share (hostvpn, read-only): WireGuard conf and/or a
 	// Tailscale auth key, staged into the state dir and mounted at
 	// /run/microvm-vpn in the guest for boot-time connect (see init). Keys
-	// never touch the image or layer artifacts.
+	// never touch the image or recipe artifacts.
 	if vm.VPN == "wg" && vm.VpnConf != "" {
 		if fi, err := os.Stat(vm.VpnConf); err != nil || fi.IsDir() {
 			return nil, fmt.Errorf("VM %q: vpn_conf %s is not a file", name, vm.VpnConf)
@@ -671,7 +671,7 @@ func (e *Engine) Start(name string, opt StartOptions) (st *State, err error) {
 	}
 	if vm.VPN != "" && vm.VPN != "none" {
 		// VPN kind for boot-time connect in init (tools come from the VPN
-		// layer; credentials come via the hostvpn share when configured).
+		// recipe; credentials come via the hostvpn share when configured).
 		appendCmd += " microvm.vpn=" + vm.VPN
 	}
 	// VM name for guest-side identity (e.g. Tailscale hostname).
@@ -810,7 +810,7 @@ func (e *Engine) Start(name string, opt StartOptions) (st *State, err error) {
 }
 
 // Stop powers the VM down (graceful, then signals, then kill). Ad-hoc VMs
-// (created by `microvm run`, defined only in the Adhoc layer) are removed
+// (created by `microvm run`, defined only in the Adhoc source) are removed
 // entirely on every stop — config-defined VMs keep their state for the
 // next start.
 func (e *Engine) Stop(name string) error {

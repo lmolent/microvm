@@ -1,12 +1,12 @@
-// Package layer implements microvm's multi-layer OS model: reusable, content-
-// addressed qcow2 deltas stacked on a base image (Layer 0) and on each other,
+// Package recipe implements microvm's multi-recipe OS model: reusable, content-
+// addressed qcow2 deltas stacked on a base image (recipe 0) and on each other,
 // built by ephemeral KVM microVMs and composed under a VM's per-VM overlay.
 //
-// A layer is identified by a Merkle hash — sha256(parentHash + canonical spec) —
+// A recipe is identified by a Merkle hash — sha256(parentHash + canonical spec) —
 // so the same recipe on a different parent (or with a different package list) is
-// a distinct, independently cacheable artifact. Layers are immutable (0444) and
+// a distinct, independently cacheable artifact. Recipes are immutable (0444) and
 // shared; a VM writes only through its own disk.qcow2 overlay on top.
-package layer
+package recipe
 
 import (
 	"crypto/sha256"
@@ -29,9 +29,9 @@ import (
 // reBuildExit picks the builder's exit code off the serial console.
 var reBuildExit = regexp.MustCompile(`MICROVM_BUILD_EXIT=(\d+)`)
 
-// Spec is one layer's declarative recipe (a `templates:` entry in config).
+// Spec is one recipe's declarative recipe (a `templates:` entry in config).
 type Spec struct {
-	From     string            `yaml:"from"`     // base template (debian/ubuntu/alpine) or another layer name
+	From     string            `yaml:"from"`     // base template (debian/ubuntu/alpine) or another recipe name
 	Packages []string          `yaml:"packages"` // installed via microvm-pkg
 	Mise     map[string]string `yaml:"mise"`     // tool: version, installed into /opt/mise
 	Env      map[string]string `yaml:"env"`      // build-time environment
@@ -39,7 +39,7 @@ type Spec struct {
 	Run      string            `yaml:"run"`      // shell run at the end of the build
 }
 
-// Hash is the Merkle identity of a layer: sha256(parentHash + "\n" + canonical
+// Hash is the Merkle identity of a recipe: sha256(parentHash + "\n" + canonical
 // JSON of the spec). Go's json.Marshal sorts map keys; Packages is sorted
 // and de-duplicated on a copy first, so [git, jq] and [jq, git, git] are
 // the same recipe and hash identically.
@@ -64,9 +64,9 @@ func Hash(spec Spec, parentHash string) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// CachePath is the immutable qcow2 for a layer of this name+hash.
+// CachePath is the immutable qcow2 for a recipe of this name+hash.
 func CachePath(name, hash string) string {
-	return filepath.Join(paths.CacheDir(), "layers", fmt.Sprintf("%s-%s.qcow2", san(name), hash[:12]))
+	return filepath.Join(paths.CacheDir(), "templates", fmt.Sprintf("%s-%s.qcow2", san(name), hash[:12]))
 }
 
 func san(s string) string {
@@ -80,20 +80,20 @@ func san(s string) string {
 	}, s)
 }
 
-// RootBase resolves the Layer-0 base image a layer chain is built on. baseFor is
+// RootBase resolves the recipe-0 base image a recipe chain is built on. baseFor is
 // supplied by the caller (it knows the VM's vpn/user/gui) and maps the root
 // template name to the cached base image.
 type RootBase struct {
-	Qcow2  string // base image qcow2 (the layer chain's parent)
+	Qcow2  string // base image qcow2 (the recipe chain's parent)
 	BaseID string // base image identity hash (roots the Merkle chain)
 }
 
 // BuiltinVPNLayer returns the built-in recipe for a VPN kind, meant to be
-// stacked on top of whatever image a VM resolves (template or user layer
+// stacked on top of whatever image a VM resolves (template or user recipe
 // chain). The spec's From is unused for stacking — the parent is given by the
 // caller — so it is left empty and the Merkle hash is rooted on the parent's
 // hash only.
-func BuiltinVPNLayer(kind string) (Spec, bool) {
+func BuiltinVPNRecipe(kind string) (Spec, bool) {
 	switch kind {
 	case "wg":
 		return Spec{Packages: []string{"wireguard-tools"}}, true
@@ -108,58 +108,58 @@ func BuiltinVPNLayer(kind string) (Spec, bool) {
 	return Spec{}, false
 }
 
-// StackVPN builds (or reuses from cache) the built-in VPN layer on top of
+// StackVPN builds (or reuses from cache) the built-in VPN recipe on top of
 // parent and returns the new top image + its hash. parentHash roots the
 // Merkle chain, so the same VPN recipe on a different parent is a distinct
-// artifact. The layer is named vpn-<kind>.
+// artifact. The recipe is named vpn-<kind>.
 func StackVPN(kind, parentQcow2, parentHash, kernelPath string, logf func(string, ...any)) (string, string, error) {
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
-	spec, ok := BuiltinVPNLayer(kind)
+	spec, ok := BuiltinVPNRecipe(kind)
 	if !ok {
 		return "", "", fmt.Errorf("unknown vpn %q (none|wg|tailscale|openconnect)", kind)
 	}
 	name := "vpn-" + kind
 	h := Hash(spec, parentHash)
 	p := CachePath(name, h)
-	if err := ensureLayer("vpn layer", name, spec, parentQcow2, parentHash, h, p, kernelPath, logf); err != nil {
-		return "", "", fmt.Errorf("vpn %s layer: %w", kind, err)
+	if err := ensureRecipe("vpn recipe", name, spec, parentQcow2, parentHash, h, p, kernelPath, logf); err != nil {
+		return "", "", fmt.Errorf("vpn %s recipe: %w", kind, err)
 	}
 	return p, h, nil
 }
 
-// StackRecipe builds (or reuses from cache) one recipe layer on top of
-// parent and returns the new top image + its hash. The layer is named
+// StackRecipe builds (or reuses from cache) one recipe recipe on top of
+// parent and returns the new top image + its hash. The recipe is named
 // kind+"-"+name and is Merkle-rooted on the parent, like StackVPN. An
 // empty recipe (no packages/mise/run) is a no-op.
-func StackRecipe(kind, name string, spec Spec, parentQcow2, parentHash, kernelPath string, logf func(string, ...any)) (string, string, error) {
+func Stack(kind, name string, spec Spec, parentQcow2, parentHash, kernelPath string, logf func(string, ...any)) (string, string, error) {
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
 	if len(spec.Packages) == 0 && len(spec.Mise) == 0 && strings.TrimSpace(spec.Run) == "" {
 		return parentQcow2, parentHash, nil
 	}
-	layerName := kind + "-" + name
+	recipeName := kind + "-" + name
 	h := Hash(spec, parentHash)
-	p := CachePath(layerName, h)
-	if err := ensureLayer(kind+" layer", layerName, spec, parentQcow2, parentHash, h, p, kernelPath, logf); err != nil {
-		return "", "", fmt.Errorf("%s %s layer: %w", kind, name, err)
+	p := CachePath(recipeName, h)
+	if err := ensureRecipe(kind+" recipe", recipeName, spec, parentQcow2, parentHash, h, p, kernelPath, logf); err != nil {
+		return "", "", fmt.Errorf("%s %s recipe: %w", kind, name, err)
 	}
 	return p, h, nil
 }
 
-// ensureLayer reuses the cached artifact at outPath, or builds it under an
+// ensureRecipe reuses the cached artifact at outPath, or builds it under an
 // exclusive cross-process lock (outPath+".lock"). Concurrent `microvm run`
 // invocations for the same hash serialize here instead of racing two builder
 // VMs and renaming over each other's artifact while another VM boots from it.
-func ensureLayer(kind, name string, spec Spec, parentQcow2, parentHash, hash, outPath, kernelPath string, logf func(string, ...any)) error {
+func ensureRecipe(kind, name string, spec Spec, parentQcow2, parentHash, hash, outPath, kernelPath string, logf func(string, ...any)) error {
 	if fileExists(outPath) {
 		logf("%s cache hit: %s (%s)", kind, name, hash[:12])
 		return nil
 	}
 	logf("building %s %s (%s) on parent %s ...", kind, name, hash[:12], parentHash[:12])
-	return withLayerLock(outPath, func() error {
+	return withRecipeLock(outPath, func() error {
 		if fileExists(outPath) {
 			logf("%s cache hit (built by another process): %s (%s)", kind, name, hash[:12])
 			return nil
@@ -172,10 +172,10 @@ func ensureLayer(kind, name string, spec Spec, parentQcow2, parentHash, hash, ou
 	})
 }
 
-// withLayerLock runs fn holding an flock on outPath+".lock" (released on
+// withRecipeLock runs fn holding an flock on outPath+".lock" (released on
 // return). The lock file itself is never deleted: unlinking it would let a
 // second process open a fresh inode and race the holder.
-func withLayerLock(outPath string, fn func() error) error {
+func withRecipeLock(outPath string, fn func() error) error {
 	if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
 		return err
 	}
@@ -191,11 +191,11 @@ func withLayerLock(outPath string, fn func() error) error {
 	return fn()
 }
 
-// Build produces one immutable layer qcow2: it creates a throwaway overlay on
-// the parent, boots an ephemeral KVM microVM running the layer's build script,
-// waits for it to power off, and freezes the overlay as the layer artifact.
+// Build produces one immutable recipe qcow2: it creates a throwaway overlay on
+// the parent, boots an ephemeral KVM microVM running the recipe's build script,
+// waits for it to power off, and freezes the overlay as the recipe artifact.
 func Build(name string, spec Spec, parentQcow2, parentHash, hash, outPath, kernelPath string, logf func(string, ...any)) error {
-	work, err := os.MkdirTemp("", "microvm-layer-")
+	work, err := os.MkdirTemp("", "microvm-recipe-")
 	if err != nil {
 		return err
 	}
@@ -226,7 +226,7 @@ func Build(name string, spec Spec, parentQcow2, parentHash, hash, outPath, kerne
 
 	appendCmd := "console=ttyS0 rw root=/dev/vda init=/init microvm.build=1 loglevel=4"
 	launch := qemu.Launch{
-		Name:        "microvm-layerbuild-" + san(name),
+		Name:        "microvm-recipebuild-" + san(name),
 		Kernel:      kernelPath,
 		Append:      appendCmd,
 		Machine:     "q35",
@@ -237,11 +237,11 @@ func Build(name string, spec Spec, parentQcow2, parentHash, hash, outPath, kerne
 		SerialLog:   serialLog,
 		NoDaemonize: true,
 		Shares: []qemu.Share{
-			{HostPath: scriptDir, Tag: "hostlayerbuild"},
+			{HostPath: scriptDir, Tag: "hostrecipebuild"},
 			{HostPath: pkgCache, Tag: "hostpkgcache"},
 		},
 	}
-	logf("booting builder VM for layer %s ...", name)
+	logf("booting builder VM for recipe %s ...", name)
 	if err := qemu.Run(launch); err != nil {
 		return fmt.Errorf("builder VM: %w (serial: %s)", err, tailFile(serialLog, 800))
 	}
@@ -252,10 +252,10 @@ func Build(name string, spec Spec, parentQcow2, parentHash, hash, outPath, kerne
 		return err
 	}
 	if rc != 0 {
-		return fmt.Errorf("layer build failed (exit %d): %s", rc, tailFile(serialLog, 1200))
+		return fmt.Errorf("recipe build failed (exit %d): %s", rc, tailFile(serialLog, 1200))
 	}
 
-	// freeze the overlay as the immutable layer artifact
+	// freeze the overlay as the immutable recipe artifact
 	if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
 		return err
 	}
@@ -293,7 +293,7 @@ func Build(name string, spec Spec, parentQcow2, parentHash, hash, outPath, kerne
 	return nil
 }
 
-// buildScript renders the layer recipe as a shell script run inside the builder.
+// buildScript renders the recipe recipe as a shell script run inside the builder.
 // Every interpolated value is shell-quoted (shQuote) — packages, mise
 // tool@version pairs and env values come from config, so a stray ';' or
 // '$(...)' must not become root shell code in the builder VM. Env keys
@@ -317,7 +317,7 @@ func buildScript(name string, spec Spec) (string, error) {
 		sort.Strings(keys)
 		for _, k := range keys {
 			if !validShellIdent(k) {
-				return "", fmt.Errorf("layer %q: invalid env key %q (want [A-Za-z_][A-Za-z0-9_]*)", name, k)
+				return "", fmt.Errorf("recipe %q: invalid env key %q (want [A-Za-z_][A-Za-z0-9_]*)", name, k)
 			}
 			fmt.Fprintf(&b, "export %s=%s\n", k, shQuote(spec.Env[k]))
 		}
@@ -343,7 +343,7 @@ func buildScript(name string, spec Spec) (string, error) {
 		b.WriteString("mise reshim 2>/dev/null || true\n")
 		// Pin every installed tool in a global conf.d fragment so the
 		// shims resolve system-wide without a project config. One file
-		// per layer: stacked layers must not clobber each other.
+		// per recipe: stacked recipes must not clobber each other.
 		b.WriteString("mkdir -p /etc/mise/conf.d\n")
 		conf := "/etc/mise/conf.d/microvm-" + san(name) + ".toml"
 		fmt.Fprintf(&b, "printf '%%s\\n' '[tools]' > %s\n", conf)

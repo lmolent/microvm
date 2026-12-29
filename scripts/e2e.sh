@@ -32,9 +32,9 @@ KVER=$(tr -d '[:space:]' < "$SCRIPT_DIR/../kernel.version" 2>/dev/null || true)
 cat > "$WORK/microvm.yaml" <<EOF
 version: 1
 templates:
-  e2elayer:
+  e2etemplate:
     from: debian
-    run: echo layer-marker > /layer-marker
+    run: echo template-marker > /template-marker
 defaults:
   base: debian
   cpus: 2
@@ -51,10 +51,10 @@ defaults:
 vms:
   e2e:
     shared: $WORK/work
-  e2elay:
-    from: e2elayer
-  e2elay2:
-    from: e2elayer
+  e2etmpl:
+    from: e2etemplate
+  e2etmpl2:
+    from: e2etemplate
 EOF
 
 cd "$WORK"
@@ -183,43 +183,43 @@ echo "OK: reset discards the overlay (fresh guest state)"
 [ ! -d "$STATE" ] || { echo "FAIL: rm left state behind"; exit 1; }
 echo "OK: rm removes all VM state"
 
-echo "== layers (multi-layer DAG: build, Merkle cache hit, concurrent VMs on one layer)"
-"$BIN" layer build e2elayer --kernel "$KVER" >/dev/null 2>&1 || { echo "FAIL: layer build"; exit 1; }
-LAYER=$(ls "$HOME/.cache/microvm/layers/"e2elayer-*.qcow2 2>/dev/null | head -1)
-[ -n "$LAYER" ] || { echo "FAIL: no layer artifact"; exit 1; }
-[ "$(stat -c %a "$LAYER")" = "444" ] || { echo "FAIL: layer artifact not immutable (0444)"; exit 1; }
+echo "== templates (stacked recipes: build, Merkle cache hit, concurrent VMs on one recipe)"
+"$BIN" template build e2etemplate --kernel "$KVER" >/dev/null 2>&1 || { echo "FAIL: template build"; exit 1; }
+RECIPE=$(ls "$HOME/.cache/microvm/templates/"e2etemplate-*.qcow2 2>/dev/null | head -1)
+[ -n "$RECIPE" ] || { echo "FAIL: no recipe artifact"; exit 1; }
+[ "$(stat -c %a "$RECIPE")" = "444" ] || { echo "FAIL: recipe artifact not immutable (0444)"; exit 1; }
 # Capture to a file first: piping into `grep -q` exits grep on the first
 # "cache hit" (kernel/image) and the writer gets SIGPIPE, which fails the
-# pipeline under `set -o pipefail` even though the layer hit the cache.
-"$BIN" layer build e2elayer --kernel "$KVER" > "$WORK/layer-rebuild.log" 2>&1 \
-  || { echo "FAIL: layer rebuild"; exit 1; }
-grep -q "layer cache hit" "$WORK/layer-rebuild.log" \
-  || { echo "FAIL: layer rebuild was not a Merkle cache hit"; exit 1; }
-echo "OK: layer built (immutable $(basename "$LAYER")) + cache hit"
-# two VMs run concurrently on the same layer chain (shared read-only backing,
+# pipeline under `set -o pipefail` even though the recipe hit the cache.
+"$BIN" template build e2etemplate --kernel "$KVER" > "$WORK/recipe-rebuild.log" 2>&1 \
+  || { echo "FAIL: recipe rebuild"; exit 1; }
+grep -q "recipe cache hit" "$WORK/recipe-rebuild.log" \
+  || { echo "FAIL: recipe rebuild was not a Merkle cache hit"; exit 1; }
+echo "OK: recipe built (immutable $(basename "$RECIPE")) + cache hit"
+# two VMs run concurrently on the same recipe chain (shared read-only backing,
 # independent overlays). Started sequentially: concurrent `start` invocations
 # race on auto-assigned host ports (check-then-bind across processes) — a known
 # limitation; the invariant under test is concurrent *running*, not racing starts.
-"$BIN" start e2elay >/dev/null 2>&1 || { echo "FAIL: start e2elay"; exit 1; }
-wait_ready e2elay || { echo "FAIL: e2elay did not boot"; exit 1; }
-"$BIN" start e2elay2 >/dev/null 2>&1 || { echo "FAIL: start e2elay2"; exit 1; }
-wait_ready e2elay2 || { echo "FAIL: e2elay2 did not boot"; exit 1; }
-echo "OK: 2 VMs running concurrently on the same layer"
-# the layer's `run:` marker is baked into the layer image
-vm_ssh e2elay 'test "$(cat /layer-marker)" = "layer-marker" && echo LAYER_OK' 2>/dev/null | grep -q LAYER_OK \
-  || { echo "FAIL: layer marker missing in guest"; exit 1; }
-echo "OK: layer recipe (run:) landed in the guest"
-# overlays are independent: same layer, separate writes
-vm_ssh e2elay 'echo id-a > /var/tmp/id' 2>/dev/null
-vm_ssh e2elay2 'echo id-b > /var/tmp/id' 2>/dev/null
-A=$(vm_ssh e2elay 'cat /var/tmp/id' 2>/dev/null)
-B=$(vm_ssh e2elay2 'cat /var/tmp/id' 2>/dev/null)
+"$BIN" start e2etmpl >/dev/null 2>&1 || { echo "FAIL: start e2etmpl"; exit 1; }
+wait_ready e2etmpl || { echo "FAIL: e2etmpl did not boot"; exit 1; }
+"$BIN" start e2etmpl2 >/dev/null 2>&1 || { echo "FAIL: start e2etmpl2"; exit 1; }
+wait_ready e2etmpl2 || { echo "FAIL: e2etmpl2 did not boot"; exit 1; }
+echo "OK: 2 VMs running concurrently on the same recipe"
+# the recipe's `run:` marker is baked into the recipe image
+vm_ssh e2etmpl 'test "$(cat /template-marker)" = "template-marker" && echo TEMPLATE_OK' 2>/dev/null | grep -q TEMPLATE_OK \
+  || { echo "FAIL: template marker missing in guest"; exit 1; }
+echo "OK: recipe (run:) landed in the guest"
+# overlays are independent: same recipe, separate writes
+vm_ssh e2etmpl 'echo id-a > /var/tmp/id' 2>/dev/null
+vm_ssh e2etmpl2 'echo id-b > /var/tmp/id' 2>/dev/null
+A=$(vm_ssh e2etmpl 'cat /var/tmp/id' 2>/dev/null)
+B=$(vm_ssh e2etmpl2 'cat /var/tmp/id' 2>/dev/null)
 [ "$A" = "id-a" ] && [ "$B" = "id-b" ] || { echo "FAIL: overlays not independent ($A/$B)"; exit 1; }
-echo "OK: per-VM overlays independent on a shared layer"
-"$BIN" stop e2elay >/dev/null 2>&1
-"$BIN" stop e2elay2 >/dev/null 2>&1
-"$BIN" rm e2elay >/dev/null 2>&1
-"$BIN" rm e2elay2 >/dev/null 2>&1
+echo "OK: per-VM overlays independent on a shared recipe"
+"$BIN" stop e2etmpl >/dev/null 2>&1
+"$BIN" stop e2etmpl2 >/dev/null 2>&1
+"$BIN" rm e2etmpl >/dev/null 2>&1
+"$BIN" rm e2etmpl2 >/dev/null 2>&1
 
 "$BIN" list
 

@@ -13,7 +13,7 @@
 #              at boot via the microvm.uid= kernel cmdline param.
 #   KEYS_FILE  optional pubkey file baked into the image (else boot-injected)
 #
-# VPN clients are layers stacked on this base at runtime, so the base is
+# VPN clients are recipes stacked on this base at runtime, so the base is
 # VPN-free and there is exactly one cache entry per template/user/gui.
 #
 # Cache layout (matches what the microvm binary computes):
@@ -245,7 +245,7 @@ podman unshare mkfs.ext4 -q -F -U "$FS_UUID" -E lazy_itable_init=1,lazy_journal_
 log "converting to compressed qcow2 base..."
 if [ -f "$BASE" ] && qemu-img check "$BASE" >/dev/null 2>&1; then
     # Complete base from an interrupted build (no meta.json yet): reuse it —
-    # layer overlays may already point at it, and a fresh mkfs would change
+    # recipe overlays may already point at it, and a fresh mkfs would change
     # its bytes under them.
     log "reusing complete existing base $BASE"
 elif [ -f "$BASE" ]; then

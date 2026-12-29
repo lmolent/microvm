@@ -28,7 +28,7 @@ import (
 	"microvm/internal/config"
 	"microvm/internal/image"
 	"microvm/internal/kernel"
-	"microvm/internal/layer"
+	"microvm/internal/recipe"
 	"microvm/internal/paths"
 	"microvm/internal/qemu"
 	"microvm/internal/sshcfg"
@@ -538,7 +538,6 @@ func templateSummary(t config.Spec) string {
 func newTemplateCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:     "template",
-		Aliases: []string{"layer"},
 		Short:   "List, inspect, build or export templates",
 		Long:    "List, inspect, build or export templates (config templates and built-in presets).",
 		Example: `  microvm template list
@@ -568,8 +567,8 @@ func newTemplateCmd() *cobra.Command {
 	var buildKernel, exportKernel string
 	build := &cobra.Command{
 		Use:     "build NAME",
-		Short:   "Build a template's layer chain",
-		Long:    "Build a template's layer chain bottom-up with ephemeral KVM builder VMs.",
+		Short:   "Build a template chain",
+		Long:    "Build a template chain bottom-up with ephemeral KVM builder VMs.",
 		Example: `  microvm template build opencode`,
 		Args:    cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -580,7 +579,7 @@ func newTemplateCmd() *cobra.Command {
 	export := &cobra.Command{
 		Use:     "export NAME <out.qcow2>",
 		Short:   "Flatten a template chain into one qcow2",
-		Long:    "Flatten a template's whole layer chain into one self-contained qcow2 image.",
+		Long:    "Flatten a template chain into one self-contained qcow2 image.",
 		Example: `  microvm template export opencode out.qcow2`,
 		Args:    cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -725,7 +724,7 @@ func runTemplateBuild(name, kver string, export bool, out string) error {
 		}
 		top, topHash := b.DiskImg, b.BaseID
 		for _, step := range steps {
-			top, topHash, err = layer.StackRecipe(step.Kind, step.Name, step.Spec, top, topHash, kernelPath, logf2)
+			top, topHash, err = recipe.Stack(step.Kind, step.Name, step.Spec, top, topHash, kernelPath, logf2)
 			if err != nil {
 				return err
 			}
@@ -1215,7 +1214,7 @@ func logf2(format string, a ...any) {
 }
 
 // reportConfigWarnings prints load warnings (unknown keys, deprecated
-// aliases, ...) for the global/project layers to w.
+// aliases, ...) for the global/project config to w.
 func reportConfigWarnings(w io.Writer, loaded *config.Loaded) {
 	for _, f := range []*config.File{loaded.Global, loaded.Project} {
 		if f == nil {
@@ -1378,7 +1377,7 @@ func runStop(args []string) error {
 }
 
 // isAdhocVM reports whether name is defined only by an ad-hoc spec.yaml
-// (mirror of vm.Engine.isAdhoc, for cmd-layer decisions like autostart).
+// (mirror of vm.Engine.isAdhoc, for CLI decisions like autostart).
 func isAdhocVM(e *vm.Engine, name string) bool {
 	if e == nil || e.Loaded == nil || e.Loaded.Adhoc == nil {
 		return false
@@ -2619,7 +2618,7 @@ that was already running is left running (you joined it). -d never stops it.`,
 	cmd.Flags().StringVar(&rf.tmpl, "use", "", "alias for --template (compose presets via use:)")
 	cmd.Flags().StringVar(&rf.base, "base", config.DefaultBase, "rootfs template (debian|ubuntu|alpine)")
 	cmd.Flags().StringVarP(&rf.from, "from", "f", "", "template to build on")
-	cmd.Flags().StringVarP(&rf.vpn, "vpn", "v", "none", "none|wg|tailscale|openconnect (built-in VPN layer)")
+	cmd.Flags().StringVarP(&rf.vpn, "vpn", "v", "none", "none|wg|tailscale|openconnect (built-in VPN recipe)")
 	cmd.Flags().StringVar(&rf.wgConf, "wg-conf", "", "wg: host path to a WireGuard .conf delivered read-only into the guest")
 	// NOTE: tailscale auth keys deliberately have no CLI flag (argv leaks
 	// into history/ps). Store one with `microvm secret set TS_AUTHKEY`
@@ -2758,7 +2757,7 @@ func runRun(args []string, rf *runFlags, flagSet map[string]bool) error {
 		// shadowed by flag defaults baked in here.
 		// default: same absolute path on host and guest.
 		spec := config.Spec{Shared: &ws, SharedAtHost: boolPtr(true)}
-		// Env layer (flag > MICROVM_* env > project > global > built-ins).
+		// Env precedence (flag > MICROVM_* env > project > global > built-ins).
 		if !flagSet["cpus"] && !flagSet["c"] {
 			if v, ok := os.LookupEnv("MICROVM_CPUS"); ok && v != "" {
 				if n, cerr := strconv.Atoi(v); cerr == nil && n >= 1 {
@@ -3982,7 +3981,7 @@ func validateName(n string) error {
 
 // cmdPrune removes all stopped ad-hoc sandboxes.
 // Only sandboxes created by `microvm run` (persisted as spec.yaml in the Adhoc
-// layer) are pruned — config-defined VMs are intentional and left alone. Running
+// recipe) are pruned — config-defined VMs are intentional and left alone. Running
 // VMs are never removed.
 func newPruneCmd() *cobra.Command {
 	var dryRun bool
@@ -4214,7 +4213,7 @@ func parseVMRef(e *vm.Engine, s string) vmRef {
 	return vmRef{name: name, path: path, ok: true}
 }
 
-// cmdDF shows microvm's disk usage: base images, layers, kernels, and per-VM
+// cmdDF shows microvm's disk usage: base images, templates, kernels, and per-VM
 // overlays.
 func newDFCmd() *cobra.Command {
 	var jsonFlag bool
@@ -4222,7 +4221,7 @@ func newDFCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:     "df",
 		Short:   "Show microvm disk usage",
-		Long:    "Show microvm disk usage: base images, kernels, layers and per-VM overlays.",
+		Long:    "Show microvm disk usage: base images, kernels, templates and per-VM overlays.",
 		Example: `  microvm df -o json`,
 		Args:    cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -4262,12 +4261,12 @@ func runDF(jsonFlag bool, outFmt string) error {
 	if err != nil {
 		return err
 	}
-	layers, err := du(filepath.Join(cache, "layers"))
+	templates, err := du(filepath.Join(cache, "templates"))
 	if err != nil {
 		return err
 	}
 	detail["base_images"] = images
-	detail["layers"] = layers
+	detail["templates"] = templates
 	var kernDirs []string
 	if ents, err := os.ReadDir(cache); err == nil {
 		for _, en := range ents {
@@ -4316,7 +4315,7 @@ func runDF(jsonFlag bool, outFmt string) error {
 	}
 	fmt.Println("microvm disk usage")
 	fmt.Printf("  base images   %s\n", images)
-	fmt.Printf("  layers        %s\n", layers)
+	fmt.Printf("  templates     %s\n", templates)
 	fmt.Printf("  kernels       %s\n", kernStr)
 	fmt.Println("\n  VM overlays:")
 	if !any {

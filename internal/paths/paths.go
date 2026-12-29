@@ -1,5 +1,5 @@
 // Package paths resolves the XDG base directories microvm uses. It is a leaf
-// package (no microvm imports) so every layer can reach the cache/state/config
+// package (no microvm imports) so every package can reach the cache/state/config
 // locations without depending on the config loader.
 package paths
 

@@ -142,7 +142,7 @@ microvm cp ./f my-sandbox:/home/lm/proj/f   # copy files (one side <vm>:/path)
 microvm stop my-sandbox    # stop (config VMs keep files; ad-hoc VMs are removed)
 microvm rm my-sandbox      # remove the sandbox and all its state
 microvm prune              # remove all stopped sandboxes (--dry-run / -n to preview)
-microvm df                 # disk usage: base images, layers, kernels, overlays
+microvm df                 # disk usage: base images, templates, kernels, overlays
 ```
 
 A sandbox you **start** is stopped when its attached session ends; one that was
@@ -198,8 +198,8 @@ vms:
 
 `mise:` accepts a list (`[node@22, pnpm]`, bare names mean `@latest`),
 a `{tool: version}` map, or `{use: [...]}`. Global `use:` builds **once**
-into a cached `global` layer; each project's delta stacks on top as a
-small cached layer. `mounts:` and `command:` can also be set per VM
+into a cached `global` recipe; each project's delta stacks on top as a
+small cached recipe. `mounts:` and `command:` can also be set per VM
 (VM wins over the template).
 
 #### Mounts: `mode: rw | ro | copy`
@@ -227,7 +227,7 @@ mounts:
 
 Build a template ahead of time with `microvm template build <name>`
 (or on demand at first start); `template export <name> <out.qcow2>`
-flattens its chain. `layer` is a hidden alias of `template`.
+flattens its chain.
 
 A workspace that is the host home or contains `~/.ssh`,
 `~/.config/microvm` or the state dir is rejected by default
@@ -258,7 +258,7 @@ tokens swapped at the boundary) is the next step if you want credentials to
 never enter the guest at all; it needs the iron-proxy binary and privileged
 `:53/:80/:443` binding (or setcap) on the host.
 
-`--from <template>` builds the sandbox on a template recipe (e.g. a VPN layer):
+`--from <template>` builds the sandbox on a template recipe (e.g. a VPN recipe):
 
 ```bash
 microvm run --name work --from vpn-openconnect .
@@ -266,7 +266,7 @@ microvm run --name work --from vpn-openconnect .
 
 ## Configuration
 
-Two YAML layers, deep-merged (project overrides global):
+Two YAML files, deep-merged (project overrides global):
 
 - global: `$XDG_CONFIG_HOME/microvm/config.yaml` (default
   `~/.config/microvm/config.yaml`)
@@ -279,7 +279,7 @@ prints the full reference. `microvm config init` writes a flat project
 `--path P` writes to an explicit path (overwrite only with `--force`,
 previous file kept as `.bak`). `--config PATH` (or `-c`, or
 `MICROVM_CONFIG`) uses that file as the **sole** config — the project
-layer is not merged. Otherwise precedence: flag values >
+it is not merged. Otherwise precedence: flag values >
 `MICROVM_CPUS`/`MICROVM_MEM`/`MICROVM_BASE` (also for config-defined
 VMs; `MICROVM_TEMPLATE` is create-only) > project > global > built-ins.
 Configs written by `config init` are mode `0600`.
@@ -305,7 +305,7 @@ defaults:
   max_mem: 4G                    # ceiling the guest can grow to (see memory modes)
   memory_mode: balloon           # balloon (default) | virtio-mem (host-resized)
   shared: ~/work                 # host dir mounted RW at guest:/workspace
-  vpn: none                      # none | wg | tailscale | openconnect (stacks a built-in VPN layer)
+  vpn: none                      # none | wg | tailscale | openconnect (stacks a built-in VPN recipe)
   ssh:
     user: guest
     port: auto                   # auto-assign from 2200+; keys auto-detected from ~/.ssh/*.pub
@@ -405,10 +405,10 @@ then download, then point at `make kernel` / `make image`), `local` (never
 download), `download` (require a URL). Explicit `kernel.url` / `image_url`
 override the artifacts pattern (`{version}` / `{hash}` placeholders ok).
 
-## Layers (multi-layer OS)
+## Templates (stacked recipes)
 
 Reusable, content-addressed **qcow2 deltas** stack on the base image and on each
-other — a Merkle hash (`sha256(parentHash + canonical spec)`) makes each layer a
+other — a Merkle hash (`sha256(parentHash + canonical spec)`) makes each recipe a
 distinct, independently cacheable, immutable artifact. A VM references one via
 `from:`; the chain is built bottom-up on demand by **ephemeral KVM builder VMs**
 (no podman at runtime):
@@ -426,14 +426,13 @@ templates:
 
 vms:
   dev:
-    from: opencode               # the VM boots on the opencode layer
+    from: opencode               # the VM boots on the opencode recipe
 ```
 
 `microvm template list` shows recipes (built-ins marked `(builtin)`),
 `template build <name>` builds a chain, and
 `template export <name> <out.qcow2>` flattens a chain into one
-self-contained image. (`microvm layer` is a hidden alias of
-`template`.)
+self-contained image.
 
 ### Built-in presets
 
@@ -449,7 +448,7 @@ vms:
 ```
 
 Everything mise can install (languages, CLIs, agents) belongs to **mise**,
-not layers — it versions and upgrades tools, while layers freeze system state.
+not recipes — it versions and upgrades tools, while recipes freeze system state.
 Recipes that work on a fresh base:
 
 ```bash
@@ -462,19 +461,19 @@ mise install kubectl helm gh terraform terragrunt aws-cli glab tea
 # AI agents (mise installs the native binaries — no Node/npm needed)
 mise install opencode agy
 
-# databases (system packages — add a layer or install once)
+# databases (system packages — add a recipe or install once)
 microvm run --name db . -- sudo apt install -y postgresql redis-server
 ```
 
-### VPN layers
+### VPN recipes
 
-VPN clients are **layers**, not base-image variants — there is exactly one
+VPN clients are **recipes**, not base-image variants — there is exactly one
 base image per template/user/gui, and `vpn: wg|tailscale|openconnect` (or
-`--vpn`) stacks a built-in VPN layer on top of whatever was resolved (plain
+`--vpn`) stacks a built-in VPN recipe on top of whatever was resolved (plain
 base or a user `from:` chain). The guest kernel carries `CONFIG_TUN` +
-`CONFIG_WIREGUARD`, so the clients work from the layer. Boot-time connect is
+`CONFIG_WIREGUARD`, so the clients work from the recipe. Boot-time connect is
 driven by `microvm.vpn=` on the kernel cmdline, and credentials are delivered
-read-only via the `hostvpn` 9p share (never baked into images or layers):
+read-only via the `hostvpn` 9p share (never baked into images or recipes):
 
 ```bash
 # WireGuard: conf file is delivered into the guest and brought up at boot
@@ -503,7 +502,7 @@ vms:
 
 You can still define your own `templates:` recipes (e.g.
 `from: vpn-openconnect` is not needed — `--vpn` already stacks the
-built-in layer) and compose them with other templates via `from:`.
+built-in recipe) and compose them with other templates via `from:`.
 
 ## VM lifecycle
 
@@ -568,12 +567,12 @@ for the next start).
   fast local `/workspace` ext4 at first boot. The guest edits a private copy and
   the host tree (and `.git/hooks`) are never touched; `origin` stays `/mnt/host`
   so `git fetch` sees host changes. Restarts keep the existing clone (local
-  commits survive). Needs `git` in the guest (add it via a layer/template);
+  commits survive). Needs `git` in the guest (add it via a recipe/template);
   falls back to a read-only bind mount otherwise.
 
 ## VPN
 
-`vpn: wg|tailscale|openconnect` (or `--vpn`) stacks a built-in VPN layer on top
+`vpn: wg|tailscale|openconnect` (or `--vpn`) stacks a built-in VPN recipe on top
 of the resolved base/`from:` chain — no separate base images. Credentials are
 never baked in; they are delivered read-only via the `hostvpn` 9p share at
 `/run/microvm-vpn` and connected at boot by `microvm-net-start`:

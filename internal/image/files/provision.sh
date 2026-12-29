@@ -39,9 +39,9 @@ install_pkgs() {
 }
 
 # --- microvm-pkg: distro-agnostic package helper ------------------------------
-# Installed system-wide so layer builds (Phase 3) and runtime users can install
+# Installed system-wide so recipe builds (Phase 3) and runtime users can install
 # packages with one command across apt/apk/dnf. Cleans the package cache after
-# itself so qcow2 bases/layers stay small.
+# itself so qcow2 bases/recipes stay small.
 cat > /usr/local/sbin/microvm-pkg <<'HELPER'
 #!/bin/sh
 # microvm-pkg — install packages with the detected manager, then clean caches.
@@ -105,8 +105,8 @@ if [ -x /bin/busybox ]; then
   log "power management wrappers installed (poweroff/reboot/halt)"
 fi
 
-# VPN clients (wireguard-tools, tailscale, openconnect) are built-in layers
-# stacked on this base at runtime — see internal/layer BuiltinVPNLayer — so
+# VPN clients (wireguard-tools, tailscale, openconnect) are built-in recipes
+# stacked on this base at runtime — see internal/recipe BuiltinVPNRecipe — so
 # the base image stays VPN-free.
 
 # --- guest user -------------------------------------------------------------

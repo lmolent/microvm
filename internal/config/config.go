@@ -1,12 +1,12 @@
 // Package config loads and merges microvm VM definitions from YAML files.
 //
-// Two config layers are merged:
+// Two config sources are merged:
 //
 //  1. global  $XDG_CONFIG_HOME/microvm/config.yaml (defaults + shared VMs)
 //  2. project microvm.yaml | microvm.yml nearest to the project dir,
 //     searched upward from it (project-local definitions)
 //
-// An explicit config (--config / $MICROVM_CONFIG) replaces both layers:
+// An explicit config (--config / $MICROVM_CONFIG) replaces both sources:
 // it is loaded as the sole config file. Otherwise merge order (later
 // wins): built-in defaults -> global defaults -> project defaults ->
 // global vms -> project vms (ad-hoc spec.yaml VMs sit below global).
@@ -23,11 +23,11 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"microvm/internal/layer"
+	"microvm/internal/recipe"
 	"microvm/internal/paths"
 )
 
-// Defaults applied when neither layer sets a value.
+// Defaults applied when neither source sets a value.
 const (
 	DefaultBase    = "debian"
 	DefaultCPUs    = 2
@@ -47,7 +47,7 @@ const (
 
 // Spec is a (possibly partial) VM definition — and also a template
 // definition (`templates:` entries use the same type). A template builds
-// one layer on top of its `from:` parent and declares runtime fields
+// one recipe on top of its `from:` parent and declares runtime fields
 // (mounts, command, env, ...) that merge into VMs referencing it.
 type Spec struct {
 	// Template names a config template (a `templates:` preset) to expand.
@@ -78,7 +78,7 @@ type Spec struct {
 	Source       *string           `yaml:"source"`         // auto | local | download — common cache-miss policy for kernel + image (overrides kernel.source / image_source)
 	Forwards     []Forward         `yaml:"forwards"`
 	SSH          *SSHSpec          `yaml:"ssh"`
-	VPN          *string           `yaml:"vpn"`        // none | wg | tailscale | openconnect (selects a built-in VPN layer)
+	VPN          *string           `yaml:"vpn"`        // none | wg | tailscale | openconnect (selects a built-in VPN recipe)
 	VpnConf      *string           `yaml:"vpn_conf"`   // wg: host path to a wg*.conf, delivered read-only into the guest
 	TsAuthkey    *string           `yaml:"ts_authkey"` // tailscale: auth key for boot-time `tailscale up`
 	// Command is the default session command (from a template or the VM);
@@ -611,12 +611,12 @@ type File struct {
 // Loaded is the merge result for all known VMs.
 type Loaded struct {
 	// Explicit is true when Global holds an explicit --config /
-	// $MICROVM_CONFIG file (the sole config, no project layer).
+	// $MICROVM_CONFIG file (the sole config, no project source).
 	Explicit bool
 	Global   *File
 	Project  *File
 	// Adhoc holds VMs created by `microvm run --name`: each persists as
-	// spec.yaml in its state dir (lowest-priority layer) while running,
+	// spec.yaml in its state dir (lowest-priority source) while running,
 	// so reconnect / ssh / ls work across terminals — until stopped,
 	// when ad-hoc VMs are removed entirely.
 	Adhoc    *File
@@ -631,7 +631,7 @@ type VM struct {
 	Base           string // rootfs template (debian | ubuntu | alpine | custom)
 	From           string // a template name ("" → boot on Base)
 	ImageURL       string
-	BuildSteps     []BuildStep       // cached layers to stack on the base image, in order
+	BuildSteps     []BuildStep       // cached recipes to stack on the base image, in order
 	SessionEnv     map[string]string // template env for sessions (lowest priority)
 	CPUs           int
 	Mem            int64
@@ -693,7 +693,7 @@ func FindProjectConfig(dir string) string {
 
 // Load parses global + project configs (project dir defaults to cwd).
 // Missing files are not an error. An explicit $MICROVM_CONFIG (set by
-// --config) is the sole config: the project layer is not merged, and a
+// --config) is the sole config: the project source is not merged, and a
 // missing explicit file is an error.
 func Load(projectDir string) (*Loaded, error) {
 	if projectDir == "" {
@@ -770,7 +770,7 @@ func sanitizeProjectFile(f *File) {
 
 // loadAdhoc scans the VM state root for per-VM spec.yaml files (written by
 // `microvm run --name`) and returns them as one synthetic, lowest-priority
-// config layer. Returns nil when there are none.
+// config recipe. Returns nil when there are none.
 func loadAdhoc() *File {
 	root := paths.StateDir()
 	entries, err := os.ReadDir(root)
@@ -800,7 +800,7 @@ func loadAdhoc() *File {
 
 // SaveVMState persists an ad-hoc VM's spec to its state dir (spec.yaml), so
 // VMs created by `microvm run --name` survive across terminals and reconnect
-// via the adhoc config layer. `microvm rm` removes the whole state dir.
+// via the adhoc config recipe. `microvm rm` removes the whole state dir.
 func SaveVMState(name string, spec Spec) error {
 	dir := paths.VMStateDir(name)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -1123,7 +1123,7 @@ func (f *File) sortedVMNames() []string {
 	return names
 }
 
-// VMNames returns all VM names defined across the config layers (adhoc VMs
+// VMNames returns all VM names defined across the config sources (adhoc VMs
 // created by `microvm run --name` included), sorted.
 func (l *Loaded) VMNames() []string {
 	seen := map[string]bool{}
@@ -1232,7 +1232,7 @@ func chainSteps(l *Loaded, chain []namedTemplate) ([]BuildStep, error) {
 	stack := map[string]bool{}
 	var steps []BuildStep
 	for _, nt := range chain {
-		var step layer.Spec
+		var step recipe.Spec
 		if len(nt.spec.Use.Items) > 0 {
 			if err := l.expandUse(&Spec{}, &step, nt.spec.Use.Items, done, stack); err != nil {
 				return nil, err
@@ -1246,12 +1246,12 @@ func chainSteps(l *Loaded, chain []namedTemplate) ([]BuildStep, error) {
 	return steps, nil
 }
 
-// BuildStep is one cached layer to stack on top of the resolved base
+// BuildStep is one cached recipe to stack on top of the resolved base
 // image, in order. Kind is "template" | "global" | "project".
 type BuildStep struct {
 	Kind string
 	Name string
-	Spec layer.Spec
+	Spec recipe.Spec
 }
 
 // mergeTemplateFields merges a template's runtime fields (not build
@@ -1266,8 +1266,8 @@ func mergeTemplateFields(dst *Spec, t Spec) {
 	mergeSpec(dst, t)
 }
 
-// buildFields accumulates a spec's build recipe into a layer.Spec.
-func buildFields(acc *layer.Spec, s Spec) {
+// buildFields accumulates a spec's build recipe into a recipe.Spec.
+func buildFields(acc *recipe.Spec, s Spec) {
 	if len(s.Packages) > 0 {
 		acc.Packages = append(acc.Packages, s.Packages...)
 	}
@@ -1295,7 +1295,7 @@ func buildFields(acc *layer.Spec, s Spec) {
 	}
 }
 
-func buildStepEmpty(spec layer.Spec) bool {
+func buildStepEmpty(spec recipe.Spec) bool {
 	return len(spec.Packages) == 0 && len(spec.Mise) == 0 && strings.TrimSpace(spec.Run) == ""
 }
 
@@ -1305,7 +1305,7 @@ func buildStepEmpty(spec layer.Spec) bool {
 // and build-recipe accumulation. done tracks already-expanded templates
 // (shared across the whole Merge, so a template used twice builds once);
 // stack detects cycles.
-func (l *Loaded) expandUse(dst *Spec, step *layer.Spec, uses []string, done map[string]bool, stack map[string]bool) error {
+func (l *Loaded) expandUse(dst *Spec, step *recipe.Spec, uses []string, done map[string]bool, stack map[string]bool) error {
 	for _, name := range uses {
 		if done[name] {
 			continue
@@ -1356,10 +1356,10 @@ func (l *Loaded) resolveFromChain(from string) ([]namedTemplate, string, error) 
 	return chain, "debian", nil
 }
 
-// applyLayer expands a layer's `template:` preset and `use:` mixins into
-// dst, then merges the layer's own fields and accumulates its build
+// applyRecipe expands a template's `template:` preset and `use:` mixins into
+// dst, then merges the template's own fields and accumulates its build
 // recipe into step.
-func (l *Loaded) applyLayer(dst *Spec, src Spec, step *layer.Spec, done, stack map[string]bool) error {
+func (l *Loaded) applyRecipe(dst *Spec, src Spec, step *recipe.Spec, done, stack map[string]bool) error {
 	if src.Template != "" {
 		t, ok := l.findTemplate(src.Template)
 		if !ok {
@@ -1406,7 +1406,7 @@ func (l *Loaded) Merge(name string) (*VM, error) {
 		Init:      strPtr(DefaultInit),
 		GroupApps: boolPtr(true),
 	}
-	// Determine the effective `from:` before expanding: highest layer wins.
+	// Determine the effective `from:` before expanding: highest-priority source wins.
 	var effectiveFrom string
 	for _, f := range []*File{l.Adhoc, l.Global, l.Project} {
 		if f == nil {
@@ -1439,7 +1439,7 @@ func (l *Loaded) Merge(name string) (*VM, error) {
 		}
 		spec.Base = rootBase
 		for _, nt := range chain {
-			var step layer.Spec
+			var step recipe.Spec
 			if len(nt.spec.Use.Items) > 0 {
 				if err := l.expandUse(&spec, &step, nt.spec.Use.Items, done, stack); err != nil {
 					return nil, err
@@ -1472,7 +1472,7 @@ func (l *Loaded) Merge(name string) (*VM, error) {
 			useReset = true
 		}
 	}
-	// templates.default fallback: lowest precedence, only when no layer
+	// templates.default fallback: lowest precedence, only when no source
 	// names a template. An explicit non-empty `use:` counts as naming
 	// something too — otherwise a global `use: [opencode, agy]` would
 	// still get the `default` preset stacked on top, installing the same
@@ -1495,7 +1495,7 @@ func (l *Loaded) Merge(name string) (*VM, error) {
 	}
 	if !hasTemplate && !useReset {
 		if t, ok := l.findTemplate("default"); ok {
-			var defStep layer.Spec
+			var defStep recipe.Spec
 			if len(t.Use.Items) > 0 {
 				if err := l.expandUse(&spec, &defStep, t.Use.Items, done, stack); err != nil {
 					return nil, err
@@ -1509,13 +1509,13 @@ func (l *Loaded) Merge(name string) (*VM, error) {
 			}
 		}
 	}
-	var globalStep layer.Spec
+	var globalStep recipe.Spec
 	if l.Global != nil {
 		gd := l.Global.Defaults
 		if useReset {
 			gd.Use = StringList{}
 		}
-		if err := l.applyLayer(&spec, gd, &globalStep, done, stack); err != nil {
+		if err := l.applyRecipe(&spec, gd, &globalStep, done, stack); err != nil {
 			return nil, err
 		}
 	}
@@ -1523,15 +1523,15 @@ func (l *Loaded) Merge(name string) (*VM, error) {
 		steps = append(steps, BuildStep{Kind: "global", Name: "global", Spec: globalStep})
 	}
 	// 3. Project defaults + VM specs (one "project" BuildStep).
-	var projectStep layer.Spec
+	var projectStep recipe.Spec
 	if l.Project != nil {
 		pd := l.Project.Defaults
 		// A VM-level `use: []` resets inherited uses from ALL lower
-		// layers, not just global defaults.
+		// sources, not just global defaults.
 		if useReset {
 			pd.Use = StringList{}
 		}
-		if err := l.applyLayer(&spec, pd, &projectStep, done, stack); err != nil {
+		if err := l.applyRecipe(&spec, pd, &projectStep, done, stack); err != nil {
 			return nil, err
 		}
 	}
@@ -1540,7 +1540,7 @@ func (l *Loaded) Merge(name string) (*VM, error) {
 			continue
 		}
 		if vm, ok := f.VMs[name]; ok {
-			if err := l.applyLayer(&spec, vm, &projectStep, done, stack); err != nil {
+			if err := l.applyRecipe(&spec, vm, &projectStep, done, stack); err != nil {
 				return nil, err
 			}
 		}
@@ -1548,7 +1548,7 @@ func (l *Loaded) Merge(name string) (*VM, error) {
 	if !buildStepEmpty(projectStep) {
 		steps = append(steps, BuildStep{Kind: "project", Name: name, Spec: projectStep})
 	}
-	// Env layer: MICROVM_CPUS / MICROVM_MEM / MICROVM_BASE sit above
+	// Env precedence: MICROVM_CPUS / MICROVM_MEM / MICROVM_BASE sit above
 	// global/project config, below flags. Flags are already encoded in
 	// an adhoc spec (persisted by `run`), so adhoc VMs skip env —
 	// otherwise MICROVM_CPUS would override an explicit --cpus.

@@ -1,7 +1,7 @@
 #!/bin/sh
 # microvm-net-start: autostarts VPN inside the guest. The mode comes from the
 # microvm.vpn= kernel cmdline (set by the engine when vpn: is configured;
-# tools come from the built-in VPN layer). Falls back to the baked
+# tools come from the built-in VPN recipe). Falls back to the baked
 # /etc/microvm/vpn marker of old images. Credentials arrive read-only via the
 # hostvpn 9p share at /run/microvm-vpn; the legacy $WS files still work.
 #

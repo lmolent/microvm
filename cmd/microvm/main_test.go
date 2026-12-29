@@ -70,10 +70,10 @@ func TestReportConfigWarnings(t *testing.T) {
 	var buf bytes.Buffer
 	loaded := &config.Loaded{
 		Global:  &config.File{Path: "global.yaml", Warnings: []string{"unknown key: bogus (line 3)"}},
-		Project: &config.File{Path: "microvm.yaml", Warnings: []string{"deprecated: `layers:`"}},
+		Project: &config.File{Path: "microvm.yaml", Warnings: []string{"some warning"}},
 	}
 	reportConfigWarnings(&buf, loaded)
-	want := "warning [global.yaml]: unknown key: bogus (line 3)\nwarning [microvm.yaml]: deprecated: `layers:`\n"
+	want := "warning [global.yaml]: unknown key: bogus (line 3)\nwarning [microvm.yaml]: some warning\n"
 	if buf.String() != want {
 		t.Fatalf("warnings = %q, want %q", buf.String(), want)
 	}

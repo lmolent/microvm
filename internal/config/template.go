@@ -12,7 +12,7 @@ func QuickstartTemplate() string {
 	return `# microvm.yaml — project sandbox (microvm run .)
 # Inherits your global $XDG_CONFIG_HOME/microvm/config.yaml (default
 # ~/.config/microvm/config.yaml, if any) and stacks project tools on top
-# as a cached delta layer. Uncomment what you need.
+# as a cached delta recipe. Uncomment what you need.
 
 # packages: [build-essential, pkg-config]   # OS packages (apt/apk/dnf)
 # mise: [node@22, pnpm]                     # toolchains via mise
@@ -41,7 +41,7 @@ func GlobalTemplate() string {
 const projectTemplate = `# Project sandbox configuration (microvm run .)
 # Inherits your global $XDG_CONFIG_HOME/microvm/config.yaml (default
 # ~/.config/microvm/config.yaml) and stacks project tools on top as a
-# small cached delta layer. Uncomment what you need.
+# small cached delta recipe. Uncomment what you need.
 
 # packages: [build-essential, pkg-config]   # OS packages (apt/apk/dnf)
 # mise: [node@22, pnpm]                     # toolchains via mise
@@ -68,7 +68,7 @@ const fullTemplate = `# microvm configuration
 # Schema version: 1
 version: 1
 
-# templates: named environment presets (one layer on a base image, plus
+# templates: named environment presets (one recipe on a base image, plus
 # runtime fields). "microvm run ." uses templates.default; "microvm run
 # --template <name> ." or "template: <name>" in a VM picks another.
 templates:

@@ -36,8 +36,8 @@ func fileSHA256(path string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-// Spec describes the desired guest image. VPN clients are layers, not base
-// image variants (see internal/layer BuiltinVPNLayer), so a template has one
+// Spec describes the desired guest image. VPN clients are recipes, not base
+// image variants (see internal/recipe BuiltinVPNRecipe), so a template has one
 // base image regardless of VPN use.
 type Spec struct {
 	Template string // template name (debian, ubuntu, alpine, ...)
@@ -78,7 +78,7 @@ type Built struct {
 //
 // UID-independent: the guest user is baked at a fixed uid and remapped to the
 // host uid at boot, so one cached image serves every host user. VPN is a
-// layer, not a base variant, so it never enters the cache key.
+// recipe, not a base variant, so it never enters the cache key.
 func cacheDir(spec Spec) string {
 	name := fmt.Sprintf("%s-%s", san(spec.Template), san(spec.SSHUser))
 	if spec.GUI {
@@ -148,8 +148,8 @@ func Ensure(spec Spec) (*Built, error) {
 			logf("image_url unavailable (%v); trying artifacts base", err)
 		} else {
 			// Root the Merkle chain on the downloaded bytes: without a
-			// BaseID, layers stacked on two different image_url bases
-			// would share parentHash "" and collide in the layer cache.
+			// BaseID, recipes stacked on two different image_url bases
+			// would share parentHash "" and collide in the recipe cache.
 			baseID, herr := fileSHA256(img)
 			if herr != nil {
 				return nil, fmt.Errorf("hash downloaded image: %w", herr)
@@ -291,7 +291,7 @@ func EnsureVMOverlay(vmName string, built *Built, desiredSize int64, logf func(s
 		logf("vm disk overlay: %s", overlay)
 	} else {
 		if fileExists(overlay) {
-			// Stale overlay: its backing file is a previous base/layer
+			// Stale overlay: its backing file is a previous base/recipe
 			// generation (or the image is unreadable). Reusing it boots
 			// the old filesystem — and a same-path rebuild can corrupt
 			// it under a running VM. Discard and re-back it.
