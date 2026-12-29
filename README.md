@@ -20,6 +20,17 @@ mise use -g github:lmolent/microvm     # works today, straight from Releases
 mise use -g microvm                    # once the registry entry lands
 ```
 
+Until the repo is indexed by `mise-versions.jdx.dev`, the `github:`
+backend needs to ask GitHub directly, and fresh releases are hidden
+by the default `minimum_release_age`. One-time setup, then the
+commands above work as-is:
+
+```bash
+mise settings set use_versions_host false
+export GITHUB_TOKEN="$(gh auth token)"   # avoids unauthenticated rate limits
+MISE_MINIMUM_RELEASE_AGE=0 mise use -g github:lmolent/microvm@0.1.0
+```
+
 The guest kernel and base images download automatically from this
 repository's GitHub Releases (verified against `.sha256` sidecars) —
 no local builds needed. To use your own artifacts, set `artifacts_url`
