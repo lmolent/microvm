@@ -28,9 +28,12 @@ GUEST_USER ?= guest
 all: build
 
 ## build: zbuilduje microvm binárku (reproducible: no build path or VCS
-## stamps; same source + toolchain => same binary)
+## stamps; same source + toolchain => same binary). The version is
+## injected from the newest git tag (release builds get their tag
+## version; untagged trees fall back to 0.1.0).
+VERSION ?= $(shell git describe --tags --abbrev=0 2>/dev/null | sed 's/^v//')
 build:
-	$(GO) build -trimpath -buildvcs=false -ldflags "-s -w" -o $(BINARY) ./cmd/microvm
+	$(GO) build -trimpath -buildvcs=false -ldflags "-s -w -X main.version=$(VERSION)" -o $(BINARY) ./cmd/microvm
 
 ## install: build + install do ~/.local/bin
 install: build
