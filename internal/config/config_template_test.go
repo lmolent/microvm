@@ -559,3 +559,41 @@ func TestBuiltinDefaultMountsHostTmuxConf(t *testing.T) {
 		t.Error("builtin default has no ~/.tmux.conf host mount")
 	}
 }
+
+func TestBuiltinDefaultComposesPresets(t *testing.T) {
+	// `run .` with no template named falls back to the builtin
+	// default, which composes opencode + agy (including their
+	// credential mounts) and adds tmux itself.
+	l := &Loaded{}
+	vm, err := l.Merge("anything")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hasAuth, hasKeyring, hasTmux bool
+	for _, m := range vm.Mounts {
+		if strings.HasSuffix(m.Host, "auth.json") {
+			hasAuth = true
+		}
+		if m.Keyring == "gemini/antigravity-unified" {
+			hasKeyring = true
+		}
+		if strings.HasSuffix(m.Host, ".tmux.conf") {
+			hasTmux = true
+		}
+	}
+	if !hasAuth || !hasKeyring || !hasTmux {
+		t.Fatalf("default mounts: auth=%v keyring=%v tmux=%v (mounts=%+v)", hasAuth, hasKeyring, hasTmux, vm.Mounts)
+	}
+	tools := map[string]bool{}
+	for _, st := range vm.BuildSteps {
+		for t := range st.Spec.Mise {
+			tools[t] = true
+		}
+	}
+	if !tools["opencode"] || !tools["agy"] || !tools["tmux"] {
+		t.Fatalf("default mise tools = %v, want opencode, agy and tmux", tools)
+	}
+	if vm.Command != "tmux new-session -A -s main 'opencode'" {
+		t.Fatalf("default command = %q, want tmux session", vm.Command)
+	}
+}
