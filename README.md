@@ -20,16 +20,35 @@ mise use -g github:lmolent/microvm     # works today, straight from Releases
 mise use -g microvm                    # once the registry entry lands
 ```
 
-Until the repo is indexed by `mise-versions.jdx.dev`, the `github:`
-backend needs to ask GitHub directly, and fresh releases are hidden
-by the default `minimum_release_age`. One-time setup, then the
-commands above work as-is:
+### Until mise-versions indexes this repo
 
-```bash
-mise settings set use_versions_host false
-export GITHUB_TOKEN="$(gh auth token)"   # avoids unauthenticated rate limits
-MISE_MINIMUM_RELEASE_AGE=0 mise use -g github:lmolent/microvm@0.1.0
-```
+Until `mise-versions.jdx.dev` indexes `lmolent/microvm`, the `github:`
+backend gets a 404 from the versions host, and fresh releases are
+hidden by the default `minimum_release_age`. Install like this
+instead (verified against the `v0.1.0` release):
+
+1. One-time: ask GitHub directly instead of the versions host
+   (writes `use_versions_host = false` to `~/.config/mise/settings.toml`):
+
+   ```bash
+   mise settings set use_versions_host false
+   ```
+
+2. Authenticate (avoids the unauthenticated GitHub rate limit;
+   needs the [GitHub CLI](https://cli.github.com) logged in):
+
+   ```bash
+   export GITHUB_TOKEN="$(gh auth token)"
+   ```
+
+3. Install a pinned version, bypassing `minimum_release_age`:
+
+   ```bash
+   MISE_MINIMUM_RELEASE_AGE=0 mise use -g github:lmolent/microvm@0.1.0
+   ```
+
+Once the repo is indexed and the registry entry lands, plain
+`mise use -g microvm` works with no setup.
 
 The guest kernel and base images download automatically from this
 repository's GitHub Releases (verified against `.sha256` sidecars) —
