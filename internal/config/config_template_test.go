@@ -499,7 +499,7 @@ func TestBuiltinDefaultPresetHasNoCredentialMounts(t *testing.T) {
 		t.Fatal("builtin default template missing")
 	}
 	for _, m := range d.Mounts {
-		if m.Keyring != "" || strings.Contains(m.Host, "auth.json") || strings.Contains(m.Host, ".gemini") || strings.Contains(m.Host, ".config/opencode") {
+		if m.Keyring != "" || strings.Contains(m.Host, "auth.json") {
 			t.Errorf("builtin default mounts credential path %q (keyring=%q)", m.Host, m.Keyring)
 		}
 	}

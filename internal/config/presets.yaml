@@ -4,17 +4,19 @@
 # a config uses it.
 templates:
   default:
-    # No host credential mounts: the default is applied automatically
-    # by `microvm run .` in any directory, so agent config, auth
-    # tokens and keyring credentials are opt-in via an explicit
-    # `use:` (opencode/agy presets) or your own templates.default.
-    # The tmux config is mounted from the host when present; without
-    # one, tmux runs with its defaults.
+    # Agent config dirs are mounted read-only, but credentials stay
+    # out: the default is applied automatically by `microvm run .`
+    # in any directory, so auth files (auth.json, keyring tokens)
+    # are opt-in via an explicit `use:` (opencode/agy presets) or
+    # your own templates.default. The tmux config is mounted from
+    # the host when present; without one, tmux runs with its defaults.
     base: debian
     mise: [opencode, agy, tmux]
     packages: [git, ripgrep]
     command: tmux new-session -A -s main 'opencode'
     mounts:
+      - ~/.config/opencode:ro?
+      - ~/.gemini/config:ro?
       - ~/.tmux.conf:copy?
     env:
       AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1"
