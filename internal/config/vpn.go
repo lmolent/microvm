@@ -15,11 +15,10 @@ type VPNList []string
 func (v *VPNList) UnmarshalYAML(n *yaml.Node) error {
 	switch n.Kind {
 	case yaml.ScalarNode:
-		var s string
-		if err := n.Decode(&s); err != nil {
-			return err
+		if n.Tag != "!!str" {
+			return fmt.Errorf("vpn: want a name or a list of names")
 		}
-		*v = VPNList{s}
+		*v = VPNList{n.Value}
 		return nil
 	case yaml.SequenceNode:
 		var list []string
