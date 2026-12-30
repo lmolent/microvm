@@ -144,15 +144,55 @@ func TestLoadEnvFileEqualsAndExport(t *testing.T) {
 
 func TestMergeSessionEnvBareKeyFromHost(t *testing.T) {
 	t.Setenv("MICROVM_TEST_BARE", "from-host")
-	out, err := mergeSessionEnv(nil, envList{"MICROVM_TEST_BARE", "EXPLICIT=1"})
+	out, err := mergeSessionEnv(nil, nil, envList{"MICROVM_TEST_BARE", "EXPLICIT=1"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !reflect.DeepEqual(out, []string{"MICROVM_TEST_BARE=from-host", "EXPLICIT=1"}) {
 		t.Fatalf("out = %v", out)
 	}
-	if _, err := mergeSessionEnv(nil, envList{"MICROVM_TEST_UNSET_XYZ"}); err == nil {
+	if _, err := mergeSessionEnv(nil, nil, envList{"MICROVM_TEST_UNSET_XYZ"}); err == nil {
 		t.Fatal("expected error for unset bare env var")
+	}
+}
+
+func TestMergeSessionEnvConfigFileBareKeyRejected(t *testing.T) {
+	// A bare KEY in a config env_file must not pull the host value into
+	// the guest: a cloned project could otherwise exfiltrate e.g.
+	// AWS_SECRET_ACCESS_KEY by listing it bare. KEY=VALUE stays fine.
+	t.Setenv("MICROVM_TEST_CONFIG_BARE", "host-secret")
+	p := filepath.Join(t.TempDir(), ".env")
+	if err := os.WriteFile(p, []byte("OK_KEY=from-file\nMICROVM_TEST_CONFIG_BARE\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mergeSessionEnv([]string{p}, nil, nil); err == nil {
+		t.Fatal("bare key in config env_file: expected error, got nil")
+	}
+	q := filepath.Join(t.TempDir(), ".env")
+	if err := os.WriteFile(q, []byte("OK_KEY=from-file\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := mergeSessionEnv([]string{q}, nil, envList{"EXTRA=1"}); err != nil {
+		t.Fatalf("KEY=VALUE in config env_file rejected: %v", err)
+	} else if len(out) != 2 {
+		t.Fatalf("out = %v, want 2 entries", out)
+	}
+}
+
+func TestMergeSessionEnvCLIFilesAllowBareKey(t *testing.T) {
+	// --env-file / -e are explicit host-side invocations: bare lookup
+	// from host env is the documented behaviour there.
+	t.Setenv("MICROVM_TEST_CLI_BARE", "from-host")
+	p := filepath.Join(t.TempDir(), ".env")
+	if err := os.WriteFile(p, []byte("MICROVM_TEST_CLI_BARE\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := mergeSessionEnv(nil, []string{p}, envList{"MICROVM_TEST_CLI_BARE"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(out, []string{"MICROVM_TEST_CLI_BARE=from-host"}) {
+		t.Fatalf("out = %v", out)
 	}
 }
 
@@ -189,11 +229,11 @@ func TestParseKeyringUsername(t *testing.T) {
 
 func TestMergeSessionEnvRejectsInvalidKey(t *testing.T) {
 	for _, e := range []string{"X;Y=1", "1BAD=1", "X Y=1", "=1"} {
-		if _, err := mergeSessionEnv(nil, envList{e}); err == nil {
+		if _, err := mergeSessionEnv(nil, nil, envList{e}); err == nil {
 			t.Fatalf("mergeSessionEnv(%q): expected error for invalid key", e)
 		}
 	}
-	if _, err := mergeSessionEnv(nil, envList{"GOOD_KEY_1=ok"}); err != nil {
+	if _, err := mergeSessionEnv(nil, nil, envList{"GOOD_KEY_1=ok"}); err != nil {
 		t.Fatalf("valid key rejected: %v", err)
 	}
 }
@@ -270,7 +310,7 @@ func TestMergeSessionEnvOverride(t *testing.T) {
 	if err := os.WriteFile(p, []byte("K=file\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	out, err := mergeSessionEnv([]string{p}, envList{"K=flag"})
+	out, err := mergeSessionEnv([]string{p}, nil, envList{"K=flag"})
 	if err != nil {
 		t.Fatal(err)
 	}

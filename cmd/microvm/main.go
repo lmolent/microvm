@@ -3019,7 +3019,7 @@ func runRun(args []string, rf *runFlags, flagSet map[string]bool) error {
 	}
 	// env_file: from config (defaults + VM) first; CLI
 	// --env-file then -e override it. Template env entries sit below both.
-	sessionEnv, envErr := mergeSessionEnv(append(append([]string{}, v.EnvFiles...), rf.envFiles...), resolveBareSecrets(v, rf.envFlags))
+	sessionEnv, envErr := mergeSessionEnv(v.EnvFiles, rf.envFiles, resolveBareSecrets(v, rf.envFlags))
 	sessionEnv = withTemplateEnv(v, sessionEnv)
 	if envErr != nil {
 		return envErr
@@ -3244,12 +3244,21 @@ func validEnvKey(k string) bool {
 	return true
 }
 
-func mergeSessionEnv(files []string, explicit envList) ([]string, error) {
+// mergeSessionEnv merges env files and explicit -e entries. configFiles
+// come from the merged config (env_file:) and may only carry KEY=VALUE
+// lines: a bare KEY there must not read the host environment (an
+// untrusted project config could otherwise exfiltrate host secrets
+// into the guest). cliFiles (--env-file) and explicit -e entries are
+// explicit host-side invocations, where bare KEY host lookup stays.
+func mergeSessionEnv(configFiles, cliFiles []string, explicit envList) ([]string, error) {
 	seen := map[string]int{}
 	var out []string
-	add := func(kv string) error {
+	add := func(kv string, allowBare bool) error {
 		i := strings.Index(kv, "=")
 		if i < 0 {
+			if !allowBare {
+				return fmt.Errorf("env %q is a bare key in a config env_file (host env lookup is not allowed there; use %s=VALUE)", kv, kv)
+			}
 			v, ok := os.LookupEnv(kv)
 			if !ok {
 				return fmt.Errorf("env %q is not set on the host (pass -e %s=VALUE or set it)", kv, kv)
@@ -3275,19 +3284,30 @@ func mergeSessionEnv(files []string, explicit envList) ([]string, error) {
 		out = append(out, kv)
 		return nil
 	}
-	for _, f := range files {
+	for _, f := range configFiles {
 		ents, err := loadEnvFile(f)
 		if err != nil {
 			return nil, err
 		}
 		for _, e := range ents {
-			if err := add(e); err != nil {
+			if err := add(e, false); err != nil {
+				return nil, err
+			}
+		}
+	}
+	for _, f := range cliFiles {
+		ents, err := loadEnvFile(f)
+		if err != nil {
+			return nil, err
+		}
+		for _, e := range ents {
+			if err := add(e, true); err != nil {
 				return nil, err
 			}
 		}
 	}
 	for _, e := range explicit {
-		if err := add(e); err != nil {
+		if err := add(e, true); err != nil {
 			return nil, err
 		}
 	}
@@ -3874,7 +3894,7 @@ func runAttach(name string, workdir string, envFlags, envFiles envList, shellFla
 		}
 		// env_file: from config (defaults + VM) first; CLI
 		// --env-file then -e override it. Template env entries sit below both.
-		sessionEnv, envErr := mergeSessionEnv(append(append([]string{}, v.EnvFiles...), envFiles...), resolveBareSecrets(v, envFlags))
+		sessionEnv, envErr := mergeSessionEnv(v.EnvFiles, envFiles, resolveBareSecrets(v, envFlags))
 		sessionEnv = withTemplateEnv(v, sessionEnv)
 		if envErr != nil {
 			return envErr
@@ -3961,7 +3981,7 @@ func runExec(name string, cmdArgs []string, tty bool, workdir string, envFlags, 
 		}
 		// env_file: from config (defaults + VM) first; CLI
 		// --env-file then -e override it. Template env entries sit below both.
-		sessionEnv, envErr := mergeSessionEnv(append(append([]string{}, v.EnvFiles...), envFiles...), resolveBareSecrets(v, envFlags))
+		sessionEnv, envErr := mergeSessionEnv(v.EnvFiles, envFiles, resolveBareSecrets(v, envFlags))
 		sessionEnv = withTemplateEnv(v, sessionEnv)
 		if envErr != nil {
 			return envErr
