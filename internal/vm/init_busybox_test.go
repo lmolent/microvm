@@ -48,7 +48,7 @@ func TestInitBusyboxGuestSudoOff(t *testing.T) {
 	if !strings.Contains(script, `microvm.guest_sudo=0`) || !strings.Contains(script, `rm -f /etc/sudoers.d/90-microvm`) {
 		t.Fatal("init-busybox.sh must drop /etc/sudoers.d/90-microvm when microvm.guest_sudo=0")
 	}
-	engine, err := os.ReadFile("engine.go")
+	engine, err := os.ReadFile("engine_start.go")
 	if err != nil {
 		t.Fatal(err)
 	}
