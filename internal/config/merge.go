@@ -356,6 +356,17 @@ func (l *Loaded) Merge(name string) (*VM, error) {
 	if !buildStepEmpty(globalStep) {
 		steps = append(steps, BuildStep{Kind: "global", Name: "global", Spec: globalStep})
 	}
+	// Directory profile (global only): above global defaults, below
+	// the project microvm.yaml, so repo config still composes.
+	if prof := l.matchingProfile(); prof != nil && len(prof.Use) > 0 {
+		var profileStep recipe.Spec
+		if err := l.expandUse(&spec, &profileStep, prof.Use, done, stack); err != nil {
+			return nil, err
+		}
+		if !buildStepEmpty(profileStep) {
+			steps = append(steps, BuildStep{Kind: "profile", Name: prof.Match, Spec: profileStep})
+		}
+	}
 	// 3. Project defaults + VM specs (one "project" BuildStep).
 	var projectStep recipe.Spec
 	if l.Project != nil {

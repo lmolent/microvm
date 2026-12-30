@@ -1,6 +1,8 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -148,6 +150,31 @@ func newCreateCmd() *cobra.Command {
 	return cmd
 }
 
+// defaultVMName derives the VM name from the workspace basename,
+// namespaced by group when set. Without a group, a basename that is
+// already taken by a VM rooted at a different workspace gets a short
+// hash suffix so two customers' `api` checkouts never collide.
+func defaultVMName(ws, group string, e *vm.Engine) string {
+	base := filepath.Base(ws)
+	if group != "" {
+		return group + "-" + base
+	}
+	if e != nil && e.Loaded != nil {
+		for _, f := range []*config.File{e.Loaded.Adhoc, e.Loaded.Global, e.Loaded.Project} {
+			if f == nil {
+				continue
+			}
+			if spec, ok := f.VMs[base]; ok && spec.Shared != nil {
+				if expanded, err := config.ExpandPath(*spec.Shared); err == nil && expanded != ws {
+					sum := sha256.Sum256([]byte(ws))
+					return base + "-" + hex.EncodeToString(sum[:])[:4]
+				}
+			}
+		}
+	}
+	return base
+}
+
 // splitRunArgs separates positionals before/after `--` (dashAt < 0 means
 // no `--` was given). Everything after `--` is a guest command and must
 // never go through classifyRunPositional (it would treat URLs/paths as
@@ -236,7 +263,7 @@ func runRun(posArgs, cmdArgs []string, rf *runFlags, flagSet map[string]bool) er
 
 	vmName := rf.name
 	if vmName == "" {
-		vmName = filepath.Base(ws)
+		vmName = defaultVMName(ws, rf.group, e)
 		if vmName == "" || vmName == "." || vmName == string(filepath.Separator) {
 			return fmt.Errorf("cannot derive a name from %q — pass --name", ws)
 		}

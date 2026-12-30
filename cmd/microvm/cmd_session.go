@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -534,6 +535,14 @@ type sessionOpts struct {
 // serial console). Returns the session's exit code (ssh reserves 255 for its
 // own errors; a remote command's status is passed through, 127 = not found).
 
+// sandboxColor deterministically maps a group name to a window-color
+// palette name (stable per group across VMs).
+func sandboxColor(group string) string {
+	palette := []string{"red", "green", "blue", "magenta", "cyan", "brown", "black", "yellow"}
+	sum := sha256.Sum256([]byte(group))
+	return palette[int(sum[0])%len(palette)]
+}
+
 func runSession(e *vm.Engine, name string, o sessionOpts) (int, error) {
 	if o.console {
 		sock := filepath.Join(paths.VMStateDir(name), "serial.sock")
@@ -584,6 +593,10 @@ func runSession(e *vm.Engine, name string, o sessionOpts) (int, error) {
 	remote := "export MISE_DATA_DIR=/opt/mise MISE_CONFIG_DIR=/etc/mise; PATH=/opt/mise/shims:$PATH; "
 	// sandbox identity markers (Docker Sandboxes: IS_SANDBOX=1, SANDBOX_NAME)
 	remote += "export IS_SANDBOX=1 SANDBOX_NAME=" + shQuote(name) + "; "
+	if conn.VM != nil && conn.VM.Group != "" {
+		remote += "export SANDBOX_GROUP=" + shQuote(conn.VM.Group) +
+			" SANDBOX_COLOR=" + shQuote(sandboxColor(conn.VM.Group)) + "; "
+	}
 	if cdTarget != "" {
 		remote += "cd " + shQuote(cdTarget) + " 2>/dev/null; "
 	}
@@ -598,6 +611,14 @@ func runSession(e *vm.Engine, name string, o sessionOpts) (int, error) {
 		remote += "exec ${SHELL:-/bin/sh}"
 	}
 	sshArgs = append(sshArgs, conn.User+"@"+conn.Host, remote)
+	if o.tty {
+		title := name
+		if conn.VM != nil && conn.VM.Group != "" {
+			title = "[" + conn.VM.Group + "] " + name
+		}
+		fmt.Fprintf(os.Stdout, "\x1b]0:%s\x07", title)
+		defer fmt.Fprintf(os.Stdout, "\x1b]0;\x07")
+	}
 	cmd := exec.CommandContext(signalCtx, "ssh", sshArgs...) //nolint:gosec
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	err = cmd.Run()

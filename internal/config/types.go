@@ -251,11 +251,15 @@ func (s *Spec) Empty() bool {
 type Mount struct {
 	Host     string `yaml:"host,omitempty"`
 	To       string `yaml:"to,omitempty"`
-	Mode     string `yaml:"mode,omitempty"` // "rw" | "ro" | "copy" (default: dir rw, file copy)
+	Mode     string `yaml:"mode,omitempty"` // "rw" | "ro" | "copy" | "seed" (default: dir rw, file copy)
 	Optional bool   `yaml:"optional,omitempty"`
 	Inline   string `yaml:"inline,omitempty"`
 	Keyring  string `yaml:"keyring,omitempty"`
 	RO       *bool  `yaml:"ro,omitempty"` // legacy alias: true -> "ro", false -> "rw"
+	// Patch applies an RFC 7396 JSON Merge Patch (PatchValue) to the
+	// already-staged file at the guest path Patch (or to Host when set).
+	Patch      string `yaml:"patch,omitempty"`
+	PatchValue any    `yaml:"json,omitempty"`
 
 	// internal metadata set while loading a config file:
 	baseDir  string // directory of the config file (relative host paths resolve here)
@@ -291,18 +295,20 @@ func (m *Mount) UnmarshalYAML(n *yaml.Node) error {
 	}
 	// Legacy `ro:` bool maps onto Mode (true -> "ro", false -> "rw").
 	var aux struct {
-		Host     string `yaml:"host,omitempty"`
-		To       string `yaml:"to,omitempty"`
-		Mode     string `yaml:"mode,omitempty"`
-		Optional bool   `yaml:"optional,omitempty"`
-		Inline   string `yaml:"inline,omitempty"`
-		Keyring  string `yaml:"keyring,omitempty"`
-		RO       *bool  `yaml:"ro,omitempty"`
+		Host       string `yaml:"host,omitempty"`
+		To         string `yaml:"to,omitempty"`
+		Mode       string `yaml:"mode,omitempty"`
+		Optional   bool   `yaml:"optional,omitempty"`
+		Inline     string `yaml:"inline,omitempty"`
+		Keyring    string `yaml:"keyring,omitempty"`
+		RO         *bool  `yaml:"ro,omitempty"`
+		Patch      string `yaml:"patch,omitempty"`
+		PatchValue any    `yaml:"json,omitempty"`
 	}
 	if err := n.Decode(&aux); err != nil {
 		return err
 	}
-	*m = Mount{Host: aux.Host, To: aux.To, Mode: aux.Mode, Optional: aux.Optional, Inline: aux.Inline, Keyring: aux.Keyring, RO: aux.RO, raw: n.Value}
+	*m = Mount{Host: aux.Host, To: aux.To, Mode: aux.Mode, Optional: aux.Optional, Inline: aux.Inline, Keyring: aux.Keyring, RO: aux.RO, Patch: aux.Patch, PatchValue: aux.PatchValue, raw: n.Value}
 	if m.Host == "~" || strings.HasPrefix(m.Host, "~/") {
 		m.origHome = true
 		// A home host path without an explicit `to:` targets the same
@@ -318,8 +324,11 @@ func (m *Mount) UnmarshalYAML(n *yaml.Node) error {
 			m.Mode = "rw"
 		}
 	}
-	if m.Mode != "" && m.Mode != "rw" && m.Mode != "ro" && m.Mode != "copy" {
-		return fmt.Errorf("mount mode %q (want rw|ro|copy)", m.Mode)
+	if m.Mode != "" && m.Mode != "rw" && m.Mode != "ro" && m.Mode != "copy" && m.Mode != "seed" {
+		return fmt.Errorf("mount mode %q (want rw|ro|copy|seed)", m.Mode)
+	}
+	if m.Patch != "" && m.PatchValue == nil {
+		return fmt.Errorf("patch mount %q needs a json: merge patch", m.Patch)
 	}
 	return nil
 }
@@ -339,7 +348,7 @@ func ParseMountString(s string) (Mount, error) {
 	m.Host = parts[0]
 	for _, p := range parts[1:] {
 		switch {
-		case p == "rw" || p == "ro" || p == "copy":
+		case p == "rw" || p == "ro" || p == "copy" || p == "seed":
 			m.Mode = p
 		case p == "~" || strings.HasPrefix(p, "/") || strings.HasPrefix(p, "~/"):
 			m.To = p
@@ -625,7 +634,8 @@ type File struct {
 	// the microvm-artifacts repo). On a kernel/image cache miss, "auto" mode
 	// downloads from <ArtifactsURL>/k-<version>-<hash12>/bzImage and
 	// <ArtifactsURL>/i-<tmpl>-<vpn>[-gui]-latest/{meta.json,base.qcow2}.
-	ArtifactsURL string `yaml:"artifacts_url"`
+	ArtifactsURL string    `yaml:"artifacts_url"`
+	Profiles     []Profile `yaml:"profiles"` // global-only directory profiles
 	Warnings     []string
 }
 
@@ -643,6 +653,9 @@ type Loaded struct {
 	// when ad-hoc VMs are removed entirely.
 	Adhoc    *File
 	Warnings []string
+	// ProjectDir is the directory Load was asked about (for profile
+	// glob matching).
+	ProjectDir string
 }
 
 // VM is a fully resolved (merged + defaulted) VM definition.

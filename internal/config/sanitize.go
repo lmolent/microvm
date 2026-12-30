@@ -77,6 +77,10 @@ func sanitizeProjectFile(f *File) {
 			spec.SSH.Keys = kept
 		}
 	}
+	if len(f.Profiles) > 0 {
+		f.Profiles = nil
+		f.Warnings = append(f.Warnings, "project: ignored profiles (global-only field)")
+	}
 	drop("defaults", &f.Defaults)
 	for name := range f.Templates {
 		t := f.Templates[name]

@@ -13,6 +13,7 @@ import (
 	"gopkg.in/yaml.v3"
 	"microvm/internal/config"
 	"microvm/internal/secrets"
+	"microvm/internal/vm"
 )
 
 func TestRootHelpAndUnknownCommand(t *testing.T) {
@@ -195,6 +196,33 @@ func TestMergeSessionEnvCLIFilesAllowBareKey(t *testing.T) {
 	}
 	if !reflect.DeepEqual(out, []string{"MICROVM_TEST_CLI_BARE=from-host"}) {
 		t.Fatalf("out = %v", out)
+	}
+}
+
+func TestDefaultVMName(t *testing.T) {
+	if got := defaultVMName("/home/u/work/att/api", "att", nil); got != "att-api" {
+		t.Fatalf("grouped name = %q, want att-api", got)
+	}
+	if got := defaultVMName("/home/u/work/att/api", "", nil); got != "api" {
+		t.Fatalf("ungrouped name = %q, want api", got)
+	}
+	// Collision: another VM already named `api` from a different path.
+	loaded := &config.Loaded{Global: &config.File{VMs: map[string]config.Spec{
+		"api": {Shared: strPtr("/home/u/work/osk/api")},
+	}}}
+	got := defaultVMName("/home/u/work/att/api", "", &vm.Engine{Loaded: loaded})
+	if !strings.HasPrefix(got, "api-") || len(got) != len("api-")+4 {
+		t.Fatalf("collision name = %q, want api-<hash4>", got)
+	}
+	// Same path re-run keeps the plain name.
+	if got := defaultVMName("/home/u/work/osk/api", "", &vm.Engine{Loaded: loaded}); got != "api" {
+		t.Fatalf("same-path name = %q, want api", got)
+	}
+}
+
+func TestSandboxColorStable(t *testing.T) {
+	if sandboxColor("att") != sandboxColor("att") || sandboxColor("att") == "" {
+		t.Fatal("sandboxColor not stable/non-empty")
 	}
 }
 

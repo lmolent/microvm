@@ -46,7 +46,7 @@ func Load(projectDir string) (*Loaded, error) {
 	if projectDir == "" {
 		projectDir, _ = os.Getwd()
 	}
-	l := &Loaded{}
+	l := &Loaded{ProjectDir: projectDir}
 	if gp := os.Getenv("MICROVM_CONFIG"); gp != "" {
 		g, err := loadFile(gp)
 		if err != nil {
@@ -150,7 +150,7 @@ func decodeFlat(data []byte) (Spec, bool, error) {
 	if top.Kind != yaml.MappingNode {
 		return Spec{}, false, nil
 	}
-	sections := map[string]bool{"version": true, "defaults": true, "vms": true, "templates": true, "artifacts_url": true}
+	sections := map[string]bool{"version": true, "defaults": true, "vms": true, "templates": true, "artifacts_url": true, "profiles": true}
 	flat := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
 	any := false
 	for i := 0; i+1 < len(top.Content); i += 2 {
@@ -297,6 +297,7 @@ func unknownKeys(data []byte) []string {
 	topKnown["vms"] = true
 	topKnown["templates"] = true
 	topKnown["artifacts_url"] = true
+	topKnown["profiles"] = true
 	specKnown := specKeys()
 	sshKnown := map[string]bool{"user": true, "port": true, "keys": true}
 	kernKnown := map[string]bool{"version": true, "config": true, "url": true, "source": true}
@@ -322,7 +323,7 @@ func unknownKeys(data []byte) []string {
 		}
 		return nil
 	}
-	mountKnown := map[string]bool{"host": true, "to": true, "mode": true, "optional": true, "inline": true, "keyring": true, "ro": true}
+	mountKnown := map[string]bool{"host": true, "to": true, "mode": true, "optional": true, "inline": true, "keyring": true, "ro": true, "patch": true, "json": true}
 	checkMounts := func(parent *yaml.Node, prefix string) {
 		if m := value(parent, "mounts"); m != nil && m.Kind == yaml.SequenceNode {
 			for _, item := range m.Content {
