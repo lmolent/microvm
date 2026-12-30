@@ -21,9 +21,9 @@ import (
 	"microvm/internal/hosttags"
 	"microvm/internal/image"
 	"microvm/internal/kernel"
-	"microvm/internal/recipe"
 	"microvm/internal/paths"
 	"microvm/internal/qemu"
+	"microvm/internal/recipe"
 	"microvm/internal/virtiofs"
 )
 
@@ -266,12 +266,11 @@ func (e *Engine) Start(name string, opt StartOptions) (st *State, err error) {
 			fmt.Fprintf(os.Stderr, "warning: no ssh public key found — pass --ssh-key <pub> for ssh access\n")
 		}
 	}
-	_, err = sshKeyContents(keys)
+	// bootstrap writes key *contents* into keyN.pub files
+	keyContents, err := sshKeyContents(keys)
 	if err != nil {
 		return nil, err
 	}
-	// bootstrap writes key *contents* into keyN.pub files
-	keyContents, _ := sshKeyContents(keys)
 	keys = keyContents
 	// Resolve the base disk, then stack BuildSteps (templates, global,
 	// project) and the VPN recipe on top of it.

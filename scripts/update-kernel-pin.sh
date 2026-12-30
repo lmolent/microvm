@@ -25,4 +25,7 @@ if [ -f "$PIN_FILE" ]; then
     mv "$PIN_FILE.tmp" "$PIN_FILE"
 fi
 printf '%s  linux-%s.tar.xz\n' "$HASH" "$VERSION" >> "$PIN_FILE"
+# Keep the embedded copy in sync: internal/kernel/kernel.version feeds
+# the offline fallback in LatestStable.
+printf '%s\n' "$VERSION" > "$REPO_ROOT/internal/kernel/kernel.version"
 echo "pinned linux-$VERSION.tar.xz: $HASH"

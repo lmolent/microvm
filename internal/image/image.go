@@ -218,7 +218,7 @@ func fetchArtifact(spec Spec, dir string, logf func(string, ...any)) (*Built, er
 	metaPath := metaF.Name()
 	metaF.Close()
 	defer os.Remove(metaPath)
-	if err := fetch.Get(base+"/"+rel+"/meta.json", metaPath, logf); err != nil {
+	if err := fetch.GetRequired(base+"/"+rel+"/meta.json", metaPath, logf); err != nil {
 		return nil, err
 	}
 	data, err := os.ReadFile(metaPath)
@@ -238,7 +238,7 @@ func fetchArtifact(spec Spec, dir string, logf func(string, ...any)) (*Built, er
 		return nil, err
 	}
 	img := filepath.Join(dir, "base.qcow2")
-	if err := fetch.Get(base+"/"+rel+"/base.qcow2", img, logf); err != nil {
+	if err := fetch.GetRequired(base+"/"+rel+"/base.qcow2", img, logf); err != nil {
 		return nil, err
 	}
 	_ = os.Chmod(img, 0o444)

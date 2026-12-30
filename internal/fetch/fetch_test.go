@@ -20,8 +20,32 @@ func TestVerifySidecar(t *testing.T) {
 			http.NotFound(w, r)
 		}))
 		defer srv.Close()
-		if err := verify(srv.URL+"/bzImage", "", sum[:]); err != nil {
+		if err := verify(srv.URL+"/bzImage", "", sum[:], false, nil); err != nil {
 			t.Fatalf("404 sidecar: %v", err)
+		}
+	})
+
+	t.Run("404 with required checksum fails closed", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.NotFound(w, r)
+		}))
+		defer srv.Close()
+		if err := verify(srv.URL+"/bzImage", "", sum[:], true, nil); err == nil {
+			t.Fatal("404 sidecar with required checksum: expected error, got nil")
+		}
+	})
+
+	t.Run("404 optional checksum warns", func(t *testing.T) {
+		var warned string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.NotFound(w, r)
+		}))
+		defer srv.Close()
+		if err := verify(srv.URL+"/bzImage", "", sum[:], false, func(f string, a ...any) { warned = f }); err != nil {
+			t.Fatalf("404 sidecar: %v", err)
+		}
+		if warned == "" {
+			t.Fatal("404 sidecar: expected a warning via logf")
 		}
 	})
 
@@ -30,7 +54,7 @@ func TestVerifySidecar(t *testing.T) {
 			w.WriteHeader(http.StatusInternalServerError)
 		}))
 		defer srv.Close()
-		if err := verify(srv.URL+"/bzImage", "", sum[:]); err == nil {
+		if err := verify(srv.URL+"/bzImage", "", sum[:], false, nil); err == nil {
 			t.Fatal("500 sidecar: expected error, got nil (fail-open)")
 		}
 	})
@@ -40,7 +64,7 @@ func TestVerifySidecar(t *testing.T) {
 			_, _ = w.Write([]byte(got + "  bzImage\n"))
 		}))
 		defer srv.Close()
-		if err := verify(srv.URL+"/bzImage", "", sum[:]); err != nil {
+		if err := verify(srv.URL+"/bzImage", "", sum[:], false, nil); err != nil {
 			t.Fatalf("matching checksum: %v", err)
 		}
 	})
@@ -50,7 +74,7 @@ func TestVerifySidecar(t *testing.T) {
 			_, _ = w.Write([]byte("0000000000000000000000000000000000000000000000000000000000000000\n"))
 		}))
 		defer srv.Close()
-		if err := verify(srv.URL+"/bzImage", "", sum[:]); !errors.Is(err, ErrChecksum) {
+		if err := verify(srv.URL+"/bzImage", "", sum[:], false, nil); !errors.Is(err, ErrChecksum) {
 			t.Fatalf("mismatch: err = %v, want ErrChecksum", err)
 		}
 	})

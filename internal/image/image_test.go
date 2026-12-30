@@ -43,6 +43,7 @@ func TestEnsureFetchesArtifact(t *testing.T) {
 	qcow := "fake-qcow2-content-for-test"
 	srv := serveArtifacts(t, map[string]string{
 		"/i-faketmpl-latest/meta.json":         fakeMeta,
+		"/i-faketmpl-latest/meta.json.sha256":  sha256sum([]byte(fakeMeta)) + "  meta.json\n",
 		"/i-faketmpl-latest/base.qcow2":        qcow,
 		"/i-faketmpl-latest/base.qcow2.sha256": sha256sum([]byte(qcow)) + "  base.qcow2\n",
 	})
@@ -81,6 +82,7 @@ func TestEnsureArtifactChecksumMismatch(t *testing.T) {
 	t.Setenv("XDG_CACHE_HOME", t.TempDir())
 	srv := serveArtifacts(t, map[string]string{
 		"/i-faketmpl-latest/meta.json":         fakeMeta,
+		"/i-faketmpl-latest/meta.json.sha256":  sha256sum([]byte(fakeMeta)) + "  meta.json\n",
 		"/i-faketmpl-latest/base.qcow2":        "corrupted-content",
 		"/i-faketmpl-latest/base.qcow2.sha256": sha256sum([]byte("other")) + "  base.qcow2\n",
 	})
@@ -186,6 +188,7 @@ func TestEnsureImageURLFailureFallsBackToArtifacts(t *testing.T) {
 	qcow := "fake-qcow2-content-for-test"
 	srv := serveArtifacts(t, map[string]string{
 		"/i-faketmpl-latest/meta.json":         fakeMeta,
+		"/i-faketmpl-latest/meta.json.sha256":  sha256sum([]byte(fakeMeta)) + "  meta.json\n",
 		"/i-faketmpl-latest/base.qcow2":        qcow,
 		"/i-faketmpl-latest/base.qcow2.sha256": sha256sum([]byte(qcow)) + "  base.qcow2\n",
 	})

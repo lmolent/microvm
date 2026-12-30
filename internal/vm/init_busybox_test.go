@@ -57,6 +57,18 @@ func TestInitBusyboxGuestSudoOff(t *testing.T) {
 	}
 }
 
+func TestInitBusyboxClonePassesDestAsArgument(t *testing.T) {
+	script := readInitBusybox(t)
+	// $WS_DEST must reach git clone as a "$1" argument, never interpolated
+	// into the su -c string (a path with quotes/$ would inject shell code).
+	if strings.Contains(script, `su "$GUEST" -c "PATH=`) {
+		t.Fatal("git clone command interpolates $WS_DEST into su -c (shell injection)")
+	}
+	if !strings.Contains(script, `-- "$WS_DEST"`) || !strings.Contains(script, `git clone /mnt/host "$1"`) {
+		t.Fatal("git clone must pass the destination as -- \"$WS_DEST\" and use \"$1\"")
+	}
+}
+
 func TestInitBusyboxChownGuardedToGuestHome(t *testing.T) {
 	script := readInitBusybox(t)
 	// Extra-mount and staged-file parent chains may only be chown'd

@@ -64,8 +64,19 @@ var ErrChecksum = errors.New("checksum mismatch")
 // Get downloads url into path atomically (temp file + rename). When a sidecar
 // checksum <url>.sha256 exists, the downloaded bytes are verified against it
 // (sha256sum format "<hash>  <filename>" or a bare hash); a missing sidecar
-// (HTTP 404) is not an error — the artifact simply ships without a checksum.
+// (HTTP 404) only warns — the artifact simply ships without a checksum.
+// Use GetRequired for trusted artifact bases that always publish sidecars.
 func Get(url, path string, logf func(string, ...any)) error {
+	return get(url, path, logf, false)
+}
+
+// GetRequired is Get with a mandatory checksum sidecar: a missing sidecar
+// (HTTP 404) is a fatal error instead of a warning.
+func GetRequired(url, path string, logf func(string, ...any)) error {
+	return get(url, path, logf, true)
+}
+
+func get(url, path string, logf func(string, ...any), requireChecksum bool) error {
 	if err := requireHTTPS(url); err != nil {
 		return err
 	}
@@ -105,7 +116,7 @@ func Get(url, path string, logf func(string, ...any)) error {
 		os.Remove(tmpName)
 		return err
 	}
-	if err := verify(url, tmpName, h.Sum(nil)); err != nil {
+	if err := verify(url, tmpName, h.Sum(nil), requireChecksum, logf); err != nil {
 		os.Remove(tmpName)
 		return err
 	}
@@ -113,17 +124,23 @@ func Get(url, path string, logf func(string, ...any)) error {
 }
 
 // verify checks the downloaded file against the optional <url>.sha256 sidecar.
-// Only HTTP 404 means "no sidecar shipped" and is OK. Any other failure —
-// transport error, 5xx, unreadable body — must fail closed: accepting an
-// unverified artifact whenever the sidecar fetch is flaky defeats the
-// checksum entirely.
-func verify(url, path string, sum []byte) error {
+// Only HTTP 404 means "no sidecar shipped": with requireChecksum it is fatal,
+// otherwise it warns via logf. Any other failure — transport error, 5xx,
+// unreadable body — must fail closed: accepting an unverified artifact
+// whenever the sidecar fetch is flaky defeats the checksum entirely.
+func verify(url, path string, sum []byte, requireChecksum bool, logf func(string, ...any)) error {
 	sresp, err := client.Get(url + ".sha256") //nolint:gosec
 	if err != nil {
 		return fmt.Errorf("fetching checksum for %s: %w", url, err)
 	}
 	defer sresp.Body.Close()
 	if sresp.StatusCode == http.StatusNotFound {
+		if requireChecksum {
+			return fmt.Errorf("%s.sha256: no checksum sidecar (required)", url)
+		}
+		if logf != nil {
+			logf("warning: no .sha256 sidecar for %s — accepting unverified download", url)
+		}
 		return nil
 	}
 	if sresp.StatusCode != 200 {

@@ -41,10 +41,21 @@ var defaultFragment []byte
 //go:embed kernel-gui.fragment
 var guiFragment []byte
 
-// pinnedFallbackVersion is used when releases.json cannot be fetched. It is a
-// current LTS (longterm) release; keep it in the LTS line tracked by
-// kernel.version.
-const pinnedFallbackVersion = "6.18.68"
+// pinnedFallback is used when releases.json cannot be fetched. It is read
+// from the embedded kernel.version (a copy of the repo-root pin, kept in
+// sync by TestPinnedFallbackMatchesRootPin) so the fallback cannot drift
+// from the LTS line the project tracks.
+var (
+	//go:embed kernel.version
+	pinnedVersionFile []byte
+)
+
+func pinnedFallback() string {
+	if v := strings.TrimSpace(string(pinnedVersionFile)); v != "" {
+		return v
+	}
+	return "6.18.71"
+}
 
 var releasesCacheTTL = 12 * time.Hour
 
@@ -162,7 +173,15 @@ func Ensure(o Opts) (string, error) {
 			version, dir, version)
 	}
 	logf("downloading guest kernel %s ...", dl)
-	if err := fetch.Get(dl, bz, logf); err != nil {
+	// Artifacts-base downloads (the default artifacts_url) must ship a
+	// .sha256 sidecar; an explicit kernel.url keeps the optional sidecar.
+	var ferr error
+	if o.URL == "" {
+		ferr = fetch.GetRequired(dl, bz, logf)
+	} else {
+		ferr = fetch.Get(dl, bz, logf)
+	}
+	if err := ferr; err != nil {
 		// a corrupted/tampered artifact is fatal; a missing one falls through
 		// to the build hint in auto mode.
 		if errors.Is(err, fetch.ErrChecksum) || source == "download" {
@@ -207,15 +226,15 @@ func LatestStable(logf func(string, ...any)) (string, error) {
 		url := "https://www.kernel.org/releases.json"
 		if ferr := fetchFile(url, cache, logf); ferr != nil {
 			if logf != nil {
-				logf("releases.json: %v (using pinned fallback %s)", ferr, pinnedFallbackVersion)
+				logf("releases.json: %v (using pinned fallback %s)", ferr, pinnedFallback())
 			}
-			return pinnedFallbackVersion, nil
+			return pinnedFallback(), nil
 		}
 		if data, err = os.ReadFile(cache); err != nil {
 			if logf != nil {
-				logf("releases.json: %v (using pinned fallback %s)", err, pinnedFallbackVersion)
+				logf("releases.json: %v (using pinned fallback %s)", err, pinnedFallback())
 			}
-			return pinnedFallbackVersion, nil
+			return pinnedFallback(), nil
 		}
 	}
 	var doc struct {
@@ -229,7 +248,7 @@ func LatestStable(logf func(string, ...any)) (string, error) {
 		if logf != nil {
 			logf("releases.json parse error: %v (using pinned fallback)", err)
 		}
-		return pinnedFallbackVersion, nil
+		return pinnedFallback(), nil
 	}
 	var best string
 	var bestKey []int
@@ -246,7 +265,7 @@ func LatestStable(logf func(string, ...any)) (string, error) {
 		}
 	}
 	if best == "" {
-		return pinnedFallbackVersion, nil
+		return pinnedFallback(), nil
 	}
 	return best, nil
 }
