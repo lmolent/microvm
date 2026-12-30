@@ -417,8 +417,8 @@ func TestParseClientHelloSNI(t *testing.T) {
 	var ext bytes.Buffer
 	ext.Write([]byte{0, 0}) // server_name list length placeholder
 	name := []byte("api.example.com")
-	ext.WriteByte(0)
-	ext.WriteByte(byte(len(name)))
+	ext.WriteByte(0) // host_name
+	_ = binary.Write(&ext, binary.BigEndian, uint16(len(name)))
 	ext.Write(name)
 	list := ext.Bytes()
 	list[0] = byte(len(list) - 2 >> 8)

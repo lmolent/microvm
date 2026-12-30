@@ -453,6 +453,7 @@ func (b *Broker) onSYN(key connKey, p ipv4Packet, seg tcpSegment) {
 	b.conns[key] = c
 	b.mu.Unlock()
 	b.sendTCP(p.Dst, p.Src, seg.DstPort, seg.SrcPort, c.isn, seg.Seq+1, tcpFlagSYN|tcpFlagACK, nil)
+	c.serverSeq.Add(1) // SYN consumed one sequence number
 }
 
 func (b *Broker) onData(key connKey, c *guestConn, p ipv4Packet, seg tcpSegment) {
@@ -606,12 +607,12 @@ func parseClientHelloSNI(payload []byte) (sni string, hasECH bool, ok bool) {
 		switch typ {
 		case 0xfe0d: // encrypted_client_hello
 			hasECH = true
-		case 0: // server_name
+		case 0: // server_name: list_len(2) + type(1) + name_len(2) + name
 			body := payload[i : i+l]
-			if len(body) >= 3 {
-				nameLen := int(binary.BigEndian.Uint16(body[1:]))
-				if 3+nameLen <= len(body) {
-					sni = string(body[3 : 3+nameLen])
+			if len(body) >= 5 && body[2] == 0 {
+				nameLen := int(binary.BigEndian.Uint16(body[3:5]))
+				if 5+nameLen <= len(body) {
+					sni = string(body[5 : 5+nameLen])
 				}
 			}
 		}
