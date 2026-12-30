@@ -104,7 +104,7 @@ func Generate(l *config.Loaded) (string, error) {
 			}
 		}
 	}
-	if err := os.WriteFile(out, []byte(b.String()), 0o644); err != nil {
+	if err := write0600(out, []byte(b.String())); err != nil {
 		return "", err
 	}
 	return out, nil
@@ -139,7 +139,7 @@ func Install(l *config.Loaded) error {
 	if err := backupFile(sshPath); err != nil {
 		return err
 	}
-	if err := os.WriteFile(sshPath, []byte(content), 0o644); err != nil {
+	if err := write0600(sshPath, []byte(content)); err != nil {
 		return err
 	}
 	fmt.Printf("added Include block to %s\n", sshPath)
@@ -157,7 +157,16 @@ func backupFile(path string) error {
 		}
 		return err
 	}
-	return os.WriteFile(path+".bak", data, 0o644)
+	return write0600(path+".bak", data)
+}
+
+// write0600 writes with owner-only permissions, tightening an existing
+// file too (os.WriteFile only applies the perm on creation).
+func write0600(path string, data []byte) error {
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		return err
+	}
+	return os.Chmod(path, 0o600)
 }
 
 // Uninstall removes the Include block from ~/.ssh/config and deletes the
@@ -188,7 +197,7 @@ func Uninstall() error {
 	if err := backupFile(sshPath); err != nil {
 		return err
 	}
-	if err := os.WriteFile(sshPath, []byte(newContent), 0o644); err != nil {
+	if err := write0600(sshPath, []byte(newContent)); err != nil {
 		return err
 	}
 	fmt.Printf("removed Include block from %s\n", sshPath)

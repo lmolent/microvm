@@ -46,6 +46,57 @@ func TestGenerateRejectsKeyPathWithWhitespace(t *testing.T) {
 	}
 }
 
+func TestGenerateWrites0600(t *testing.T) {
+	l := testLoaded(t, "guest", []string{"/home/lm/.ssh/id_ed25519.pub"})
+	out, err := Generate(l)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o600 {
+		t.Fatalf("generated ssh_config mode = %o, want 0600", fi.Mode().Perm())
+	}
+	// Re-generating over an existing 0644 file must tighten it too.
+	if err := os.Chmod(out, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Generate(l); err != nil {
+		t.Fatal(err)
+	}
+	if fi, _ := os.Stat(out); fi.Mode().Perm() != 0o600 {
+		t.Fatalf("regenerated ssh_config mode = %o, want 0600", fi.Mode().Perm())
+	}
+}
+
+func TestInstallWrites0600(t *testing.T) {
+	l := testLoaded(t, "guest", nil)
+	home := os.Getenv("HOME")
+	sshDir := home + "/.ssh"
+	if err := os.MkdirAll(sshDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	existing := sshDir + "/config"
+	if err := os.WriteFile(existing, []byte("Host other\n  HostName example\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := Install(l); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(existing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o600 {
+		t.Fatalf("~/.ssh/config mode = %o, want 0600", fi.Mode().Perm())
+	}
+	if fi, err := os.Stat(existing + ".bak"); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("backup mode = %v (err %v), want 0600", fi, err)
+	}
+}
+
 func TestGenerateValidVM(t *testing.T) {
 	l := testLoaded(t, "guest", []string{"/home/lm/.ssh/id_ed25519.pub"})
 	out, err := Generate(l)

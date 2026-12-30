@@ -63,12 +63,13 @@ type Launch struct {
 
 // qprop escapes a value embedded in a comma-separated QEMU property
 // list: a literal `,` or `=` in a path would otherwise be parsed as
-// a new property (injection), and `'`/`\` must be escaped too.
+// a new property (injection), and `'`/`\` must be escaped too. QEMU's
+// QemuOpts escapes a comma by doubling it (`,,`), not with a backslash.
 func qprop(v string) string {
 	if !strings.ContainsAny(v, ",='\\") {
 		return v
 	}
-	r := strings.NewReplacer("\\", "\\\\", ",", "\\,", "=", "\\=", "'", "\\'")
+	r := strings.NewReplacer("\\", "\\\\", ",", ",,", "=", "\\=", "'", "\\'")
 	return r.Replace(v)
 }
 
@@ -95,6 +96,24 @@ func sizeArg(n int64) string {
 
 // BuildArgs returns the qemu-system-x86_64 argv for this launch spec.
 func BuildArgs(l Launch) ([]string, error) {
+	// A NUL or newline in a path would corrupt argv / the kernel cmdline
+	// word-split; reject instead of letting QEMU fail obscurely.
+	for _, p := range []struct{ field, v string }{
+		{"Kernel", l.Kernel}, {"Disk", l.Disk}, {"SerialLog", l.SerialLog},
+		{"SerialSock", l.SerialSock}, {"QMPPath", l.QMPPath}, {"PidFile", l.PidFile},
+	} {
+		if strings.ContainsAny(p.v, "\x00\n") {
+			return nil, fmt.Errorf("qemu %s contains NUL or newline", p.field)
+		}
+	}
+	for _, s := range l.Shares {
+		if strings.ContainsAny(s.HostPath, "\x00\n") {
+			return nil, fmt.Errorf("qemu share %s path contains NUL or newline", s.Tag)
+		}
+	}
+	if l.VirtioFS != nil && strings.ContainsAny(l.VirtioFS.Socket, "\x00\n") {
+		return nil, fmt.Errorf("qemu virtiofs socket contains NUL or newline")
+	}
 	machine := l.Machine
 	if machine == "" {
 		machine = "microvm"
