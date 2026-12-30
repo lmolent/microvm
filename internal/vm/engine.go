@@ -172,9 +172,6 @@ type StartOptions struct {
 // yet (P0 is model + validation only). Failing here, before any build or
 // launch, keeps `check` from ever claiming protection that is not running.
 func egressGate(vm *config.VM) error {
-	if len(vm.EgressSecrets) > 0 {
-		return fmt.Errorf("egress: egress_secrets is not yet implemented (secret injection lands in P2)")
-	}
 	return nil
 }
 

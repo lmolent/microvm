@@ -3,6 +3,7 @@ package egress
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -46,6 +47,7 @@ type guestConn struct {
 	ingress     bool
 	hostConn    net.Conn
 	upstream    net.Conn
+	mitmIn      chan []byte
 	guestNext   atomic.Uint32 // next guest seq expected
 	serverSeq   atomic.Uint32 // next seq to send to the guest
 	isn         uint32
@@ -57,11 +59,15 @@ type guestConn struct {
 }
 
 type Broker struct {
-	policy  *Policy
-	fakeIP  *FakeIPAllocator
-	audit   *AuditLog
-	checkIP func(net.IP) error // fail-closed IP check (policy.CheckIP in production)
-	conn    net.Conn
+	policy       *Policy
+	fakeIP       *FakeIPAllocator
+	audit        *AuditLog
+	checkIP      func(net.IP) error // fail-closed IP check (policy.CheckIP in production)
+	ca           *VMCA
+	secrets      []SecretBinding
+	upstreamTLS  *tls.Config // test hook; nil = system roots
+	upstreamPort int         // test hook; 0 = 443
+	conn         net.Conn
 
 	mu        sync.Mutex
 	conns     map[connKey]*guestConn
@@ -73,8 +79,14 @@ type Broker struct {
 	writeMu   sync.Mutex
 }
 
+// BrokerOpts carries P2 material handed from Engine.Start.
+type BrokerOpts struct {
+	Secrets []SecretBinding
+	CA      *VMCA
+}
+
 // RunBroker serves one QEMU stream connection until it closes.
-func RunBroker(conn net.Conn, p Policy, dir string) error {
+func RunBroker(conn net.Conn, p Policy, dir string, opts BrokerOpts) error {
 	audit, err := OpenAudit(p.VM, dir)
 	if err != nil {
 		return err
@@ -82,9 +94,9 @@ func RunBroker(conn net.Conn, p Policy, dir string) error {
 	defer audit.Close()
 	b := &Broker{
 		policy: &p, fakeIP: NewFakeIPAllocator(), audit: audit, conn: conn,
-		checkIP: (&p).CheckIP,
-		conns:   map[connKey]*guestConn{},
-		tcpSem:  make(chan struct{}, 512), udpSem: make(chan struct{}, 256),
+		checkIP: (&p).CheckIP, ca: opts.CA, secrets: opts.Secrets,
+		conns:  map[connKey]*guestConn{},
+		tcpSem: make(chan struct{}, 512), udpSem: make(chan struct{}, 256),
 	}
 	for _, f := range p.Forwards {
 		if f.Proto == "tcp" || f.Proto == "" {
@@ -470,6 +482,19 @@ func (b *Broker) onData(key connKey, c *guestConn, p ipv4Packet, seg tcpSegment)
 			b.closeConn(key, c)
 			return
 		}
+		// verified: secret-bound hosts go through selective TLS MITM;
+		// everything else is a raw TCP passthrough.
+		if c.key.destPort == 443 && len(b.BindingsForHost(c.host)) > 0 {
+			c.verified = true
+			gc := &guestFrameConn{b: b, c: c, in: make(chan []byte, 64)}
+			c.mitmIn = gc.in
+			go b.handleMITM(gc, c.host)
+			if len(c.pending) > 0 {
+				gc.in <- c.pending
+				c.pending = nil
+			}
+			return
+		}
 		// verified: dial upstream and flush pending bytes.
 		up, err := b.dialUpstream(c.host, int(c.key.destPort))
 		if err != nil {
@@ -487,6 +512,13 @@ func (b *Broker) onData(key connKey, c *guestConn, p ipv4Packet, seg tcpSegment)
 		}
 		c.pending = nil
 		go b.relayUpstream(c)
+		return
+	}
+	if c.mitmIn != nil {
+		select {
+		case c.mitmIn <- seg.Data:
+		default:
+		}
 		return
 	}
 	if c.upstream != nil {
@@ -635,6 +667,10 @@ func (b *Broker) relayUpstream(c *guestConn) {
 }
 
 func (b *Broker) onFIN(key connKey, c *guestConn, p ipv4Packet, seg tcpSegment) {
+	if c.mitmIn != nil {
+		close(c.mitmIn)
+		c.mitmIn = nil
+	}
 	if c.ingress {
 		if c.hostConn != nil {
 			if cw, ok := c.hostConn.(interface{ CloseWrite() error }); ok {

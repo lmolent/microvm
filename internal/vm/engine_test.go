@@ -117,9 +117,9 @@ func TestEgressGate(t *testing.T) {
 			t.Fatalf("egressGate(%s) = %v, want nil (broker implemented)", mode, err)
 		}
 	}
-	// Secret injection lands in P2: bindings still fail the gate.
-	if err := egressGate(&config.VM{Egress: "deny", EgressSecrets: map[string]config.EgressSecret{"K": {Hosts: []string{"api.example.com"}}}}); err == nil {
-		t.Fatal("egressGate with egress_secrets = nil, want P2 not-implemented error")
+	// Secret bindings are allowed: the broker (P2) injects them.
+	if err := egressGate(&config.VM{Egress: "deny", EgressSecrets: map[string]config.EgressSecret{"K": {Hosts: []string{"api.example.com"}}}}); err != nil {
+		t.Fatalf("egressGate with egress_secrets = %v, want nil", err)
 	}
 }
 

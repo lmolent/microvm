@@ -34,12 +34,31 @@ func newEgressBrokerCmd() *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("egress-broker: %w", err)
 			}
+			var opts egress.BrokerOpts
+			// Secret bindings (fd 4) and CA (fd 5) arrive over pipes
+			// written by Engine.Start; empty when no secrets are bound.
+			if f4 := os.NewFile(4, "egress-secrets"); f4 != nil {
+				defer f4.Close()
+				bindings, err := egress.ReadSecretPipe(f4)
+				if err != nil {
+					return fmt.Errorf("egress-broker: secrets: %w", err)
+				}
+				opts.Secrets = bindings
+			}
+			if f5 := os.NewFile(5, "egress-ca"); f5 != nil {
+				defer f5.Close()
+				ca, err := egress.LoadCAPipe(f5)
+				if err != nil {
+					return fmt.Errorf("egress-broker: CA: %w", err)
+				}
+				opts.CA = ca
+			}
 			conn, err := ln.Accept()
 			if err != nil {
 				return fmt.Errorf("egress-broker: accept: %w", err)
 			}
 			defer conn.Close()
-			return egress.RunBroker(conn, policy, args[0])
+			return egress.RunBroker(conn, policy, args[0], opts)
 		},
 	}
 }

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -808,6 +809,39 @@ func withTemplateEnv(v *config.VM, sessionEnv []string) []string {
 // must never reach the guest via -e, --env-file, or template env.
 // P2 replaces this with placeholder injection.
 
+// injectPlaceholders appends the per-Start egress placeholders
+// (stateDir/egress/placeholders.json) to the session env, so guest
+// code uses the placeholder and the broker substitutes the real
+// secret. Runs after checkEgressSecretLiterals: placeholders are not
+// literals. Missing file (egress: open) is a no-op.
+func injectPlaceholders(name string, sessionEnv []string) []string {
+	data, err := os.ReadFile(filepath.Join(paths.VMStateDir(name), "egress", "placeholders.json"))
+	if err != nil {
+		return sessionEnv
+	}
+	var placeholders map[string]string
+	if err := json.Unmarshal(data, &placeholders); err != nil {
+		return sessionEnv
+	}
+	present := map[string]bool{}
+	for _, kv := range sessionEnv {
+		if k, _, _ := strings.Cut(kv, "="); k != "" {
+			present[k] = true
+		}
+	}
+	keys := make([]string, 0, len(placeholders))
+	for k := range placeholders {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if !present[k] {
+			sessionEnv = append(sessionEnv, k+"="+placeholders[k])
+		}
+	}
+	return sessionEnv
+}
+
 func checkEgressSecretLiterals(v *config.VM, sessionEnv []string) error {
 	if v == nil || len(v.EgressSecrets) == 0 {
 		return nil
@@ -977,6 +1011,7 @@ func runAttach(name string, workdir string, envFlags, envFiles envList, shellFla
 		if serr := checkEgressSecretLiterals(v, sessionEnv); serr != nil {
 			return serr
 		}
+		sessionEnv = injectPlaceholders(name, sessionEnv)
 		_, aerr := runSession(e, name, sessionOpts{
 			workspace: guestWorkspace(v), workdir: workdir, command: command,
 			tty: term.IsTerminal(int(os.Stdin.Fd())), env: sessionEnv,
@@ -1069,6 +1104,7 @@ func runExec(name string, cmdArgs []string, tty bool, workdir string, envFlags, 
 		if serr := checkEgressSecretLiterals(v, sessionEnv); serr != nil {
 			return serr
 		}
+		sessionEnv = injectPlaceholders(name, sessionEnv)
 		code, serr := runSession(e, name, sessionOpts{
 			workspace: guestWorkspace(v), workdir: workdir,
 			command: quoteArgs(cmdArgs), tty: tty, env: sessionEnv,

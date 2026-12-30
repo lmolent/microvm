@@ -272,6 +272,20 @@ if busybox mount -t 9p -o trans=virtio,version=9p2000.L,ro hostfiles /run/microv
   done < /run/microvm-files/manifest
 fi
 
+# --- egress MITM CA bundle (staged via hostfiles when egress_secrets used) ---
+# Merge the per-VM broker CA into the system bundle and bind-mount it
+# over the system path, so clients trust the broker's leaf certs.
+if [ -f /etc/microvm/egress-ca.crt ]; then
+  _bundle=""
+  for _b in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt; do
+    if [ -f "$_b" ]; then _bundle="$_b"; break; fi
+  done
+  if [ -n "$_bundle" ]; then
+    cat "$_bundle" /etc/microvm/egress-ca.crt >/run/microvm-ca-bundle.crt 2>/dev/null
+    busybox mount --bind /run/microvm-ca-bundle.crt "$_bundle" 2>/dev/null || true
+  fi
+fi
+
 # --- runtime ssh key bootstrap (RO 9p, optional) ---
 mkdir -p /bootstrap
 if busybox mount -t 9p -o trans=virtio,version=9p2000.L,ro hostbootstrap /bootstrap 2>/dev/null; then

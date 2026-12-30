@@ -1,6 +1,7 @@
 package vm
 
 import (
+	"encoding/json"
 	"fmt"
 	"io/fs"
 	"net"
@@ -878,7 +879,9 @@ func (e *Engine) launchAndWaitQMP(w *startWork, appendCmd string, opt StartOptio
 }
 
 // startEgressBroker writes the policy, pre-binds <stateDir>/egress/net.sock
-// and spawns the detached `microvm egress-broker` child (fd 3 = listener).
+// and spawns the detached `microvm egress-broker` child (fd 3 = listener,
+// fd 4 = secret bindings pipe, fd 5 = CA pipe). Secret values travel only
+// over the pipe; placeholders go to placeholders.json for session env.
 // The broker's PID is recorded in broker.pid for cleanup().
 func startEgressBroker(w *startWork) error {
 	dir := filepath.Join(paths.VMStateDir(w.name), "egress")
@@ -893,6 +896,68 @@ func startEgressBroker(w *startWork) error {
 	}
 	if err := egress.WritePolicyFile(dir, policy); err != nil {
 		return fmt.Errorf("VM %q: write egress policy: %w", w.name, err)
+	}
+	// Resolve secret values host-side (VM -> group -> global -> host env)
+	// and mint a per-Start placeholder for each.
+	var bindings []egress.SecretBinding
+	placeholders := map[string]string{}
+	if len(w.vm.EgressSecrets) > 0 {
+		var scopes []secrets.Scope
+		if w.vm.Name != "" {
+			scopes = append(scopes, secrets.Scope{Kind: "vm", Name: w.vm.Name})
+		}
+		if w.vm.Group != "" {
+			scopes = append(scopes, secrets.Scope{Kind: "group", Name: w.vm.Group})
+		}
+		scopes = append(scopes, secrets.Scope{})
+		for name, sec := range w.vm.EgressSecrets {
+			value, _, found := secrets.Lookup(name, scopes)
+			if !found {
+				value, found = os.LookupEnv(name)
+			}
+			if !found {
+				return fmt.Errorf("VM %q: egress_secrets %s has no host-side value (secret store or environment)", w.name, name)
+			}
+			ph, err := egress.GeneratePlaceholder(sec.Prefix)
+			if err != nil {
+				return err
+			}
+			placeholders[name] = ph
+			bindings = append(bindings, egress.SecretBinding{
+				Name: name, Hosts: sec.Hosts, Prefix: sec.Prefix,
+				Substitute: sec.Substitute, OnMismatch: sec.OnMismatch,
+				Placeholder: ph, Value: value,
+			})
+		}
+		data, err := json.Marshal(placeholders)
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(filepath.Join(dir, "placeholders.json"), data, 0o600); err != nil {
+			return fmt.Errorf("VM %q: write placeholders: %w", w.name, err)
+		}
+	}
+	// Ephemeral MITM CA: public cert staged into the guest via hostfiles
+	// (init merges it into the CA bundle); key goes only over the pipe.
+	var ca *egress.VMCA
+	if len(bindings) > 0 {
+		ca, err = egress.NewVMCA()
+		if err != nil {
+			return fmt.Errorf("VM %q: generate egress CA: %w", w.name, err)
+		}
+		if err := stageEgressCA(w, ca); err != nil {
+			return err
+		}
+	}
+	secretR, secretW, err := os.Pipe()
+	if err != nil {
+		return fmt.Errorf("VM %q: egress secrets pipe: %w", w.name, err)
+	}
+	caR, caW, err := os.Pipe()
+	if err != nil {
+		secretR.Close()
+		secretW.Close()
+		return fmt.Errorf("VM %q: egress CA pipe: %w", w.name, err)
 	}
 	sockPath := filepath.Join(dir, "net.sock")
 	os.Remove(sockPath)
@@ -918,12 +983,16 @@ func startEgressBroker(w *startWork) error {
 	}
 	exe, _ := os.Executable()
 	cmd := exec.Command(exe, "egress-broker", dir)
-	cmd.ExtraFiles = []*os.File{lf}
+	cmd.ExtraFiles = []*os.File{lf, secretR, caR}
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := cmd.Start(); err != nil {
 		lf.Close()
+		secretR.Close()
+		secretW.Close()
+		caR.Close()
+		caW.Close()
 		logFile.Close()
 		ln.Close()
 		return fmt.Errorf("VM %q: start egress broker: %w", w.name, err)
@@ -931,6 +1000,10 @@ func startEgressBroker(w *startWork) error {
 	if err := os.WriteFile(filepath.Join(dir, "broker.pid"), []byte(strconv.Itoa(cmd.Process.Pid)), 0o600); err != nil {
 		_ = cmd.Process.Kill()
 		lf.Close()
+		secretR.Close()
+		secretW.Close()
+		caR.Close()
+		caW.Close()
 		logFile.Close()
 		ln.Close()
 		return fmt.Errorf("VM %q: write broker pid: %w", w.name, err)
@@ -938,6 +1011,64 @@ func startEgressBroker(w *startWork) error {
 	lf.Close()
 	logFile.Close()
 	ln.Close()
+	// Hand secrets + CA to the broker over the pipes, then close the
+	// write ends so its reads see EOF. Pipes are written in a goroutine
+	// so a full pipe buffer cannot block Start.
+	go func() {
+		defer secretW.Close()
+		defer caW.Close()
+		_ = egress.WriteSecretPipe(secretW, bindings)
+		if ca != nil {
+			_ = ca.WriteCAPipe(caW)
+		}
+	}()
+	secretR.Close()
+	caR.Close()
 	w.egressSock = sockPath
 	return nil
+}
+
+// stageEgressCA appends the broker CA cert and a profile.d snippet to
+// the hostfiles share (stateDir/files + manifest), so init installs
+// them at boot without touching /etc ownership.
+func stageEgressCA(w *startWork, ca *egress.VMCA) error {
+	filesDir := filepath.Join(paths.VMStateDir(w.name), "files")
+	if err := os.MkdirAll(filesDir, 0o700); err != nil {
+		return err
+	}
+	manifestPath := filepath.Join(filesDir, "manifest")
+	next := 0
+	if data, err := os.ReadFile(manifestPath); err == nil {
+		next = strings.Count(string(data), "\n")
+	}
+	profile := "# microvm egress CA (P2 MITM)\n" +
+		"export SSL_CERT_FILE=/run/microvm-ca-bundle.crt\n" +
+		"export REQUESTS_CA_BUNDLE=/run/microvm-ca-bundle.crt\n" +
+		"export CURL_CA_BUNDLE=/run/microvm-ca-bundle.crt\n" +
+		"export GIT_SSL_CAINFO=/run/microvm-ca-bundle.crt\n" +
+		"export NODE_EXTRA_CA_CERTS=/run/microvm-ca-bundle.crt\n"
+	entries := []struct {
+		guest string
+		data  []byte
+		mode  os.FileMode
+	}{
+		{"/etc/microvm/egress-ca.crt", ca.CertPEM(), 0o644},
+		{"/etc/profile.d/microvm-egress-ca.sh", []byte(profile), 0o644},
+	}
+	var lines []string
+	for _, e := range entries {
+		staged := fmt.Sprintf("file%d", next)
+		next++
+		if err := stageFile(filesDir, staged, e.data, e.mode); err != nil {
+			return err
+		}
+		lines = append(lines, fmt.Sprintf("%s|%s|%04o", staged, expandGuestPath(e.guest, w.vm.SSH.User), e.mode.Perm()))
+	}
+	f, err := os.OpenFile(manifestPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, err = f.WriteString(strings.Join(lines, "\n") + "\n")
+	return err
 }

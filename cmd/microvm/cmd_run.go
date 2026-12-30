@@ -504,6 +504,7 @@ func runRun(args []string, rf *runFlags, flagSet map[string]bool) error {
 	if serr := checkEgressSecretLiterals(v, sessionEnv); serr != nil {
 		return serr
 	}
+	sessionEnv = injectPlaceholders(vmName, sessionEnv)
 	exitCode, aerr := runSession(e, vmName, sessionOpts{
 		workspace: guestWorkspace(v), workdir: rf.workdir, command: command,
 		// Only force a PTY when stdin is a terminal: `ssh -t` in a script or
