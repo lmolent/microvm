@@ -411,8 +411,8 @@ func (e *Engine) stageMounts(w *startWork) (err error) {
 				return err
 			}
 		}
-		if vm.Tailscale != nil {
-			if flags := vm.Tailscale.TailscaleFlags(); len(flags) > 0 {
+		if ts := gatewayTailscaleSpec(vm); ts != nil {
+			if flags := ts.TailscaleFlags(); len(flags) > 0 {
 				if err := os.WriteFile(filepath.Join(vpnDir, "ts-flags"), []byte(strings.Join(flags, "\n")+"\n"), 0o600); err != nil {
 					return err
 				}
@@ -452,6 +452,14 @@ func (e *Engine) stageMounts(w *startWork) (err error) {
 		}
 	}
 	if vm.Gateway != nil {
+		if vm.VPN.Has("tailscale") {
+			// Subnet router: forward tailnet traffic into the
+			// gateway tunnel (tailscaled installs the routes and
+			// firewall rules; only forwarding itself is needed).
+			if err := stage("/usr/local/sbin/microvm-gw-forward", []byte("#!/bin/sh\n# microvm gateway subnet router: allow forwarding\nsysctl -w net.ipv4.ip_forward=1\n"), 0o755); err != nil {
+				return err
+			}
+		}
 		if err := stage("/usr/local/sbin/microvm-vpnc-script", []byte(gatewayVPNCScript(vm.Gateway)), 0o755); err != nil {
 			return err
 		}
@@ -1031,6 +1039,18 @@ func gatewayVPNCScript(g *config.GatewaySpec) string {
 	b.WriteString("ip r replace 10.0.2.0/24 dev eth0\n")
 	b.WriteString("ip r replace 100.64.0.0/10 dev eth0\n")
 	return b.String()
+}
+
+// gatewayTailscaleSpec returns the effective tailscale spec for a
+// gateway VM: gateway.routes become advertised subnet routes unless
+// the tailscale: block sets advertise_routes explicitly.
+func gatewayTailscaleSpec(vm *config.VM) *config.TailscaleSpec {
+	if vm.Tailscale == nil || len(vm.Tailscale.AdvertiseRoutes) > 0 || vm.Gateway == nil {
+		return vm.Tailscale
+	}
+	cp := *vm.Tailscale
+	cp.AdvertiseRoutes = append([]string(nil), vm.Gateway.Routes...)
+	return &cp
 }
 
 // gatewayConnectScript builds the interactive openconnect launcher for

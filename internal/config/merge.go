@@ -541,6 +541,7 @@ func (l *Loaded) Merge(name string) (*VM, error) {
 		vm.IdleTimeout = *spec.IdleTimeout
 	}
 	vm.Gateway = spec.Gateway
+	vm.Tailscale = spec.Tailscale
 	vm.CaCerts = spec.CaCerts
 	vm.OAuth = spec.OAuth
 	vm.EgressRoutes = spec.EgressRoutes

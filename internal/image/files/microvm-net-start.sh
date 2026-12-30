@@ -76,6 +76,8 @@ case "$_mode" in
     done
     tailscale status --json 2>/dev/null | busybox grep -q '"BackendState": *"Running"' \
       || echo "[net] WARNING: tailscale backend not Running after 15s"
+    # Gateway subnet router: enable forwarding into the VPN tunnel.
+    [ -x /usr/local/sbin/microvm-gw-forward ] && /usr/local/sbin/microvm-gw-forward
     ;;
   openconnect)
     echo "[net] openconnect ready (manual connect: sudo openconnect --protocol=fortinet <server>)"

@@ -40,6 +40,26 @@ func TestGatewayConnectScript(t *testing.T) {
 	}
 }
 
+func TestGatewayTailscaleSpecDerivesRoutes(t *testing.T) {
+	vm := &config.VM{
+		Gateway:   &config.GatewaySpec{Routes: []string{"10.0.0.0/8", "85.237.225.0/24"}},
+		Tailscale: &config.TailscaleSpec{LoginServer: "http://192.168.2.155:8080"},
+	}
+	got := gatewayTailscaleSpec(vm)
+	if len(got.AdvertiseRoutes) != 2 || got.AdvertiseRoutes[0] != "10.0.0.0/8" {
+		t.Fatalf("AdvertiseRoutes = %v, want gateway.routes", got.AdvertiseRoutes)
+	}
+	// Explicit advertise_routes wins.
+	vm.Tailscale.AdvertiseRoutes = []string{"192.168.0.0/24"}
+	if got := gatewayTailscaleSpec(vm); len(got.AdvertiseRoutes) != 1 {
+		t.Fatalf("explicit routes overwritten: %v", got.AdvertiseRoutes)
+	}
+	// No tailscale block: nil.
+	if gatewayTailscaleSpec(&config.VM{Gateway: &config.GatewaySpec{Routes: []string{"10.0.0.0/8"}}}) != nil {
+		t.Fatal("want nil without tailscale: block")
+	}
+}
+
 func TestCmdlineMatchesQEMU(t *testing.T) {
 	// Real QEMU cmdline: argv is NUL-separated, -name takes the next token.
 	match := []byte("qemu-system-x86_64\x00-name\x00microvm-foo\x00-machine\x00q35\x00")
