@@ -2963,7 +2963,7 @@ func runRun(args []string, rf *runFlags, flagSet map[string]bool) error {
 				fmt.Fprintf(os.Stderr, "stop: %v\n", serr)
 			} else if isAdhocVM(e, vmName) {
 				disableAutostart(vmName)
-				fmt.Printf("VM %q stopped and removed\n", vmName)
+				fmt.Fprintf(os.Stderr, "VM %q stopped and removed\n", vmName)
 			} else {
 				fmt.Printf("VM %q stopped\n", vmName)
 			}
@@ -2987,7 +2987,7 @@ func runRun(args []string, rf *runFlags, flagSet map[string]bool) error {
 		if rf.wait && !waitGuestReady(vmName, 25*time.Second) {
 			return guestNotReadyErr(vmName)
 		}
-		fmt.Printf("VM %q running (ssh: microvm ssh %s, port %d)\n", vmName, vmName, st.SSHPort)
+		fmt.Fprintf(os.Stderr, "VM %q running (ssh: microvm ssh %s, port %d)\n", vmName, vmName, st.SSHPort)
 		return nil
 	}
 
@@ -2996,7 +2996,7 @@ func runRun(args []string, rf *runFlags, flagSet map[string]bool) error {
 		return guestNotReadyErr(vmName)
 	}
 	if !detach {
-		fmt.Printf("VM %q running (ssh: microvm ssh %s, port %d)\n", vmName, vmName, st.SSHPort)
+		fmt.Fprintf(os.Stderr, "VM %q running (ssh: microvm ssh %s, port %d)\n", vmName, vmName, st.SSHPort)
 	}
 
 	// attach an interactive session in the VM's workspace, then clean up.
@@ -3050,7 +3050,7 @@ func runRun(args []string, rf *runFlags, flagSet map[string]bool) error {
 			fmt.Fprintf(os.Stderr, "stop: %v\n", serr)
 		} else if isAdhocVM(e, vmName) {
 			disableAutostart(vmName)
-			fmt.Printf("VM %q stopped and removed\n", vmName)
+			fmt.Fprintf(os.Stderr, "VM %q stopped and removed\n", vmName)
 		} else {
 			fmt.Printf("VM %q stopped\n", vmName)
 		}
