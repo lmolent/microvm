@@ -39,7 +39,7 @@ func TestDNSNon443AndRoutedHostResolve(t *testing.T) {
 		Match string
 		Via   string
 	}{
-		{Match: "corp.example.com", Via: "headscale:att"},
+		{Match: "corp.example.com", Via: "headscale:gw-att"},
 	})
 	if err != nil {
 		t.Fatal(err)

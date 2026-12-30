@@ -107,7 +107,7 @@ func TestHandleMITMViaGateway(t *testing.T) {
 	rt, err := ParseRoutes([]struct {
 		Match string
 		Via   string
-	}{{Match: "127.0.0.0/8", Via: "headscale:test"}})
+	}{{Match: "127.0.0.0/8", Via: "headscale:gw-test"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -122,7 +122,7 @@ func TestHandleMITMViaGateway(t *testing.T) {
 		upstreamTLS:  &tls.Config{RootCAs: upPool, MinVersion: tls.VersionTLS12},
 		upstreamPort: upPort,
 		viaDialers: map[string]*TsnetClient{
-			"test": newViaDialerForTest(proxyLn.Addr().String()),
+			"gw-test": newViaDialerForTest(proxyLn.Addr().String()),
 		},
 		secrets: []SecretBinding{{
 			Name: "K", Hosts: []string{host}, Placeholder: "microvm_ph_test", Value: "real-secret",

@@ -266,7 +266,7 @@ func TestBrokerTCPToCIDRServer(t *testing.T) {
 
 func TestBrokerTCPViaGateway(t *testing.T) {
 	// Echo server reachable only through a mock gateway SOCKS5 proxy;
-	// a route for 127.0.0.0/8 via headscale:test must steer the guest
+	// a route for 127.0.0.0/8 via headscale:gw-test must steer the guest
 	// connection through the proxy instead of dialing directly.
 	ln, err := net.Listen("tcp", net.JoinHostPort(testEchoIP.String(), strconv.Itoa(int(testEchoPort))))
 	if err != nil {
@@ -306,7 +306,7 @@ func TestBrokerTCPViaGateway(t *testing.T) {
 	rt, err := ParseRoutes([]struct {
 		Match string
 		Via   string
-	}{{Match: "127.0.0.0/8", Via: "headscale:test"}})
+	}{{Match: "127.0.0.0/8", Via: "headscale:gw-test"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -326,7 +326,7 @@ func TestBrokerTCPViaGateway(t *testing.T) {
 		tcpSem:  make(chan struct{}, 512),
 		udpSem:  make(chan struct{}, 256),
 		viaDialers: map[string]*TsnetClient{
-			"test": newViaDialerForTest(proxyLn.Addr().String()),
+			"gw-test": newViaDialerForTest(proxyLn.Addr().String()),
 		},
 	}
 	guestEnd, brokerEnd := net.Pipe()

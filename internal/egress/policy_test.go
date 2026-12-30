@@ -63,8 +63,8 @@ func TestPolicyAllowedViaRoute(t *testing.T) {
 		Match string
 		Via   string
 	}{
-		{Match: "corp.example.com", Via: "headscale:att"},
-		{Match: "evil.example.com", Via: "headscale:att"},
+		{Match: "corp.example.com", Via: "headscale:gw-att"},
+		{Match: "evil.example.com", Via: "headscale:gw-att"},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -92,7 +92,7 @@ func TestPolicyDNSAllowedAnyPort(t *testing.T) {
 		Match string
 		Via   string
 	}{
-		{Match: "corp.example.com", Via: "headscale:att"},
+		{Match: "corp.example.com", Via: "headscale:gw-att"},
 	})
 	if err != nil {
 		t.Fatal(err)

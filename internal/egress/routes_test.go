@@ -15,17 +15,17 @@ func TestRouteTableMatch(t *testing.T) {
 		Match string
 		Via   string
 	}{
-		{Match: "corp.example.com", Via: "headscale:att"},
-		{Match: "10.1.0.0/16", Via: "headscale:osk"},
-		{Match: "*.example.com:443", Via: "headscale:att"},
+		{Match: "corp.example.com", Via: "headscale:gw-att"},
+		{Match: "10.1.0.0/16", Via: "headscale:gw-osk"},
+		{Match: "*.example.com:443", Via: "headscale:gw-att"},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if via, ok := rt.Match("corp.example.com", 443); !ok || via != "headscale:att" {
+	if via, ok := rt.Match("corp.example.com", 443); !ok || via != "headscale:gw-att" {
 		t.Fatalf("corp match = %q, %v", via, ok)
 	}
-	if via, ok := rt.Match("10.1.2.3", 5432); !ok || via != "headscale:osk" {
+	if via, ok := rt.Match("10.1.2.3", 5432); !ok || via != "headscale:gw-osk" {
 		t.Fatalf("cidr match = %q, %v", via, ok)
 	}
 	if _, ok := rt.Match("api.openai.com", 443); ok {
@@ -40,7 +40,7 @@ func TestRouteTableMatch(t *testing.T) {
 }
 
 func TestTsnetDialerThroughMockSOCKS5(t *testing.T) {
-	// Echo server + gateway SOCKS5 proxy as the mock gw-<client>:1080.
+	// Echo server + gateway SOCKS5 proxy as the mock <gateway VM name>:1080.
 	echo, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)

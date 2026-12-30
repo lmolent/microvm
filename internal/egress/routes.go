@@ -6,7 +6,7 @@ import (
 )
 
 // Route is one egress_routes entry: destinations matching Match are
-// dialed via the gateway named by Via ("headscale:<client>").
+// dialed via the gateway VM named by Via ("headscale:<vm-name>").
 type Route struct {
 	Rule Rule
 	Via  string
@@ -25,7 +25,7 @@ func ParseRoutes(entries []struct {
 	var rt RouteTable
 	for _, e := range entries {
 		if !strings.HasPrefix(e.Via, "headscale:") {
-			return RouteTable{}, fmt.Errorf("egress_routes via %q: only headscale:<client> is supported", e.Via)
+			return RouteTable{}, fmt.Errorf("egress_routes via %q: only headscale:<gateway VM name> is supported", e.Via)
 		}
 		r, err := ParseRule(e.Match)
 		if err != nil {
@@ -50,7 +50,8 @@ func (rt RouteTable) Match(host string, port int) (string, bool) {
 	return "", false
 }
 
-// Client extracts the gateway client name from "headscale:<client>".
-func ClientOf(via string) string {
+// GatewayName extracts the full gateway VM name from
+// "headscale:<vm-name>" (e.g. "gw-osk", not a client suffix).
+func GatewayName(via string) string {
 	return strings.TrimPrefix(via, "headscale:")
 }

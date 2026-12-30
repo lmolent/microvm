@@ -19,13 +19,17 @@ type ViaDialer interface {
 	DialSOCKS5(ctx context.Context, target string) (net.Conn, error)
 }
 
-// TsnetClient wraps a tsnet.Server for one gateway client.
+// TsnetClient wraps a tsnet.Server for one gateway VM.
 type TsnetClient struct {
 	// dial is the tailnet transport: srv.Dial in production.
 	dial func(ctx context.Context, network, addr string) (net.Conn, error)
-	// gw is the gateway SOCKS5 address, e.g. "gw-att:1080".
+	// gw is the gateway SOCKS5 address: the full gateway VM name
+	// plus :1080, e.g. "gw-osk:1080".
 	gw string
 }
+
+// gatewayAddr returns the SOCKS5 address for a gateway VM by full name.
+func gatewayAddr(name string) string { return name + ":1080" }
 
 // disableTsnetLogUpload sets the env knob tsnet's logtail enable path
 // reads (envknob.NoLogsNoSupport), so broker nodes never upload logs
@@ -34,21 +38,22 @@ func disableTsnetLogUpload() {
 	_ = os.Setenv("TS_NO_LOGS_NO_SUPPORT", "true")
 }
 
-// NewTsnetClient starts a tsnet node for client (state in dir).
-func NewTsnetClient(client, controlURL, authKey, dir string) (*TsnetClient, error) {
+// NewTsnetClient starts a tsnet node for gateway (full VM name,
+// state in dir).
+func NewTsnetClient(gateway, controlURL, authKey, dir string) (*TsnetClient, error) {
 	disableTsnetLogUpload()
 	srv := &tsnet.Server{
 		Dir:        dir,
-		Hostname:   "microvm-egress-" + client,
+		Hostname:   "microvm-egress-" + gateway,
 		AuthKey:    authKey,
 		ControlURL: controlURL,
 	}
 	if err := srv.Start(); err != nil {
-		return nil, fmt.Errorf("tsnet start for %s: %w", client, err)
+		return nil, fmt.Errorf("tsnet start for %s: %w", gateway, err)
 	}
 	return &TsnetClient{
 		dial: srv.Dial,
-		gw:   "gw-" + client + ":1080",
+		gw:   gatewayAddr(gateway),
 	}, nil
 }
 
