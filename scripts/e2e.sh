@@ -185,15 +185,15 @@ echo "OK: rm removes all VM state"
 
 echo "== templates (stacked recipes: build, Merkle cache hit, concurrent VMs on one recipe)"
 "$BIN" template build e2etemplate --kernel "$KVER" >/dev/null 2>&1 || { echo "FAIL: template build"; exit 1; }
-RECIPE=$(ls "$HOME/.cache/microvm/templates/"e2etemplate-*.qcow2 2>/dev/null | head -1)
+RECIPE=$(ls "$HOME/.cache/microvm/templates/"template-e2etemplate-*.qcow2 2>/dev/null | head -1)
 [ -n "$RECIPE" ] || { echo "FAIL: no recipe artifact"; exit 1; }
 [ "$(stat -c %a "$RECIPE")" = "444" ] || { echo "FAIL: recipe artifact not immutable (0444)"; exit 1; }
 # Capture to a file first: piping into `grep -q` exits grep on the first
 # "cache hit" (kernel/image) and the writer gets SIGPIPE, which fails the
 # pipeline under `set -o pipefail` even though the recipe hit the cache.
-"$BIN" template build e2etemplate --kernel "$KVER" > "$WORK/recipe-rebuild.log" 2>&1 \
+"$BIN" template build e2etemplate --kernel "$KVER" --verbose > "$WORK/recipe-rebuild.log" 2>&1 \
   || { echo "FAIL: recipe rebuild"; exit 1; }
-grep -q "recipe cache hit" "$WORK/recipe-rebuild.log" \
+grep -qE "(template|recipe) cache hit" "$WORK/recipe-rebuild.log" \
   || { echo "FAIL: recipe rebuild was not a Merkle cache hit"; exit 1; }
 echo "OK: recipe built (immutable $(basename "$RECIPE")) + cache hit"
 # two VMs run concurrently on the same recipe chain (shared read-only backing,

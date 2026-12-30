@@ -1,6 +1,7 @@
 package egress
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -77,11 +78,15 @@ func (ca *VMCA) WriteCAPipe(w io.Writer) error {
 	return err
 }
 
-// LoadCAPipe reads a CA written by WriteCAPipe.
+// LoadCAPipe reads a CA written by WriteCAPipe. Empty input (no
+// secrets bound, so Engine.Start wrote nothing) means no CA.
 func LoadCAPipe(r io.Reader) (*VMCA, error) {
 	data, err := io.ReadAll(r)
 	if err != nil {
 		return nil, err
+	}
+	if len(bytes.TrimSpace(data)) == 0 {
+		return nil, nil
 	}
 	var wire caWire
 	if err := json.Unmarshal(data, &wire); err != nil {
