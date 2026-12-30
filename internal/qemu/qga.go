@@ -129,20 +129,23 @@ func (c *QGAClient) readLine() ([]byte, error) {
 
 // sync sends guest-sync-delimited and waits for the echoed id, ignoring all
 // other output until it arrives (per the protocol: stale data from a previous
-// client must be skipped, not treated as a mismatch). The request is prefixed
-// with 0xFF so the agent flushes partially-read JSON from a previous client.
+// client must be skipped, not treated as a mismatch). The id is a required
+// integer under "arguments" (QAPI GuestSyncDelimited); the agent answers
+// with the id echoed in "return", prefixed by a 0xFF sentinel that
+// readLine strips. No 0xFF prefix is sent on the request: qemu-ga parses
+// it as stray input and errors.
 func (c *QGAClient) sync() error {
 	if err := c.conn.SetReadDeadline(time.Now().Add(c.timeout)); err != nil {
 		return fmt.Errorf("qga sync: %w", err)
 	}
 	defer c.conn.SetReadDeadline(time.Time{}) //nolint:errcheck
 	id := rand.Int63()
-	req, _ := json.Marshal(map[string]any{"execute": "guest-sync-delimited", "id": id})
-	buf := make([]byte, 0, len(req)+2)
-	buf = append(buf, 0xFF)
-	buf = append(buf, req...)
-	buf = append(buf, '\n')
-	if _, err := c.conn.Write(buf); err != nil {
+	req, _ := json.Marshal(map[string]any{
+		"execute":   "guest-sync-delimited",
+		"arguments": map[string]any{"id": id},
+	})
+	req = append(req, '\n')
+	if _, err := c.conn.Write(req); err != nil {
 		return fmt.Errorf("qga sync: %w", err)
 	}
 	for {

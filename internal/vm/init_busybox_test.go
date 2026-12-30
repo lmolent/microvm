@@ -98,6 +98,13 @@ func TestInitBusyboxStartsQemuGa(t *testing.T) {
 			t.Fatalf("init-busybox.sh missing %q (qemu-ga start block)", want)
 		}
 	}
+	// devtmpfs does not always create the virtio-ports node, so the
+	// start must wait for the sysfs entry and mknod the node itself.
+	for _, want := range []string{`/sys/class/virtio-ports/`, `mknod /dev/virtio-ports/org.qemu.guest_agent.0`} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("init-busybox.sh missing %q (virtio-ports node creation)", want)
+		}
+	}
 	// The start must run before the MICROVM_READY echo, but must never
 	// gate it: the agent start is backgrounded and best-effort.
 	gaIdx := strings.Index(script, `qemu-ga -r`)

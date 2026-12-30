@@ -86,8 +86,10 @@ func startFakeQGA(t *testing.T, opts fakeQGAOpts) string {
 }
 
 type fakeQGARequest struct {
-	Execute string `json:"execute"`
-	ID      int64  `json:"id"`
+	Execute   string `json:"execute"`
+	Arguments struct {
+		ID *int64 `json:"id"`
+	} `json:"arguments"`
 }
 
 func fakeQGAReply(req fakeQGARequest, opts fakeQGAOpts) ([]byte, error) {
@@ -96,7 +98,12 @@ func fakeQGAReply(req fakeQGARequest, opts fakeQGAOpts) ([]byte, error) {
 	}
 	switch req.Execute {
 	case "guest-sync-delimited":
-		return []byte(`{"return": ` + strconv.FormatInt(req.ID, 10) + `}`), nil
+		// Real qemu-ga: id is a required integer under "arguments";
+		// a top-level id is "Parameter 'id' is missing".
+		if req.Arguments.ID == nil {
+			return []byte(`{"error": {"class": "GenericError", "desc": "Parameter 'id' is missing"}}`), nil
+		}
+		return []byte(`{"return": ` + strconv.FormatInt(*req.Arguments.ID, 10) + `}`), nil
 	case "guest-info":
 		names := []string{"guest-network-get-interfaces", "guest-get-host-name", "guest-network-get-route", "guest-get-load"}
 		cmds := make([]map[string]any, 0, len(names))
@@ -296,7 +303,11 @@ func TestQGASyncIgnoresStaleReturns(t *testing.T) {
 			// then the real echo (with the 0xFF sentinel).
 			conn.Write([]byte("{not json\n"))
 			conn.Write([]byte("{\"return\": 12345}\n"))
-			conn.Write([]byte("\xff{\"return\": " + strconv.FormatInt(req.ID, 10) + "}\n"))
+			if req.Arguments.ID == nil {
+				conn.Write([]byte("{\"error\": {\"class\": \"GenericError\", \"desc\": \"Parameter 'id' is missing\"}}\n"))
+				continue
+			}
+			conn.Write([]byte("\xff{\"return\": " + strconv.FormatInt(*req.Arguments.ID, 10) + "}\n"))
 		}
 	}()
 	t.Cleanup(func() { ln.Close() })
