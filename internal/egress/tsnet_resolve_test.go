@@ -39,6 +39,32 @@ func TestGatewayAddrForHonoursCancelledContext(t *testing.T) {
 	}
 }
 
+func TestGatewayAddrForCachesResolution(t *testing.T) {
+	calls := 0
+	c := &TsnetClient{
+		gateway: "gw-osk",
+		resolve: func(context.Context) (string, error) {
+			calls++
+			return "100.64.0.55", nil
+		},
+	}
+	for i := 0; i < 3; i++ {
+		if got := c.gatewayAddrFor(context.Background(), 1080); got != "100.64.0.55:1080" {
+			t.Fatalf("gatewayAddrFor = %q, want cached IP", got)
+		}
+	}
+	if calls != 1 {
+		t.Fatalf("resolve called %d times, want 1 (cached)", calls)
+	}
+	c.invalidateGatewayIP()
+	if got := c.gatewayAddrFor(context.Background(), 1080); got != "100.64.0.55:1080" {
+		t.Fatalf("gatewayAddrFor after invalidate = %q", got)
+	}
+	if calls != 2 {
+		t.Fatalf("resolve called %d times after invalidate, want 2", calls)
+	}
+}
+
 func TestGatewayAddrForFallsBackToHostname(t *testing.T) {
 	c := &TsnetClient{
 		gateway: "gw-osk",

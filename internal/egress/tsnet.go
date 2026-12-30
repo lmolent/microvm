@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"strconv"
+	"sync"
 	"time"
 
 	"tailscale.com/ipn/ipnstate"
@@ -36,7 +37,16 @@ type TsnetClient struct {
 	// gw is the fallback SOCKS5 address used when resolve is nil
 	// (tests): a literal host:port.
 	gw string
+	// cachedIP/cachedAt cache the last successful resolution so a
+	// busy client does not pay a netmap Status call per connection.
+	// Dial failures invalidate the cache (the gateway may have
+	// restarted with a new IP).
+	mu       sync.Mutex
+	cachedIP string
+	cachedAt time.Time
 }
+
+const gatewayIPCacheTTL = time.Minute
 
 // gatewayAddrFor returns the address to dial for port: the resolved
 // Tailscale IP when available, else the node's tailnet hostname.
@@ -44,7 +54,17 @@ type TsnetClient struct {
 // the netmap lookup too.
 func (c *TsnetClient) gatewayAddrFor(ctx context.Context, port int) string {
 	if c.resolve != nil {
+		c.mu.Lock()
+		if c.cachedIP != "" && time.Since(c.cachedAt) < gatewayIPCacheTTL {
+			ip := c.cachedIP
+			c.mu.Unlock()
+			return net.JoinHostPort(ip, strconv.Itoa(port))
+		}
+		c.mu.Unlock()
 		if ip, err := c.resolve(ctx); err == nil && ip != "" {
+			c.mu.Lock()
+			c.cachedIP, c.cachedAt = ip, time.Now()
+			c.mu.Unlock()
 			return net.JoinHostPort(ip, strconv.Itoa(port))
 		}
 	}
@@ -52,6 +72,14 @@ func (c *TsnetClient) gatewayAddrFor(ctx context.Context, port int) string {
 		return c.gw
 	}
 	return net.JoinHostPort("microvm-"+c.gateway, strconv.Itoa(port))
+}
+
+// invalidateGatewayIP drops the cached gateway IP so the next dial
+// re-resolves from the netmap.
+func (c *TsnetClient) invalidateGatewayIP() {
+	c.mu.Lock()
+	c.cachedIP = ""
+	c.mu.Unlock()
 }
 
 // disableTsnetLogUpload sets the env knob tsnet's logtail enable path
@@ -147,6 +175,7 @@ func (c *TsnetClient) DialSOCKS5(ctx context.Context, target string) (net.Conn, 
 	addr := c.gatewayAddrFor(ctx, 1080)
 	conn, err := c.dial(ctx, "tcp", addr)
 	if err != nil {
+		c.invalidateGatewayIP() // gateway may have restarted with a new IP
 		return nil, fmt.Errorf("dial gateway %s: %w", addr, err)
 	}
 	if err := socks5Handshake(conn, target); err != nil {

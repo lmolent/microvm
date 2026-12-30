@@ -84,9 +84,49 @@ hs_stop() {
 cleanup() {
   cleanup_vms
   hs_stop
+  stop_targets
   rm -rf "$WORK"
 }
 trap cleanup EXIT
+
+# Host-side target servers for via/egress_routes scenarios: the
+# gateway guest reaches them through its own slirp host address
+# (172.20.x.2), i.e. the host itself.
+start_targets() {
+  mkdir -p "$WORK/target-a" "$WORK/target-b"
+  echo "TARGET-A-MARKER" > "$WORK/target-a/marker.txt"
+  echo "TARGET-B-MARKER" > "$WORK/target-b/marker.txt"
+  (cd "$WORK/target-a" && nohup python3 -m http.server 18081 --bind 0.0.0.0 >/dev/null 2>&1 & echo $! > "$WORK/target-a.pid")
+  (cd "$WORK/target-b" && nohup python3 -m http.server 18082 --bind 0.0.0.0 >/dev/null 2>&1 & echo $! > "$WORK/target-b.pid")
+  for _ in $(seq 1 20); do
+    curl -fsS --max-time 2 http://127.0.0.1:18081/marker.txt >/dev/null 2>&1 && break
+    sleep 0.5
+  done
+  curl -fsS --max-time 3 http://127.0.0.1:18081/marker.txt >/dev/null \
+    || { echo "FAIL: target server A not up"; return 1; }
+}
+
+stop_targets() {
+  [ -f "$WORK/target-a.pid" ] && kill "$(cat "$WORK/target-a.pid")" >/dev/null 2>&1 || true
+  [ -f "$WORK/target-b.pid" ] && kill "$(cat "$WORK/target-b.pid")" >/dev/null 2>&1 || true
+  rm -f "$WORK/target-a.pid" "$WORK/target-b.pid"
+}
+
+# hs_start_client <name> <extra-yaml>: config-file egress client
+# (no tailscaled in the guest; the broker dials via tsnet).
+hs_start_client() {
+  local name="$1" d="$WORK/client-$1"
+  mkdir -p "$d"; cd "$d" || return 1
+  {
+    printf 'version: 1\ndefaults:\n  base: debian\nvms:\n  %s:\n    use: []\n    shared: %s\n' "$name" "$d"
+    printf '%s\n' "$2"
+  } > microvm.yaml
+  register_vm "$name"
+  hs_key "$name" || return 1
+  "$BIN" run -d --name "$name" . >/dev/null 2>&1 || return 1
+  wait_ready "$name" || return 1
+  return 0
+}
 
 # hs_key <vm>: fresh reusable preauth key, stored as TS_AUTHKEY.
 hs_key() {
@@ -146,7 +186,15 @@ EOF
   hs_key "$name" || return 1
   MICROVM_CONFIG="$d/microvm.yaml" "$BIN" run -d --name "$name" . >/dev/null 2>&1 || return 1
   wait_ready "$name" || return 1
-  return 0
+  # Clients dial the gateway by netmap IP; do not return until the
+  # gateway's tailscaled is actually up and registered, or their
+  # first dials fall back to a hostname that is not resolvable yet.
+  local i
+  for i in $(seq 1 30); do
+    vm_ssh "$name" 'tailscale status --json 2>/dev/null | grep -q "\"BackendState\": \"Running\""' 2>/dev/null && return 0
+    sleep 2
+  done
+  return 1
 }
 
 # --- H1: gateway boots, gateway-proxy listens -------------------------------
@@ -211,9 +259,149 @@ sys.exit(0 if v and v[0]['state'] == 'up' and v[0].get('ip', '').startswith('100
   return 0
 }
 
+# --- H3: via reaches target -------------------------------------------------
+s_H3() {
+  hs_start_client via-client '    egress: deny
+    via: headscale:gw-a' || return 1
+  local i
+  for i in $(seq 1 30); do
+    vm_exec via-client -- curl -fsS --max-time 30 http://172.20.1.2:18081/marker.txt 2>/dev/null \
+      | grep -q TARGET-A-MARKER && return 0
+    sleep 2
+  done
+  return 1
+}
+
+# --- H4: via fail-closed -----------------------------------------------------
+s_H4() {
+  "$BIN" stop gw-a >/dev/null 2>&1 || return 1
+  local i
+  for i in $(seq 1 20); do
+    if ! vm_exec via-client -- curl -fsS --max-time 30 http://172.20.1.2:18081/marker.txt >/dev/null 2>&1; then
+      break
+    fi
+    sleep 2
+  done
+  vm_exec via-client -- curl -fsS --max-time 30 http://172.20.1.2:18081/marker.txt >/dev/null 2>&1 \
+    && { echo "H4: curl succeeded with gateway down" >&2; return 1; }
+  for i in $(seq 1 20); do
+    "$BIN" ls 2>/dev/null | grep "^via-client" | grep -q "gw-a:down" && return 0
+    sleep 2
+  done
+  return 1
+}
+
+# --- H5: egress_routes, two gateways -----------------------------------------
+s_H5() {
+  hs_start_gateway gw-b 172.20.2.0/24 172.20.2.2 || return 1
+  hs_start_client routes-client '    egress: deny
+    egress_routes:
+      - { match: 172.20.1.2:18081, via: headscale:gw-a }
+      - { match: 172.20.2.2:18082, via: headscale:gw-b }' || return 1
+  local i
+  for i in $(seq 1 30); do
+    vm_exec routes-client -- curl -fsS --max-time 30 http://172.20.1.2:18081/marker.txt 2>/dev/null \
+      | grep -q TARGET-A-MARKER && break
+    sleep 2
+  done
+  vm_exec routes-client -- curl -fsS --max-time 30 http://172.20.1.2:18081/marker.txt 2>/dev/null \
+    | grep -q TARGET-A-MARKER || { echo "H5: route A (gw-a) never reached marker" >&2; return 1; }
+  for i in $(seq 1 30); do
+    vm_exec routes-client -- curl -fsS --max-time 30 http://172.20.2.2:18082/marker.txt 2>/dev/null \
+      | grep -q TARGET-B-MARKER && break
+    sleep 2
+  done
+  vm_exec routes-client -- curl -fsS --max-time 30 http://172.20.2.2:18082/marker.txt 2>/dev/null \
+    | grep -q TARGET-B-MARKER || { echo "H5: route B (gw-b) never reached marker" >&2; return 1; }
+  "$BIN" stop gw-a >/dev/null 2>&1 || return 1
+  for i in $(seq 1 15); do
+    if ! vm_exec routes-client -- curl -fsS --max-time 30 http://172.20.1.2:18081/marker.txt >/dev/null 2>&1; then
+      break
+    fi
+    sleep 2
+  done
+  vm_exec routes-client -- curl -fsS --max-time 30 http://172.20.1.2:18081/marker.txt >/dev/null 2>&1 \
+    && { echo "H5: route A still worked with gw-a down" >&2; return 1; }
+  vm_exec routes-client -- curl -fsS --max-time 30 http://172.20.2.2:18082/marker.txt 2>/dev/null \
+    | grep -q TARGET-B-MARKER || { echo "H5: route B broke when gw-a stopped" >&2; return 1; }
+  hs_start_gateway gw-a 172.20.1.0/24 172.20.1.2 || return 1
+  return 0
+}
+
+# --- H6: deny wins over route -------------------------------------------------
+s_H6() {
+  hs_start_client deny-client '    egress: deny
+    egress_deny: [172.20.1.2:18081]
+    egress_routes:
+      - { match: 172.20.1.2:18081, via: headscale:gw-a }' || return 1
+  vm_exec deny-client -- curl -fsS --max-time 30 http://172.20.1.2:18081/marker.txt >/dev/null 2>&1 \
+    && { echo "H6: denied destination reachable via route" >&2; return 1; }
+  return 0
+}
+
+# --- H7: catch-all via ---------------------------------------------------------
+s_H7() {
+  hs_start_client catch-client '    egress: deny
+    via: headscale:gw-a' || return 1
+  local i
+  for i in $(seq 1 30); do
+    vm_exec catch-client -- curl -fsS --max-time 30 http://172.20.1.2:18081/marker.txt 2>/dev/null \
+      | grep -q TARGET-A-MARKER && return 0
+    sleep 2
+  done
+  return 1
+}
+
+# --- H8: ls GW column + health file --------------------------------------------
+s_H8() {
+  # Fresh client: a broker whose tsnet node predates a gateway
+  # restart can hold a stale netmap (old gateway IP); that reuse
+  # case is H9's job, not H8's.
+  hs_start_client h8-client '    egress: deny
+    via: headscale:gw-a' || return 1
+  local i
+  for i in $(seq 1 20); do
+    vm_exec h8-client -- curl -fsS --max-time 30 http://172.20.1.2:18081/marker.txt 2>/dev/null \
+      | grep -q TARGET-A-MARKER && break
+    sleep 2
+  done
+  vm_exec h8-client -- curl -fsS --max-time 30 http://172.20.1.2:18081/marker.txt 2>/dev/null \
+    | grep -q TARGET-A-MARKER || {
+      echo "H8: h8-client curl failed; egress log:" >&2
+      "$BIN" egress log h8-client -n 12 >&2 2>/dev/null || true
+      return 1; }
+  for i in $(seq 1 15); do
+    "$BIN" ls 2>/dev/null | grep "^h8-client" | grep -q "gw-a:ok" && break
+    sleep 2
+  done
+  if ! "$BIN" ls 2>/dev/null | grep "^h8-client" | grep -q "gw-a:ok"; then
+    echo "H8: ls does not show gw-a:ok" >&2
+    "$BIN" ls 2>&1 | grep "^h8-client" >&2 || true
+    return 1
+  fi
+  if ! python3 -c "
+import json, sys
+h = json.load(open('$XDG_STATE_HOME/microvm/h8-client/egress/gw-health.json'))
+sys.exit(0 if h.get('gw-a', {}).get('ok') is True else 1)"; then
+    echo "H8: health file missing or gw-a not ok" >&2
+    cat "$XDG_STATE_HOME/microvm/h8-client/egress/gw-health.json" >&2 2>/dev/null || echo "(no health file)" >&2
+    return 1
+  fi
+  return 0
+}
+
 hs_start || exit 1
+start_targets || exit 1
 
 run_scenario H1 "gateway boots, gateway-proxy listens" s_H1
 run_scenario H2 "tailscale join + QGA VPN status" s_H2
+run_scenario H3 "via reaches target" s_H3
+run_scenario H4 "via fail-closed" s_H4
+# H4 leaves gw-a stopped: restart it for the remaining scenarios.
+hs_start_gateway gw-a 172.20.1.0/24 172.20.1.2 || { echo "FAIL: gw-a restart after H4"; exit 1; }
+run_scenario H5 "egress_routes, two gateways" s_H5
+run_scenario H6 "deny wins over route" s_H6
+run_scenario H7 "catch-all via" s_H7
+run_scenario H8 "ls GW column + health file" s_H8
 
 finish
