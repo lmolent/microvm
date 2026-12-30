@@ -116,7 +116,7 @@ func TestValidateEgressErrors(t *testing.T) {
 		content string
 	}{
 		{"bad mode", "vms:\n  x:\n    egress: strict\n"},
-		{"open with secrets", "vms:\n  x:\n    egress_secrets:\n      K: [api.openai.com]\n"},
+		{"open with secrets", "vms:\n  x:\n    egress: open\n    egress_secrets:\n      K: [api.openai.com]\n"},
 		{"vpn with balanced", "vms:\n  x:\n    vpn: wg\n    egress: balanced\n"},
 		{"udp allow without udp", "vms:\n  x:\n    egress: deny\n    egress_udp_allow: [ntp.example.com:123]\n"},
 		{"secret without hosts", "vms:\n  x:\n    egress: deny\n    egress_allow: [api.openai.com]\n    egress_secrets:\n      K:\n        prefix: sk-\n"},
