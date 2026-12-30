@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -89,6 +90,11 @@ func newGWCmd() *cobra.Command {
 				if st := vm.LoadState(args[0]); st == nil || !st.Running() {
 					if _, serr := e.Start(args[0], vm.StartOptions{}); serr != nil {
 						return serr
+					}
+					// Start returns at QMP-ready, before sshd banners;
+					// runSession's 5s ConnectTimeout would race init.
+					if !waitGuestReady(args[0], 25*time.Second) {
+						return guestNotReadyErr(args[0])
 					}
 				}
 				fmt.Fprintf(os.Stderr, "gateway %s is up — running the generated connect script (answer PIN/OTP when prompted)\n", args[0])
