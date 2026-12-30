@@ -76,6 +76,7 @@ type Broker struct {
 	upstreamTLS  *tls.Config // test hook; nil = system roots
 	upstreamPort int         // test hook; 0 = 443
 	viaOpts      BrokerOpts
+	oauth        *OAuthStore
 	viaDialers   map[string]*TsnetClient
 	viaMu        sync.Mutex
 	conn         net.Conn
@@ -97,6 +98,7 @@ type BrokerOpts struct {
 	ViaAuthKey    string
 	ViaControlURL string
 	ViaStateDir   string
+	OAuth         []OAuthBinding
 }
 
 // RunBroker serves one QEMU stream connection until it closes.

@@ -1061,10 +1061,45 @@ func startEgressBroker(w *startWork) error {
 			return err
 		}
 	}
+	// OAuth bindings: resolve refresh tokens host-side, mint
+	// placeholders (same placeholders.json as egress_secrets).
+	var oauthBindings []egress.OAuthBinding
+	if len(w.vm.OAuth) > 0 {
+		var scopes []secrets.Scope
+		if w.vm.Name != "" {
+			scopes = append(scopes, secrets.Scope{Kind: "vm", Name: w.vm.Name})
+		}
+		if w.vm.Group != "" {
+			scopes = append(scopes, secrets.Scope{Kind: "group", Name: w.vm.Group})
+		}
+		scopes = append(scopes, secrets.Scope{})
+		for name, spec := range w.vm.OAuth {
+			refresh, _, found := secrets.Lookup(spec.RefreshSecret, scopes)
+			if !found {
+				refresh, found = os.LookupEnv(spec.RefreshSecret)
+			}
+			if !found {
+				return fmt.Errorf("VM %q: oauth %s has no refresh token (secret %s)", w.name, name, spec.RefreshSecret)
+			}
+			ph, err := egress.GeneratePlaceholder("")
+			if err != nil {
+				return err
+			}
+			placeholders[name] = ph
+			oauthBindings = append(oauthBindings, egress.OAuthBinding{
+				Name: name, TokenURL: spec.TokenURL, ClientID: spec.ClientID,
+				RefreshToken: refresh, APIHosts: spec.APIHosts, Placeholder: ph,
+			})
+		}
+		// Placeholders file may need (re)writing with OAuth entries.
+		if data, err := json.Marshal(placeholders); err == nil {
+			_ = os.WriteFile(filepath.Join(dir, "placeholders.json"), data, 0o600)
+		}
+	}
 	// Ephemeral MITM CA: public cert staged into the guest via hostfiles
 	// (init merges it into the CA bundle); key goes only over the pipe.
 	var ca *egress.VMCA
-	if len(bindings) > 0 {
+	if len(bindings) > 0 || len(oauthBindings) > 0 {
 		ca, err = egress.NewVMCA()
 		if err != nil {
 			return fmt.Errorf("VM %q: generate egress CA: %w", w.name, err)
@@ -1072,6 +1107,12 @@ func startEgressBroker(w *startWork) error {
 		if err := stageEgressCA(w, ca); err != nil {
 			return err
 		}
+	}
+	// OAuth bindings pipe (fd 7); always created so fd numbering
+	// stays stable for the broker.
+	oauthR, oauthW, err := os.Pipe()
+	if err != nil {
+		return fmt.Errorf("VM %q: oauth pipe: %w", w.name, err)
 	}
 	secretR, secretW, err := os.Pipe()
 	if err != nil {
@@ -1083,18 +1124,18 @@ func startEgressBroker(w *startWork) error {
 		secretW.Close()
 		return fmt.Errorf("VM %q: egress CA pipe: %w", w.name, err)
 	}
-	// tsnet via config (fd 6): only when the VM routes via a gateway.
-	var viaR, viaW *os.File
+	// tsnet via config (fd 6): always created (empty when the VM
+	// does not route via a gateway) so fd numbering stays stable.
+	viaR, viaW, err := os.Pipe()
+	if err != nil {
+		secretR.Close()
+		secretW.Close()
+		caR.Close()
+		caW.Close()
+		return fmt.Errorf("VM %q: egress via pipe: %w", w.name, err)
+	}
 	var viaCfg *viaPipeConfig
 	if needsVia(w.vm) {
-		viaR, viaW, err = os.Pipe()
-		if err != nil {
-			secretR.Close()
-			secretW.Close()
-			caR.Close()
-			caW.Close()
-			return fmt.Errorf("VM %q: egress via pipe: %w", w.name, err)
-		}
 		authKey, ok := resolveViaAuthKey(w.vm)
 		if !ok {
 			viaR.Close()
@@ -1138,7 +1179,7 @@ func startEgressBroker(w *startWork) error {
 	}
 	exe, _ := os.Executable()
 	cmd := exec.Command(exe, "egress-broker", dir)
-	cmd.ExtraFiles = append([]*os.File{lf, secretR, caR}, viaFiles(viaR)...)
+	cmd.ExtraFiles = []*os.File{lf, secretR, caR, viaR, oauthR}
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
@@ -1175,6 +1216,7 @@ func startEgressBroker(w *startWork) error {
 		defer secretW.Close()
 		defer caW.Close()
 		defer closeVia(nil, viaW)
+		defer oauthW.Close()
 		_ = egress.WriteSecretPipe(secretW, bindings)
 		if ca != nil {
 			_ = ca.WriteCAPipe(caW)
@@ -1182,6 +1224,10 @@ func startEgressBroker(w *startWork) error {
 		if viaCfg != nil {
 			data, _ := json.Marshal(viaCfg)
 			_, _ = viaW.Write(append(data, '\n'))
+		}
+		if len(oauthBindings) > 0 {
+			data, _ := json.Marshal(oauthBindings)
+			_, _ = oauthW.Write(append(data, '\n'))
 		}
 	}()
 	secretR.Close()

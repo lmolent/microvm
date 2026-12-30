@@ -542,6 +542,7 @@ func (l *Loaded) Merge(name string) (*VM, error) {
 	}
 	vm.Gateway = spec.Gateway
 	vm.CaCerts = spec.CaCerts
+	vm.OAuth = spec.OAuth
 	vm.EgressRoutes = spec.EgressRoutes
 	if spec.Via != nil {
 		vm.Via = *spec.Via
@@ -764,6 +765,14 @@ func mergeSpec(dst *Spec, src Spec) {
 	}
 	if len(src.CaCerts) > 0 {
 		dst.CaCerts = append(dst.CaCerts, src.CaCerts...)
+	}
+	if len(src.OAuth) > 0 {
+		if dst.OAuth == nil {
+			dst.OAuth = map[string]OAuthSpec{}
+		}
+		for k, v := range src.OAuth {
+			dst.OAuth[k] = v
+		}
 	}
 	if src.Via != nil {
 		dst.Via = src.Via

@@ -72,6 +72,16 @@ func newEgressBrokerCmd() *cobra.Command {
 					}
 				}
 			}
+			if f7 := os.NewFile(7, "egress-oauth"); f7 != nil {
+				defer f7.Close()
+				data, err := io.ReadAll(f7)
+				if err == nil && len(bytes.TrimSpace(data)) > 0 {
+					var bindings []egress.OAuthBinding
+					if err := json.Unmarshal(data, &bindings); err == nil {
+						opts.OAuth = bindings
+					}
+				}
+			}
 			conn, err := ln.Accept()
 			if err != nil {
 				return fmt.Errorf("egress-broker: accept: %w", err)

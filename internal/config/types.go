@@ -102,6 +102,7 @@ type Spec struct {
 	IdleTimeout    *string                 `yaml:"idle_timeout"`     // e.g. "15m": power off after this long with no SSH session
 	Gateway        *GatewaySpec            `yaml:"gateway"`          // customer VPN gateway VM declaration
 	CaCerts        []string                `yaml:"ca_certs"`         // host PEM files trusted upstream + delivered to guest
+	OAuth          map[string]OAuthSpec    `yaml:"oauth"`            // host-side OAuth refresh bindings (refresh token stays host-side)
 	Via            *string                 `yaml:"via"`              // headscale:<client> — route via a gateway VM
 	EgressRoutes   []EgressRoute           `yaml:"egress_routes"`    // per-domain/CIDR routing via gateways
 	Ephemeral      *bool                   `yaml:"ephemeral"`        // true = run on a snapshot of the base image; disk changes are discarded on stop
@@ -720,6 +721,7 @@ type VM struct {
 	IdleTimeout    string // e.g. "15m" ("" = never idle-poweroff)
 	Gateway        *GatewaySpec
 	CaCerts        []string
+	OAuth          map[string]OAuthSpec
 	Via            string
 	EgressRoutes   []EgressRoute
 	Source         string // human provenance of the merged fields

@@ -2,6 +2,7 @@ package egress
 
 import (
 	"bufio"
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"io"
@@ -9,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -71,6 +73,24 @@ func (b *Broker) handleMITM(guest net.Conn, host string) {
 		if !SubstituteHeaders(req, host, bindings) {
 			b.audit.Log("secret_leak_blocked", "tcp", host, 443, "", "placeholder for another host")
 			return
+		}
+		if b.oauth != nil {
+			for _, ob := range b.oauth.BindingsForHost(host) {
+				tok, err := b.oauth.AccessToken(context.Background(), ob.Name)
+				if err != nil {
+					b.audit.Log("deny", "tcp", host, 443, "", "oauth refresh: "+err.Error())
+					return
+				}
+				for k, vals := range req.Header {
+					for i, v := range vals {
+						if strings.Contains(v, ob.Placeholder) {
+							vals[i] = strings.ReplaceAll(v, ob.Placeholder, tok)
+							req.Header[k] = vals
+						}
+					}
+				}
+				b.audit.Log("secret_injected", "tcp", host, 443, "", "oauth "+ob.Name)
+			}
 		}
 		upstreamCfg := &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}
 		if b.upstreamTLS != nil {
