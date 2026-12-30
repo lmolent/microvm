@@ -82,6 +82,9 @@ case "$_mode" in
   openconnect)
     echo "[net] openconnect ready (manual connect: sudo openconnect --protocol=fortinet <server>)"
     ;;
+  ocserv)
+    echo "[net] ocserv ready (server; set up manually, see e2e-gateway.sh)"
+    ;;
   *)
     ;;
 esac

@@ -397,10 +397,10 @@ func (f *File) collectWarnings() {
 		if vm.VPN != nil {
 			for _, v := range *vm.VPN {
 				switch v {
-				case "none", "wg", "tailscale", "openconnect":
+				case "none", "wg", "tailscale", "openconnect", "ocserv":
 				default:
 					f.Warnings = append(f.Warnings,
-						fmt.Sprintf("VM %q: unknown vpn %q (none|wg|tailscale|openconnect)", name, v))
+						fmt.Sprintf("VM %q: unknown vpn %q (none|wg|tailscale|openconnect|ocserv)", name, v))
 				}
 			}
 		}
@@ -445,7 +445,7 @@ func (f *File) collectWarnings() {
 	if f.Defaults.VPN != nil {
 		for _, v := range *f.Defaults.VPN {
 			switch v {
-			case "none", "wg", "tailscale", "openconnect":
+			case "none", "wg", "tailscale", "openconnect", "ocserv":
 			default:
 				f.Warnings = append(f.Warnings, fmt.Sprintf("defaults: unknown vpn %q", v))
 			}

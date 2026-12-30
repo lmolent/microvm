@@ -6,7 +6,7 @@ import (
 )
 
 func TestBuiltinVPNRecipe(t *testing.T) {
-	for _, kind := range []string{"wg", "tailscale", "openconnect"} {
+	for _, kind := range []string{"wg", "tailscale", "openconnect", "ocserv"} {
 		spec, ok := BuiltinVPNRecipe(kind)
 		if !ok {
 			t.Fatalf("BuiltinVPNRecipe(%q): not found", kind)
@@ -76,7 +76,7 @@ func TestBuildScriptQuotesInterpolatedValues(t *testing.T) {
 
 func TestVPNRecipeNames(t *testing.T) {
 	// StackVPN names artifacts vpn-<kind>-<hash12>.qcow2 under the templates dir.
-	for _, kind := range []string{"wg", "tailscale", "openconnect"} {
+	for _, kind := range []string{"wg", "tailscale", "openconnect", "ocserv"} {
 		p := CachePath("vpn-"+kind, "0123456789abcdef")
 		if len(p) == 0 {
 			t.Fatalf("CachePath for vpn-%s empty", kind)

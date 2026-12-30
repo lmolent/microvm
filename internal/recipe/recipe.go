@@ -104,6 +104,8 @@ func BuiltinVPNRecipe(kind string) (Spec, bool) {
 		}, true
 	case "openconnect":
 		return Spec{Packages: []string{"openconnect", "vpnc-scripts", "ca-certificates"}}, true
+	case "ocserv":
+		return Spec{Packages: []string{"ocserv", "gnutls-bin", "python3", "ca-certificates"}}, true
 	}
 	return Spec{}, false
 }
@@ -118,7 +120,7 @@ func StackVPN(kind, parentQcow2, parentHash, kernelPath string, logf func(string
 	}
 	spec, ok := BuiltinVPNRecipe(kind)
 	if !ok {
-		return "", "", fmt.Errorf("unknown vpn %q (none|wg|tailscale|openconnect)", kind)
+		return "", "", fmt.Errorf("unknown vpn %q (none|wg|tailscale|openconnect|ocserv)", kind)
 	}
 	name := "vpn-" + kind
 	h := Hash(spec, parentHash)
