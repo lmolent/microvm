@@ -40,7 +40,9 @@ case "$_mode" in
       exit 0
     fi
     mkdir -p /var/lib/tailscale /var/run
-    tailscaled --state=/var/lib/tailscale/tailscaled.state >/dev/console 2>&1 &
+    # --no-logs-no-support: no telemetry upload to log.tailscale.com;
+    # local diagnostics still go to the serial console.
+    tailscaled --no-logs-no-support --state=/var/lib/tailscale/tailscaled.state >/dev/console 2>&1 &
     busybox sleep 2
     HOST=$(busybox cat /proc/cmdline 2>/dev/null | busybox tr ' ' '\n' | busybox sed -n 's/^microvm\.name=//p' | head -1)
     [ -n "$HOST" ] || HOST=$(busybox cat /proc/sys/kernel/hostname 2>/dev/null || echo microvm)

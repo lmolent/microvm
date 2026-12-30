@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"time"
 
 	"tailscale.com/tsnet"
@@ -26,8 +27,16 @@ type TsnetClient struct {
 	gw string
 }
 
+// disableTsnetLogUpload sets the env knob tsnet's logtail enable path
+// reads (envknob.NoLogsNoSupport), so broker nodes never upload logs
+// to log.tailscale.com. Must be set before srv.Start().
+func disableTsnetLogUpload() {
+	_ = os.Setenv("TS_NO_LOGS_NO_SUPPORT", "true")
+}
+
 // NewTsnetClient starts a tsnet node for client (state in dir).
 func NewTsnetClient(client, controlURL, authKey, dir string) (*TsnetClient, error) {
+	disableTsnetLogUpload()
 	srv := &tsnet.Server{
 		Dir:        dir,
 		Hostname:   "microvm-egress-" + client,

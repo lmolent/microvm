@@ -511,12 +511,18 @@ In config, the same selection works declaratively:
 ```yaml
 vms:
   work:
-    vpn: wg
-    vpn_conf: ~/wg0.conf
+    vpn:
+      wg:
+        vpn_conf: ~/wg0.conf
   net:
-    vpn: tailscale
-    ts_authkey: tskey-auth-...
+    vpn:
+      tailscale:
+        login_server: https://headscale.example
 ```
+
+Tailscale nodes (guest `tailscaled` and the broker's `tsnet`) never upload
+logs to `log.tailscale.com` — the guest starts with
+`--no-logs-no-support` and the broker sets `TS_NO_LOGS_NO_SUPPORT`.
 
 You can still define your own `templates:` recipes (e.g.
 `from: vpn-openconnect` is not needed — `--vpn` already stacks the
