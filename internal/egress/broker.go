@@ -324,7 +324,13 @@ func (b *Broker) handleDHCP(p ipv4Packet, u udpPacket) {
 	addOpt(3, gatewayIP.To4())           // router
 	addOpt(6, dnsIP.To4())               // DNS
 	resp = append(resp, 255)
-	b.sendIP(gatewayIP, p.Src, protoUDP, buildUDP(gatewayIP, p.Src, 67, u.SrcPort, resp))
+	// DHCPDISCOVERs carry source address 0.0.0.0; answer the leased
+	// guest address instead, or the offer never reaches the client.
+	dst := p.Src
+	if dst.To4() != nil && dst.To4()[3] == 0 && dst.To4()[0] == 0 && dst.To4()[1] == 0 && dst.To4()[2] == 0 {
+		dst = guestIP
+	}
+	b.sendIP(gatewayIP, dst, protoUDP, buildUDP(gatewayIP, dst, 67, u.SrcPort, resp))
 }
 
 func (b *Broker) handleUDPEgress(p ipv4Packet, u udpPacket) {

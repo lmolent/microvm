@@ -116,6 +116,28 @@ func TestBrokerDHCPOffer(t *testing.T) {
 	}
 }
 
+func TestBrokerDHCPDiscoverFromZeroAddress(t *testing.T) {
+	_, guest := newTestBroker(t, nil, nil)
+	req := make([]byte, 240)
+	req[0] = 1
+	copy(req[4:8], []byte{0x22, 0x33, 0x44, 0x55})
+	copy(req[28:34], testGuestMAC[:])
+	binary.BigEndian.PutUint32(req[236:240], 0x63825363)
+	req = append(req, 53, 1, 1, 255)
+	zero := net.ParseIP("0.0.0.0").To4()
+	writeFrame(t, guest, buildEthernet([6]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff}, testGuestMAC, etherTypeIPv4,
+		buildIPv4(zero, net.ParseIP("255.255.255.255").To4(), protoUDP, 1,
+			buildUDP(zero, net.ParseIP("255.255.255.255").To4(), 68, 67, req))))
+	f := readFrame(t, guest)
+	p, err := parseIPv4(f.Payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !p.Dst.Equal(guestIP) {
+		t.Fatalf("DHCP reply dst = %v, want guest %v (not 0.0.0.0)", p.Dst, guestIP)
+	}
+}
+
 func TestBrokerDNSOverUDP(t *testing.T) {
 	_, guest := newTestBroker(t, []string{"api.example.com"}, nil)
 	data := buildDNSQuery(t, "evil.example.org.", 1)
