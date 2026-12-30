@@ -43,7 +43,7 @@ trap cleanup EXIT
 [ -e /dev/kvm ] || { echo "FAIL: /dev/kvm missing"; exit 1; }
 command -v headscale >/dev/null || { echo "FAIL: headscale not on PATH"; exit 1; }
 
-(cd "$SCRIPT_DIR/.." && go build -o ./microvm ./cmd/microvm) || { echo "FAIL: go build"; exit 1; }
+(cd "$SCRIPT_DIR/.." && go build -o ./microvm ./cmd/microvm && go build -o ./gateway-proxy ./cmd/gateway-proxy) || { echo "FAIL: go build"; exit 1; }
 
 # --- isolated Headscale ------------------------------------------------------
 mkdir -p "$HS_DIR" "$WORK/work"

@@ -109,10 +109,6 @@ func (b *Broker) handleMITM(guest net.Conn, host string) {
 			b.audit.Log("deny", "tcp", host, 443, "", "upstream tls: "+err.Error())
 			return
 		}
-		if err != nil {
-			b.audit.Log("deny", "tcp", host, 443, "", "upstream dial: "+err.Error())
-			return
-		}
 		if err := req.Write(upstream); err != nil {
 			upstream.Close()
 			return

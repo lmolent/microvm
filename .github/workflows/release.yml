@@ -1,6 +1,7 @@
 # Release the microvm binary on a `v*` tag.
 #
-# Publishes microvm-linux-x86_64.tar.gz (a single `microvm` binary) and
+# Publishes microvm-linux-x86_64.tar.gz (the `microvm` binary plus
+# `gateway-proxy`, which gateway VMs require next to it) and
 # checksums.txt to the GitHub release. Kernel and base images are
 # published separately by artifacts.yml under k-*/i-* tags; the binary
 # downloads them by default from this repository's Releases.
@@ -31,8 +32,8 @@ jobs:
           set -eu
           TAG="${GITHUB_REF_NAME}"
           mkdir -p dist
-          cp microvm dist/
-          tar -czf "dist/microvm-linux-x86_64.tar.gz" -C dist microvm
+          cp microvm gateway-proxy dist/
+          tar -czf "dist/microvm-linux-x86_64.tar.gz" -C dist microvm gateway-proxy
           (cd dist && sha256sum microvm-linux-x86_64.tar.gz > checksums.txt)
           cat dist/checksums.txt
       - name: Publish release

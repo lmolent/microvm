@@ -40,9 +40,11 @@ type TsnetClient struct {
 
 // gatewayAddrFor returns the address to dial for port: the resolved
 // Tailscale IP when available, else the node's tailnet hostname.
-func (c *TsnetClient) gatewayAddrFor(port int) string {
+// Resolution uses the caller's ctx so the dial/health timeouts bound
+// the netmap lookup too.
+func (c *TsnetClient) gatewayAddrFor(ctx context.Context, port int) string {
 	if c.resolve != nil {
-		if ip, err := c.resolve(context.Background()); err == nil && ip != "" {
+		if ip, err := c.resolve(ctx); err == nil && ip != "" {
 			return net.JoinHostPort(ip, strconv.Itoa(port))
 		}
 	}
@@ -142,7 +144,7 @@ func peerOnlineRank(p *ipnstate.PeerStatus) int {
 // DialSOCKS5 connects through the gateway's SOCKS5 proxy (remote DNS,
 // ATYP=0x03 for hostnames) to target ("host:port").
 func (c *TsnetClient) DialSOCKS5(ctx context.Context, target string) (net.Conn, error) {
-	addr := c.gatewayAddrFor(1080)
+	addr := c.gatewayAddrFor(ctx, 1080)
 	conn, err := c.dial(ctx, "tcp", addr)
 	if err != nil {
 		return nil, fmt.Errorf("dial gateway %s: %w", addr, err)

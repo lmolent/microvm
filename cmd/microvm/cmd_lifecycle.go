@@ -453,12 +453,12 @@ func runList(jsonFlag bool, outFmt string, all bool) error {
 	type row struct {
 		name, status, port, workspace, src, gw string
 		running                                bool
-		pid                                int
-		template                           string
-		cpus                               int
-		mem, maxMem                        int64
-		vpn                                []string
-		init                               string
+		pid                                    int
+		template                               string
+		cpus                                   int
+		mem, maxMem                            int64
+		vpn                                    []string
+		init                                   string
 	}
 	var rows []row
 	failed := 0

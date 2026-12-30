@@ -276,11 +276,11 @@ func validateEgress(name string, s *Spec) error {
 	if len(s.EgressRoutes) > 0 && mode == "open" {
 		return fmt.Errorf("VM %q: egress_routes: requires egress: balanced, deny or learn (no broker runs with egress: open)", name)
 	}
-	if s.Via != nil && *s.Via != "" && !strings.HasPrefix(*s.Via, "headscale:") {
+	if s.Via != nil && *s.Via != "" && (!strings.HasPrefix(*s.Via, "headscale:") || strings.TrimPrefix(*s.Via, "headscale:") == "") {
 		return fmt.Errorf("VM %q: via %q: only headscale:<gateway VM name> is supported", name, *s.Via)
 	}
 	for _, r := range s.EgressRoutes {
-		if !strings.HasPrefix(r.Via, "headscale:") {
+		if !strings.HasPrefix(r.Via, "headscale:") || strings.TrimPrefix(r.Via, "headscale:") == "" {
 			return fmt.Errorf("VM %q: egress_routes via %q: only headscale:<gateway VM name> is supported", name, r.Via)
 		}
 		if _, err := parseEgressRule(r.Match); err != nil {

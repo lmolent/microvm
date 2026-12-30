@@ -126,6 +126,8 @@ func TestValidateEgressErrors(t *testing.T) {
 		{"bad on_mismatch", "vms:\n  x:\n    egress: deny\n    egress_allow: [api.openai.com]\n    egress_secrets:\n      K:\n        hosts: [api.openai.com]\n        on_mismatch: log\n"},
 		{"via with open egress", "vms:\n  x:\n    egress: open\n    via: headscale:gw-att\n"},
 		{"via bad scheme", "vms:\n  x:\n    egress: balanced\n    via: vpn:att\n"},
+		{"via empty gateway", "vms:\n  x:\n    egress: balanced\n    via: \"headscale:\"\n"},
+		{"egress_routes empty gateway", "vms:\n  x:\n    egress: balanced\n    egress_routes:\n      - { match: corp.example.com, via: \"headscale:\" }\n"},
 		{"egress_routes with open egress", "vms:\n  x:\n    egress: open\n    egress_routes:\n      - { match: corp.example.com, via: headscale:gw-att }\n"},
 		{"egress_routes bad scheme", "vms:\n  x:\n    egress: balanced\n    egress_routes:\n      - { match: corp.example.com, via: wg:att }\n"},
 		{"egress_routes bad match", "vms:\n  x:\n    egress: balanced\n    egress_routes:\n      - { match: 'host:notaport', via: headscale:gw-att }\n"},

@@ -322,9 +322,9 @@ func TestBrokerTCPViaGateway(t *testing.T) {
 			}
 			return nil
 		},
-		conns:   map[connKey]*guestConn{},
-		tcpSem:  make(chan struct{}, 512),
-		udpSem:  make(chan struct{}, 256),
+		conns:  map[connKey]*guestConn{},
+		tcpSem: make(chan struct{}, 512),
+		udpSem: make(chan struct{}, 256),
 		viaDialers: map[string]*TsnetClient{
 			"gw-test": newViaDialerForTest(proxyLn.Addr().String()),
 		},

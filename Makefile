@@ -40,11 +40,13 @@ build: gateway-proxy
 gateway-proxy:
 	CGO_ENABLED=0 $(GO) build -trimpath -buildvcs=false -ldflags "-s -w" -o gateway-proxy ./cmd/gateway-proxy
 
-## install: build + install do ~/.local/bin
+## install: build + install do ~/.local/bin (gateway-proxy too: gateway
+## VMs stage it from next to the microvm binary at start)
 install: build
 	@mkdir -p $(HOME)/.local/bin
 	install -m 755 $(BINARY) $(HOME)/.local/bin/$(BINARY)
-	@echo "installed $(HOME)/.local/bin/$(BINARY)"
+	install -m 755 gateway-proxy $(HOME)/.local/bin/gateway-proxy
+	@echo "installed $(HOME)/.local/bin/$(BINARY) and gateway-proxy"
 
 ## kernel: zbuilduje guest kernel do cache (VERSION=latest|6.12.60|... FRAGMENT=extra.cfg)
 kernel:
@@ -73,6 +75,6 @@ vet:
 	$(GO) vet ./...
 	$(GO) test ./...
 
-## clean: zmaze binárku
+## clean: zmaze binárky
 clean:
-	rm -f $(BINARY)
+	rm -f $(BINARY) gateway-proxy

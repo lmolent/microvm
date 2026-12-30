@@ -93,13 +93,11 @@ func CanonicalIP(iface qemu.Interface) string {
 // DeriveVPN derives one VPNStatus per expected kind (ocserv and unknown
 // kinds are skipped) and a fresh baseline covering every interface
 // seen with an IP. It is pure: the caller checks prev.StartedAt
-// against State.StartedAt (passing a zero Baseline on mismatch) and
+// against startedAt (passing a zero Baseline on mismatch) and
 // persists the returned baseline with SaveBaseline. The returned
-// baseline preserves prev.StartedAt, so the caller must set
-// next.StartedAt = st.StartedAt before SaveBaseline when it discarded
-// a mismatched prev (otherwise the saved baseline belongs to no boot
-// and the next run discards it again).
-func DeriveVPN(expects StatusExpectations, ifaces []qemu.Interface, routes []qemu.Route, prev Baseline, now time.Time) ([]VPNStatus, Baseline) {
+// baseline is stamped with startedAt, so it always belongs to the
+// boot the caller is reporting on.
+func DeriveVPN(expects StatusExpectations, ifaces []qemu.Interface, routes []qemu.Route, prev Baseline, startedAt, now time.Time) ([]VPNStatus, Baseline) {
 	byName := make(map[string]qemu.Interface, len(ifaces))
 	var unique []qemu.Interface
 	for _, iface := range ifaces {
@@ -139,7 +137,7 @@ func DeriveVPN(expects StatusExpectations, ifaces []qemu.Interface, routes []qem
 		statuses = append(statuses, st)
 	}
 
-	next := Baseline{StartedAt: prev.StartedAt, Ifaces: make(map[string]BaselineEntry, len(unique))}
+	next := Baseline{StartedAt: startedAt, Ifaces: make(map[string]BaselineEntry, len(unique))}
 	for _, iface := range unique {
 		ip := CanonicalIP(iface)
 		if ip == "" {

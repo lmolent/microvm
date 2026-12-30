@@ -1,6 +1,9 @@
 package egress
 
-import "testing"
+import (
+	"context"
+	"testing"
+)
 
 func TestGatewayNameIsFullVMName(t *testing.T) {
 	// via: headscale:<vm-name> names the gateway VM in full; the
@@ -14,7 +17,7 @@ func TestGatewayNameIsFullVMName(t *testing.T) {
 	// A TsnetClient built for a full gateway name dials by its
 	// tailnet hostname (microvm-<name>) when no IP is resolved yet.
 	c := &TsnetClient{gateway: "gw-osk"}
-	if got := c.gatewayAddrFor(1080); got != "microvm-gw-osk:1080" {
+	if got := c.gatewayAddrFor(context.Background(), 1080); got != "microvm-gw-osk:1080" {
 		t.Fatalf("gatewayAddrFor(1080) = %q, want microvm-gw-osk:1080", got)
 	}
 }

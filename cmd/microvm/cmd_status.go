@@ -1,7 +1,9 @@
 package main
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"time"
@@ -102,6 +104,10 @@ func runStatusRunning(name string, st *vm.State, format string) error {
 	}
 	client, err := dialQGA(st.QGAPath, 3*time.Second)
 	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			// Socket gone: QEMU exited between LoadState and dial.
+			return fmt.Errorf("guest agent socket %s is gone: the VM may have stopped: %w", st.QGAPath, err)
+		}
 		return fmt.Errorf("guest agent did not respond: rebuild the guest image (make image): %w", err)
 	}
 	defer client.Close()
@@ -144,10 +150,7 @@ func runStatusRunning(name string, st *vm.State, format string) error {
 	if !prev.StartedAt.Equal(st.StartedAt) {
 		prev = vm.Baseline{} // counters belong to a previous boot
 	}
-	statuses, next := vm.DeriveVPN(expects, ifaces, routes, prev, time.Now())
-	// DeriveVPN preserves prev.StartedAt, which is zero after the
-	// discard above; the saved baseline always belongs to this boot.
-	next.StartedAt = st.StartedAt
+	statuses, next := vm.DeriveVPN(expects, ifaces, routes, prev, st.StartedAt, time.Now())
 	vm.SaveBaseline(name, next)
 
 	report := statusReport{
