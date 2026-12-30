@@ -20,7 +20,6 @@ import (
 	"microvm/internal/paths"
 	"microvm/internal/qemu"
 	"microvm/internal/secrets"
-	"microvm/internal/sshcfg"
 	"microvm/internal/vm"
 )
 
@@ -94,7 +93,7 @@ func runStart(name string, timeFlag bool) error {
 	if err != nil {
 		return err
 	}
-	_, _ = sshcfg.Generate(e.Loaded) // refresh ssh_config with the assigned port
+	refreshSSHConfig(e) // refresh ssh_config with the assigned port
 	fmt.Printf(`started VM %q  (pid %d, init=%s, kernel mem mode=%s)
   ssh:      microvm ssh %s            (or: ssh -p %d guest@127.0.0.1)
   console:  microvm shell %s            (detach: Ctrl-])
@@ -140,7 +139,7 @@ func runStop(args []string) error {
 		}
 		fmt.Printf("VM %q stopped\n", name)
 	}
-	_, _ = sshcfg.Generate(e.Loaded) // drop the now-stale port from ssh_config
+	refreshSSHConfig(e) // drop the now-stale port from ssh_config
 	if failed > 0 {
 		return fmt.Errorf("stop: %d of %d VM(s) failed", failed, len(args))
 	}
@@ -266,6 +265,7 @@ func runRm(pos []string, all, force, dryRun bool) error {
 		disableAutostart(name)
 		fmt.Printf("VM %q removed\n", name)
 	}
+	refreshSSHConfig(e)
 	if failed > 0 {
 		return fmt.Errorf("rm: %d of %d VM(s) failed", failed, len(names))
 	}

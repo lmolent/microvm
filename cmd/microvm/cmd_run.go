@@ -411,6 +411,7 @@ func runRun(args []string, rf *runFlags, flagSet map[string]bool) error {
 			return err
 		}
 		startedByUs = true
+		refreshSSHConfig(e)
 		if !exists {
 			e.Logf("created sandbox %q (workspace %s)", vmName, ws)
 		}
@@ -442,6 +443,7 @@ func runRun(args []string, rf *runFlags, flagSet map[string]bool) error {
 			} else {
 				fmt.Printf("VM %q stopped\n", vmName)
 			}
+			refreshSSHConfig(e)
 		}()
 	}
 	if exists && len(flagSet) > 0 {
@@ -533,6 +535,7 @@ func runRun(args []string, rf *runFlags, flagSet map[string]bool) error {
 			fmt.Printf("VM %q stopped\n", vmName)
 		}
 	}
+	refreshSSHConfig(e)
 	if aerr != nil {
 		return aerr
 	}

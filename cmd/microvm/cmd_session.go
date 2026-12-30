@@ -61,6 +61,7 @@ func runShell(pos []string, timeFlag bool) error {
 	if err != nil {
 		return err
 	}
+	refreshSSHConfig(e)
 	fmt.Fprintf(os.Stderr, "VM %q started (ssh: microvm ssh %s, port %d)\n", name, name, st.SSHPort)
 	return attachConsole(sock)
 }
@@ -948,6 +949,7 @@ func runAttach(name string, workdir string, envFlags, envFiles envList, shellFla
 			if _, serr := e.Start(name, vm.StartOptions{}); serr != nil {
 				return serr
 			}
+			refreshSSHConfig(e)
 			if !waitGuestReady(name, 25*time.Second) {
 				// Don't orphan a VM we just started.
 				_ = e.Stop(name)
@@ -1042,6 +1044,7 @@ func runExec(name string, cmdArgs []string, tty bool, workdir string, envFlags, 
 				fmt.Fprintf(os.Stderr, "microvm: start %s: %v\n", name, serr)
 				os.Exit(125)
 			}
+			refreshSSHConfig(e)
 			if !waitGuestReady(name, 25*time.Second) {
 				// Don't orphan a VM we just started.
 				_ = e.Stop(name)

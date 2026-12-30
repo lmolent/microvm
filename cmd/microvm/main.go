@@ -20,6 +20,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"microvm/internal/config"
+	"microvm/internal/sshcfg"
 	"microvm/internal/vm"
 )
 
@@ -309,6 +310,14 @@ func reportConfigWarnings(w io.Writer, loaded *config.Loaded) {
 			fmt.Fprintf(w, "warning [%s]: %s\n", f.Path, warn)
 		}
 	}
+}
+
+// refreshSSHConfig regenerates the generated ssh_config after a VM state
+// change (start/stop/rm) so assigned ports appear and stale ones drop
+// without a manual `microvm ssh install`. Best-effort: a generation
+// failure never fails the lifecycle operation that triggered it.
+func refreshSSHConfig(e *vm.Engine) {
+	_, _ = sshcfg.Generate(e.Loaded)
 }
 
 func newEngine() (*vm.Engine, error) {
