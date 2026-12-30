@@ -68,7 +68,7 @@ func qprop(v string) string {
 	if !strings.ContainsAny(v, ",='\\") {
 		return v
 	}
-	r := strings.NewReplacer("\\", "\\\\", ",", "\\,", "=", "\\=", "'", "\\'")
+	r := strings.NewReplacer("\\", "\\\\", ",", ",,", "=", "\\=", "'", "\\'")
 	return r.Replace(v)
 }
 
