@@ -20,6 +20,7 @@ type GatewaySpec struct {
 	Routes           []string `yaml:"routes"`            // CIDRs installed via ip r replace
 	ReconnectTimeout int      `yaml:"reconnect_timeout"` // seconds
 	ForceDPD         *bool    `yaml:"force_dpd"`
+	PasswordStdin    bool     `yaml:"password_stdin"` // read password from stdin (--passwd-on-stdin) instead of prompting
 }
 
 // Validate checks the gateway block shape.

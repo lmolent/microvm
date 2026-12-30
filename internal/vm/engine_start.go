@@ -1098,6 +1098,9 @@ func gatewayConnectScript(g *config.GatewaySpec) string {
 	var b strings.Builder
 	b.WriteString("#!/bin/sh\n# microvm gateway connect (generated from gateway: block)\n")
 	args := []string{"openconnect", "--syslog", "--no-deflate"}
+	if g.PasswordStdin {
+		args = append(args, "--passwd-on-stdin")
+	}
 	if g.Protocol != "" && g.Protocol != "wg" {
 		args = append(args, "--protocol="+g.Protocol)
 	}

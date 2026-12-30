@@ -39,6 +39,13 @@ func TestGatewayConnectScript(t *testing.T) {
 			t.Errorf("gatewayConnectScript missing %q:\n%s", want, got)
 		}
 	}
+	if strings.Contains(got, "--passwd-on-stdin") {
+		t.Errorf("interactive connect script must not use --passwd-on-stdin:\n%s", got)
+	}
+	g.PasswordStdin = true
+	if got := gatewayConnectScript(g); !strings.Contains(got, "--passwd-on-stdin") {
+		t.Errorf("password_stdin connect script missing --passwd-on-stdin:\n%s", got)
+	}
 }
 
 func TestSlirpCIDR(t *testing.T) {
