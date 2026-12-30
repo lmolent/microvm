@@ -537,6 +537,9 @@ func (l *Loaded) Merge(name string) (*VM, error) {
 	} else {
 		vm.GuestSudo = true
 	}
+	if spec.IdleTimeout != nil {
+		vm.IdleTimeout = *spec.IdleTimeout
+	}
 	vm.Apps = spec.Apps
 	for i := range vm.SSH.Keys {
 		p, err := ExpandPath(vm.SSH.Keys[i])
@@ -746,6 +749,9 @@ func mergeSpec(dst *Spec, src Spec) {
 	}
 	if src.GuestSudo != nil {
 		dst.GuestSudo = src.GuestSudo
+	}
+	if src.IdleTimeout != nil {
+		dst.IdleTimeout = src.IdleTimeout
 	}
 	if len(src.SSHAgentKeys) > 0 {
 		dst.SSHAgentKeys = append(dst.SSHAgentKeys, src.SSHAgentKeys...)

@@ -446,6 +446,11 @@ func (e *Engine) stageMounts(w *startWork) (err error) {
 		manifest = append(manifest, fmt.Sprintf("%s|%s|%04o|seed", staged, expandGuestPath(guestPath, vm.SSH.User), mode.Perm()))
 		return nil
 	}
+	if vm.IdleTimeout != "" {
+		if err := stage("/usr/local/sbin/microvm-idle-watchdog.sh", []byte(idleWatchdogScript), 0o755); err != nil {
+			return err
+		}
+	}
 	type dirMount struct{ host, to, mode string }
 	var dirMounts []dirMount
 	for _, m := range vm.Mounts {
@@ -749,6 +754,11 @@ func (e *Engine) buildCmdline(w *startWork) (string, error) {
 	// honors microvm.name=).
 	appendCmd += " microvm.name=" + name
 	appendCmd += " hostname=" + name
+	if w.vm.IdleTimeout != "" {
+		if d, err := time.ParseDuration(w.vm.IdleTimeout); err == nil {
+			appendCmd += fmt.Sprintf(" microvm.idle_timeout=%d", int64(d.Seconds()))
+		}
+	}
 	for _, mp := range mountParams {
 		// extra workspace: TAG,TARGET,rw|ro (init mounts the 9p share)
 		appendCmd += " microvm.mount=" + mp
@@ -950,6 +960,24 @@ func (e *Engine) launchAndWaitQMP(w *startWork, appendCmd string, opt StartOptio
 	w.releaseAllocClaims()
 	return st, nil
 }
+
+// idleWatchdogScript powers the guest off after microvm.idle_timeout
+// seconds with no active SSH session (guest-side, no host daemon).
+const idleWatchdogScript = `#!/bin/sh
+# microvm idle watchdog: power off after $1 seconds without an SSH
+# session. Activity = an sshd child (guest session) present.
+IDLE=${1:-900}
+last=$(busybox date +%s)
+while true; do
+  busybox sleep 30
+  if busybox ps | busybox grep -q "sshd: .*@"; then
+    last=$(busybox date +%s)
+  elif [ $(( $(busybox date +%s) - last )) -ge "$IDLE" ]; then
+    echo "[idle] no SSH session for ${IDLE}s, powering off"
+    busybox poweroff -f
+  fi
+done
+`
 
 // stagedFileFor returns the staged filename whose manifest entry
 // targets guestPath, or "" when nothing was staged there yet.

@@ -69,7 +69,7 @@ type runFlags struct {
 	name, group, tmpl, base, from, vpn, wgConf, initMode, memS, maxMemS, sshKey, sshUser, shared, workdir string
 	egress                                                                                                string
 	cpus                                                                                                  int
-	detach, wait, create, clone, autostart, rm, allowSensitive, console, timeFlag                         bool
+	detach, wait, create, clone, autostart, rm, allowSensitive, console, timeFlag, keep                   bool
 	fwdFlags                                                                                              forwardList
 	envFlags, envFiles                                                                                    envList
 	mountFlags                                                                                            mountList
@@ -124,6 +124,7 @@ that was already running is left running (you joined it). -d never stops it.`,
 	cmd.Flags().StringVarP(&rf.sshUser, "ssh-user", "u", "guest", "guest user")
 	cmd.Flags().VarP(&rf.fwdFlags, "forward", "p", "host:guest[/proto] port forward (repeatable)")
 	cmd.Flags().BoolVarP(&rf.rm, "rm", "r", false, "throwaway: ephemeral snapshot + remove all state when the session ends")
+	cmd.Flags().BoolVar(&rf.keep, "keep", false, "leave the VM running after the session ends (warm sandbox; see idle_timeout)")
 	cmd.Flags().BoolVar(&rf.allowSensitive, "allow-sensitive", false, "allow a workspace overlapping host state/config/credential dirs (~/.ssh, ~/.config/microvm, state)")
 	cmd.Flags().BoolVarP(&rf.console, "console", "s", false, "attach the serial console instead of ssh")
 	cmd.Flags().BoolVar(&rf.timeFlag, "time", false, "print boot timing")
@@ -461,7 +462,7 @@ func runRun(posArgs, cmdArgs []string, rf *runFlags, flagSet map[string]bool) er
 	// runSession also cleans up (os.Exit below skips defers), and the
 	// defer must then stay out of the way instead of re-stopping/removing.
 	cleanedUp := false
-	if startedByUs && !detach {
+	if startedByUs && !detach && !rf.keep {
 		defer func() {
 			if cleanedUp {
 				return
@@ -555,7 +556,10 @@ func runRun(posArgs, cmdArgs []string, rf *runFlags, flagSet map[string]bool) er
 	// Explicit cleanup here (not only in the defer) because os.Exit below
 	// skips defers; the defer above covers error returns before this point.
 	cleanedUp = true
-	if rf.rm {
+	if rf.keep {
+		// --keep: leave the VM running for the next session.
+		statusf("VM %q left running (--keep)", vmName)
+	} else if rf.rm {
 		if rerr := e.Rm(vmName, false); rerr != nil {
 			fmt.Fprintf(os.Stderr, "rm: %v\n", rerr)
 		}

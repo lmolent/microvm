@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"time"
 )
 
 func validate(name string, s *Spec) error {
@@ -81,6 +82,11 @@ func validate(name string, s *Spec) error {
 		case "auto", "local", "download":
 		default:
 			return fmt.Errorf("VM %q: source must be auto|local|download", name)
+		}
+	}
+	if s.IdleTimeout != nil {
+		if d, err := time.ParseDuration(*s.IdleTimeout); err != nil || d <= 0 {
+			return fmt.Errorf("VM %q: idle_timeout %q must be a positive duration (e.g. 15m)", name, *s.IdleTimeout)
 		}
 	}
 	return validateEgress(name, s)

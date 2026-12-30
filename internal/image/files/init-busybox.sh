@@ -394,6 +394,14 @@ if [ -x /usr/local/sbin/microvm-net-start ]; then
   /usr/local/sbin/microvm-net-start >/dev/console 2>&1
 fi
 
+# --- idle watchdog (idle_timeout: power off with no SSH session) ---
+for _a in $(busybox cat /proc/cmdline 2>/dev/null); do
+  case "$_a" in microvm.idle_timeout=*) _IT=${_a#microvm.idle_timeout=} ;; esac
+done
+if [ -n "${_IT:-}" ] && [ -x /usr/local/sbin/microvm-idle-watchdog.sh ]; then
+  /usr/local/sbin/microvm-idle-watchdog.sh "$_IT" >/dev/console 2>&1 &
+fi
+
 # --- ACPI power button handler (clean shutdown on QMP system_powerdown) ---
 if [ -x /usr/sbin/acpid ]; then
   if /usr/sbin/acpid 2>/dev/null; then

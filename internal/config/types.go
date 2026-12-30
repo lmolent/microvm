@@ -99,6 +99,7 @@ type Spec struct {
 	HostServices   []string                `yaml:"host_services"`    // host:port services reachable as 10.0.2.100:<port> (explicit opt-in)
 	EgressSecrets  map[string]EgressSecret `yaml:"egress_secrets"`   // declarative secret->host bindings (values stay host-side)
 	GuestSudo      *bool                   `yaml:"guest_sudo"`       // default true; false drops /etc/sudoers.d/90-microvm at boot
+	IdleTimeout    *string                 `yaml:"idle_timeout"`     // e.g. "15m": power off after this long with no SSH session
 	Ephemeral      *bool                   `yaml:"ephemeral"`        // true = run on a snapshot of the base image; disk changes are discarded on stop
 	GUI            *bool                   `yaml:"gui"`              // gui profile: virtio-gpu + sound + GUI kernel
 	WindowColor    *string                 `yaml:"window_color"`     // gui: per-VM headerbar tint (palette name or #hex)
@@ -712,6 +713,7 @@ type VM struct {
 	HostServices   []string
 	EgressSecrets  map[string]EgressSecret
 	GuestSudo      bool   // default true
+	IdleTimeout    string // e.g. "15m" ("" = never idle-poweroff)
 	Source         string // human provenance of the merged fields
 }
 
