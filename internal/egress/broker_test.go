@@ -2,6 +2,7 @@ package egress
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/binary"
 	"io"
 	"net"
@@ -408,6 +409,41 @@ func TestBrokerIngressGuestDataFlowsToHost(t *testing.T) {
 	seg, _ := parseTCP(p.Src, p.Dst, p.Data)
 	if seg.Flags&tcpFlagACK == 0 || seg.Ack != 9001+uint32(len(banner)) {
 		t.Fatalf("expected ACK ack=%d, got flags %#x ack=%d", 9001+uint32(len(banner)), seg.Flags, seg.Ack)
+	}
+}
+
+func TestParseClientHelloSNI(t *testing.T) {
+	// Build a minimal ClientHello with a server_name extension.
+	var ext bytes.Buffer
+	ext.Write([]byte{0, 0}) // server_name list length placeholder
+	name := []byte("api.example.com")
+	ext.WriteByte(0)
+	ext.WriteByte(byte(len(name)))
+	ext.Write(name)
+	list := ext.Bytes()
+	list[0] = byte(len(list) - 2 >> 8)
+	list[1] = byte(len(list) - 2)
+	var exts bytes.Buffer
+	binary.Write(&exts, binary.BigEndian, uint16(0))
+	binary.Write(&exts, binary.BigEndian, uint16(len(list)))
+	exts.Write(list)
+	var hb bytes.Buffer
+	hb.Write([]byte{1, 0, 0, 0}) // handshake type + length placeholder
+	hb.Write([]byte{3, 3})       // version
+	hb.Write(make([]byte, 32))
+	hb.WriteByte(0) // session id len
+	_ = binary.Write(&hb, binary.BigEndian, uint16(2))
+	hb.Write([]byte{0x13, 0x01}) // cipher suite
+	hb.Write([]byte{1, 0})       // compression count + null
+	_ = binary.Write(&hb, binary.BigEndian, uint16(exts.Len()))
+	hb.Write(exts.Bytes())
+	hello := hb.Bytes()
+	hello[1] = byte(len(hello) - 4 >> 16)
+	hello[2] = byte(len(hello) - 4 >> 8)
+	hello[3] = byte(len(hello) - 4)
+	sni, hasECH, ok := parseClientHelloSNI(hello)
+	if !ok || sni != "api.example.com" || hasECH {
+		t.Fatalf("parseClientHelloSNI = %q, %v, %v", sni, hasECH, ok)
 	}
 }
 

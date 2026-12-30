@@ -586,8 +586,7 @@ func parseClientHelloSNI(payload []byte) (sni string, hasECH bool, ok bool) {
 	if i >= len(payload) {
 		return "", false, false
 	}
-	i++
-	i += int(payload[i]) // compression methods
+	i += 1 + int(payload[i]) // compression count + methods
 	if i+2 > len(payload) {
 		return "", false, false
 	}
