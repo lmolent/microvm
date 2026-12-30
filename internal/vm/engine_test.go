@@ -1,7 +1,9 @@
 package vm
 
 import (
+	"fmt"
 	"os"
+	"sync"
 	"testing"
 
 	"microvm/internal/config"
@@ -48,6 +50,58 @@ func TestStateRunningRejectsNonPositivePID(t *testing.T) {
 	zero := State{}
 	if zero.Running() || (*State)(nil).Running() {
 		t.Fatal("zero/nil State.Running() = true, want false")
+	}
+}
+
+func TestAllocLockedPortConcurrent(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	const n = 4
+	ports := make([]int, n)
+	errs := make([]error, n)
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			ports[i], errs[i] = allocLockedPort(fmt.Sprintf("vm%d", i), 2300, map[int]bool{})
+		}(i)
+	}
+	wg.Wait()
+	seen := map[int]bool{}
+	for i, p := range ports {
+		if errs[i] != nil {
+			t.Fatalf("goroutine %d: %v", i, errs[i])
+		}
+		if seen[p] {
+			t.Fatalf("duplicate locked port %d allocated", p)
+		}
+		seen[p] = true
+	}
+}
+
+func TestAllocLockedVsockCIDConcurrent(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	const n = 4
+	cids := make([]int, n)
+	errs := make([]error, n)
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			cids[i], errs[i] = allocLockedVsockCID(fmt.Sprintf("vm%d", i))
+		}(i)
+	}
+	wg.Wait()
+	seen := map[int]bool{}
+	for i, c := range cids {
+		if errs[i] != nil {
+			t.Fatalf("goroutine %d: %v", i, errs[i])
+		}
+		if seen[c] {
+			t.Fatalf("duplicate locked CID %d allocated", c)
+		}
+		seen[c] = true
 	}
 }
 

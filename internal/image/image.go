@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"microvm/internal/fetch"
 	"microvm/internal/paths"
@@ -123,6 +124,24 @@ func Ensure(spec Spec) (*Built, error) {
 		}
 	}
 
+	// Serialize concurrent cache misses for this target: a second
+	// process waits on the per-target flock, then re-checks the cache
+	// instead of downloading the same artifact twice.
+	return withImageLock(dir, func() (*Built, error) {
+		if b, err := os.ReadFile(metaPath); err == nil {
+			var built Built
+			if json.Unmarshal(b, &built) == nil && fileExists(built.DiskImg) {
+				built.CacheDir = dir
+				logf("image cache hit (downloaded by another process): %s", dir)
+				return &built, nil
+			}
+		}
+		return ensureMiss(spec, dir, logf)
+	})
+}
+
+// ensureMiss handles a cache miss (called under withImageLock).
+func ensureMiss(spec Spec, dir string, logf func(string, ...any)) (*Built, error) {
 	source := spec.ImageSource
 	if source == "" {
 		source = "auto"
@@ -186,6 +205,25 @@ func Ensure(spec Spec) (*Built, error) {
 	return nil, fmt.Errorf("guest image not found (%s).\n"+
 		"Build it with `make image` (TEMPLATE=%s), or set image_url / artifacts_url to a prebuilt image.",
 		dir, spec.Template)
+}
+
+// withImageLock runs fn holding an flock on <dir>.lock (released on
+// return). The lock file is never deleted: unlinking it would let a
+// second process open a fresh inode and race the holder.
+func withImageLock(dir string, fn func() (*Built, error)) (*Built, error) {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(dir+".lock", os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		return nil, err
+	}
+	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN) //nolint:errcheck
+	return fn()
 }
 
 // artifactMeta is the meta.json contract published next to prebuilt base

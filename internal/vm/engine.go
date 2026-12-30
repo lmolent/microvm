@@ -373,17 +373,33 @@ func (e *Engine) Start(name string, opt StartOptions) (st *State, err error) {
 		}
 		forwards = append(forwards, qemu.PortForward{Proto: proto, Host: f.Host, Guest: f.Guest})
 	}
+	// allocClaims are .alloc reservations (port/CID) held until Start
+	// either fails or writes the final state.json; the Running() state
+	// scan then takes over as the uniqueness source.
+	var allocClaims []string
+	releaseAllocClaims := func() {
+		for _, c := range allocClaims {
+			os.Remove(c)
+		}
+		allocClaims = nil
+	}
+	defer func() {
+		if err != nil {
+			releaseAllocClaims()
+		}
+	}()
 	if sshPort != 0 {
 		if !portFree(sshPort) {
 			return nil, fmt.Errorf("VM %q: ssh port %d already in use on host", name, sshPort)
 		}
 		forwards = append(forwards, qemu.PortForward{Proto: "tcp", Host: sshPort, Guest: 22})
 	} else {
-		p, err := allocPort(2200, usedPorts)
+		p, err := allocLockedPort(name, 2200, usedPorts)
 		if err != nil {
 			return nil, err
 		}
 		sshPort = p
+		allocClaims = append(allocClaims, filepath.Join(paths.StateDir(), ".alloc", "ports", strconv.Itoa(p)))
 		forwards = append(forwards, qemu.PortForward{Proto: "tcp", Host: p, Guest: 22})
 	}
 
@@ -748,11 +764,12 @@ func (e *Engine) Start(name string, opt StartOptions) (st *State, err error) {
 	// unique among running VMs; 0/1/2 are reserved (hypervisor/local/host).
 	vsockCID := 0
 	if vm.GUI {
-		cid, err := allocVsockCID()
+		cid, err := allocLockedVsockCID(name)
 		if err != nil {
 			return nil, err
 		}
 		vsockCID = cid
+		allocClaims = append(allocClaims, filepath.Join(paths.StateDir(), ".alloc", "cids", strconv.Itoa(cid)))
 	}
 
 	launch := qemu.Launch{
@@ -862,6 +879,8 @@ func (e *Engine) Start(name string, opt StartOptions) (st *State, err error) {
 	if opt.Time {
 		logf("boot: QMP ready in %v", time.Since(t0).Round(time.Millisecond))
 	}
+	// state.json now records the port/CID; release the alloc reservations.
+	releaseAllocClaims()
 	return st, nil
 }
 
@@ -1173,24 +1192,105 @@ func sortedKeys[V any](m map[string]V) []string {
 	return keys
 }
 
-// allocVsockCID picks a vsock guest CID not used by any other running VM.
-// CIDs 0-2 are reserved (hypervisor, local, host); guests start at 3.
-func allocVsockCID() (int, error) {
-	used := map[int]bool{}
-	entries, err := os.ReadDir(paths.StateDir())
-	if err == nil {
-		for _, ent := range entries {
-			if st := LoadState(ent.Name()); st.Running() && st.VsockCID > 0 {
-				used[st.VsockCID] = true
+// withStateLock runs fn holding an flock on <StateDir>/.alloc.lock, so
+// concurrent `microvm start` processes serialize port/CID allocation.
+// The lock file is never deleted (unlinking would let a second process
+// open a fresh inode and race the holder).
+func withStateLock(fn func() error) error {
+	if err := os.MkdirAll(paths.StateDir(), 0o700); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(filepath.Join(paths.StateDir(), ".alloc.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		return err
+	}
+	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN) //nolint:errcheck
+	return fn()
+}
+
+// claimAlloc reserves id in <StateDir>/.alloc/<kind>/<id> (O_EXCL), so a
+// second Start cannot pick the same port/CID before the first one writes
+// its state.json. Returns the claim path for later removal on failure.
+func claimAlloc(kind string, id int, name string) (string, error) {
+	dir := filepath.Join(paths.StateDir(), ".alloc", kind)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	p := filepath.Join(dir, strconv.Itoa(id))
+	f, err := os.OpenFile(p, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return "", err
+	}
+	_, _ = f.WriteString(name)
+	return p, f.Close()
+}
+
+// allocLockedPort allocates a free SSH port and reserves it with a claim
+// file under withStateLock.
+func allocLockedPort(name string, start int, used map[int]bool) (int, error) {
+	var port int
+	err := withStateLock(func() error {
+		for p := start; p < start+200; p++ {
+			if used[p] {
+				continue
+			}
+			if _, err := os.Stat(filepath.Join(paths.StateDir(), ".alloc", "ports", strconv.Itoa(p))); err == nil {
+				continue // claimed by a concurrent Start
+			}
+			if !portFree(p) {
+				continue
+			}
+			if _, err := claimAlloc("ports", p, name); err != nil {
+				continue
+			}
+			port = p
+			return nil
+		}
+		return fmt.Errorf("no free port in range %d-%d", start, start+200)
+	})
+	if err != nil {
+		return 0, err
+	}
+	return port, nil
+}
+
+// allocLockedVsockCID allocates a free vsock CID and reserves it with a
+// claim file under withStateLock.
+func allocLockedVsockCID(name string) (int, error) {
+	var cid int
+	err := withStateLock(func() error {
+		used := map[int]bool{}
+		entries, err := os.ReadDir(paths.StateDir())
+		if err == nil {
+			for _, ent := range entries {
+				if st := LoadState(ent.Name()); st.Running() && st.VsockCID > 0 {
+					used[st.VsockCID] = true
+				}
 			}
 		}
-	}
-	for cid := 3; cid < 3+200; cid++ {
-		if !used[cid] {
-			return cid, nil
+		for c := 3; c < 3+200; c++ {
+			if used[c] {
+				continue
+			}
+			if _, err := os.Stat(filepath.Join(paths.StateDir(), ".alloc", "cids", strconv.Itoa(c))); err == nil {
+				continue // claimed by a concurrent Start
+			}
+			if _, err := claimAlloc("cids", c, name); err != nil {
+				continue
+			}
+			cid = c
+			return nil
 		}
+		return fmt.Errorf("no free vsock CID in range 3-%d", 3+200)
+	})
+	if err != nil {
+		return 0, err
 	}
-	return 0, fmt.Errorf("no free vsock CID in range 3-%d", 3+200)
+	return cid, nil
 }
 
 // readPidFile reads a pid from a qemu -pidfile.

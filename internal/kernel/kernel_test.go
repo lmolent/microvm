@@ -7,6 +7,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -57,6 +59,50 @@ func TestEnsureDownloadsWithVerification(t *testing.T) {
 	}
 	if got2 != got {
 		t.Fatalf("cache hit returned different path: %s != %s", got2, got)
+	}
+}
+
+// TestEnsureConcurrentDownloadsOnce verifies concurrent cache misses for
+// the same kernel serialize on the per-target flock: the bzImage is
+// fetched exactly once and both callers get the cached path.
+func TestEnsureConcurrentDownloadsOnce(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	version := "6.18.70"
+	hash := hashOf(version, "")
+	fake := "fake-bzImage-content-for-test"
+	var hits int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("/k-"+version+"-"+hash[:12]+"/bzImage", func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		_, _ = w.Write([]byte(fake))
+	})
+	mux.HandleFunc("/k-"+version+"-"+hash[:12]+"/bzImage.sha256", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(sha256sum([]byte(fake)) + "  bzImage\n"))
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	paths := make([]string, 2)
+	errs := make([]error, 2)
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			paths[i], errs[i] = Ensure(Opts{Version: version, ArtifactsBase: srv.URL})
+		}(i)
+	}
+	wg.Wait()
+	for i := range paths {
+		if errs[i] != nil {
+			t.Fatalf("goroutine %d: %v", i, errs[i])
+		}
+	}
+	if paths[0] != paths[1] || paths[0] == "" {
+		t.Fatalf("paths = %v, want identical non-empty", paths)
+	}
+	if got := atomic.LoadInt32(&hits); got != 1 {
+		t.Fatalf("bzImage fetched %d times, want exactly 1", got)
 	}
 }
 

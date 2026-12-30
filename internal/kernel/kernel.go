@@ -21,6 +21,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"microvm/internal/fetch"
@@ -154,6 +155,20 @@ func Ensure(o Opts) (string, error) {
 		return bz, nil
 	}
 
+	// Serialize concurrent cache misses for this kernel: a second
+	// process waits on the per-target flock, then re-checks the cache
+	// instead of downloading the same bzImage twice.
+	return withKernelLock(bz, func() (string, error) {
+		if fileExists(bz) {
+			logf("kernel cache hit (downloaded by another process): %s %s", version, dir)
+			return bz, nil
+		}
+		return ensureDownload(o, version, hash, dir, bz, logf)
+	})
+}
+
+// ensureDownload handles a cache miss (called under withKernelLock).
+func ensureDownload(o Opts, version, hash, dir, bz string, logf func(string, ...any)) (string, error) {
 	source := o.Source
 	if source == "" {
 		source = "auto"
@@ -193,6 +208,25 @@ func Ensure(o Opts) (string, error) {
 	writeMeta(dir, Meta{Version: version, Hash: hash, Fragment: hash[:12], Built: time.Now(), BzImage: bz})
 	logf("kernel ready: %s", bz)
 	return bz, nil
+}
+
+// withKernelLock runs fn holding an flock on <bz>.lock (released on
+// return). The lock file is never deleted: unlinking it would let a
+// second process open a fresh inode and race the holder.
+func withKernelLock(bz string, fn func() (string, error)) (string, error) {
+	if err := os.MkdirAll(filepath.Dir(bz), 0o755); err != nil {
+		return "", err
+	}
+	f, err := os.OpenFile(bz+".lock", os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		return "", err
+	}
+	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN) //nolint:errcheck
+	return fn()
 }
 
 // downloadURL resolves the explicit kernel.url (with {version}/{hash}
