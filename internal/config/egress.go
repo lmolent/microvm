@@ -269,5 +269,23 @@ func validateEgress(name string, s *Spec) error {
 	if s.VPN != nil && len(s.VPN.Kinds()) > 0 && mode != "open" {
 		return fmt.Errorf("VM %q: egress: %s conflicts with vpn: %s (VPN and egress are mutually exclusive trust domains)", name, mode, s.VPN.String())
 	}
+	// via / egress_routes only make sense with a broker (egress != open).
+	if s.Via != nil && *s.Via != "" && mode == "open" {
+		return fmt.Errorf("VM %q: via: requires egress: balanced, deny or learn (no broker runs with egress: open)", name)
+	}
+	if len(s.EgressRoutes) > 0 && mode == "open" {
+		return fmt.Errorf("VM %q: egress_routes: requires egress: balanced, deny or learn (no broker runs with egress: open)", name)
+	}
+	if s.Via != nil && *s.Via != "" && !strings.HasPrefix(*s.Via, "headscale:") {
+		return fmt.Errorf("VM %q: via %q: only headscale:<client> is supported", name, *s.Via)
+	}
+	for _, r := range s.EgressRoutes {
+		if !strings.HasPrefix(r.Via, "headscale:") {
+			return fmt.Errorf("VM %q: egress_routes via %q: only headscale:<client> is supported", name, r.Via)
+		}
+		if _, err := parseEgressRule(r.Match); err != nil {
+			return fmt.Errorf("VM %q: egress_routes match %q: %w", name, r.Match, err)
+		}
+	}
 	return nil
 }

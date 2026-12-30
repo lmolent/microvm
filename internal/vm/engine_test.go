@@ -212,6 +212,27 @@ func TestEgressGate(t *testing.T) {
 	}
 }
 
+func TestResolveViaControlURL(t *testing.T) {
+	t.Setenv("TS_CONTROL_URL", "https://env-control.example")
+	t.Setenv("TS_LOGIN_SERVER", "https://env-login.example")
+	// Explicit Tailscale login_server wins over env.
+	if got := resolveViaControlURL(&config.VM{Tailscale: &config.TailscaleSpec{LoginServer: "https://vm.example"}}); got != "https://vm.example" {
+		t.Fatalf("resolveViaControlURL = %q, want vm login_server", got)
+	}
+	// Egress VMs have no vpn.tailscale: fall back to TS_CONTROL_URL.
+	if got := resolveViaControlURL(&config.VM{}); got != "https://env-control.example" {
+		t.Fatalf("resolveViaControlURL = %q, want TS_CONTROL_URL", got)
+	}
+	t.Setenv("TS_CONTROL_URL", "")
+	if got := resolveViaControlURL(&config.VM{}); got != "https://env-login.example" {
+		t.Fatalf("resolveViaControlURL = %q, want TS_LOGIN_SERVER", got)
+	}
+	t.Setenv("TS_LOGIN_SERVER", "")
+	if got := resolveViaControlURL(&config.VM{}); got != "" {
+		t.Fatalf("resolveViaControlURL = %q, want empty (caller must fail closed)", got)
+	}
+}
+
 func TestStateRunningRejectsForeignLivePID(t *testing.T) {
 	// A live process that is not this VM's QEMU (here: the test binary
 	// itself) must not count as running, even though Signal(0) succeeds.

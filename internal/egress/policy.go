@@ -20,6 +20,7 @@ type Rule struct {
 	Port    int // 0 = rule has no explicit port
 	HasPort bool
 	AnyPort bool // CIDR routes only: match any port
+	AnyHost bool // "*" catch-all (VM-level via): match any host and port
 	Raw     string
 }
 
@@ -27,6 +28,9 @@ func ParseRule(s string) (Rule, error) {
 	s = strings.TrimSpace(s)
 	if s == "" {
 		return Rule{}, fmt.Errorf("empty egress rule")
+	}
+	if s == "*" {
+		return Rule{Host: "*", AnyHost: true, Raw: s}, nil
 	}
 	r := Rule{Raw: s}
 	if _, _, found := strings.Cut(s, "/"); found {
@@ -60,6 +64,9 @@ func ParseRule(s string) (Rule, error) {
 // explicit port covers port 443 only (D8), unless AnyPort is set
 // (CIDR egress_routes, which span customer networks on any port).
 func (r Rule) Matches(host string, port int) bool {
+	if r.AnyHost {
+		return true
+	}
 	if !r.HasPort && !r.AnyPort && port != 443 {
 		return false
 	}
@@ -180,11 +187,63 @@ func FromVM(vm *config.VM) (Policy, error) {
 }
 
 // Allow reports whether host:port is permitted. Deny always wins (D4).
+// A destination matched by an egress route (via:) is permitted too:
+// routes select the transport (gateway), not the right to connect.
 func (p *Policy) Allowed(host string, port int) bool {
 	if rulesMatch(p.Deny, host, port) {
 		return false
 	}
-	return rulesMatch(p.Allow, host, port)
+	if rulesMatch(p.Allow, host, port) {
+		return true
+	}
+	_, ok := (RouteTable{Routes: p.Routes}).Match(host, port)
+	return ok
+}
+
+// DNSAllowed reports whether host may be resolved at all. DNS is
+// port-agnostic: the guest resolves first and connects second, so a
+// host permitted on any port (allow rule or route) must resolve.
+// Port-level denial is enforced at the TCP SYN gate, not here.
+func (p *Policy) DNSAllowed(host string) bool {
+	for _, r := range p.Allow {
+		if ruleMatchesHost(r, host) {
+			return true
+		}
+	}
+	for _, rt := range p.Routes {
+		if ruleMatchesHost(rt.Rule, host) {
+			return true
+		}
+	}
+	return false
+}
+
+// ruleMatchesHost reports whether r covers host, ignoring any port.
+func ruleMatchesHost(r Rule, host string) bool {
+	if r.AnyHost {
+		return true
+	}
+	if r.CIDR != nil {
+		ip := net.ParseIP(host)
+		return ip != nil && r.CIDR.Contains(ip)
+	}
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	if strings.HasPrefix(r.Host, "*.") {
+		suffix := strings.TrimPrefix(r.Host, "*.")
+		return strings.HasSuffix(host, "."+suffix) && host != suffix
+	}
+	return host == r.Host
+}
+
+// HostServiceAddr reports whether host names a host_services entry,
+// ignoring the port (used by DNS, which is port-agnostic).
+func (p *Policy) HostServiceAddr(host string) bool {
+	for _, r := range p.HostServices {
+		if ruleMatchesHost(r, host) {
+			return true
+		}
+	}
+	return false
 }
 
 // Ports returns the distinct TCP ports the broker must listen on:

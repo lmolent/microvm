@@ -9,7 +9,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -97,8 +96,19 @@ func (b *Broker) handleMITM(guest net.Conn, host string) {
 			upstreamCfg = b.upstreamTLS.Clone()
 			upstreamCfg.ServerName = host
 		}
-		upstream, err := tls.DialWithDialer(&net.Dialer{Timeout: 15 * time.Second}, "tcp",
-			net.JoinHostPort(host, strconv.Itoa(b.upstreamPortOr443())), upstreamCfg)
+		// Routed secret-bound hosts dial through the gateway (tsnet ->
+		// SOCKS5); unrouted hosts dial directly from the host.
+		raw, err := b.dialRouted(host, b.upstreamPortOr443())
+		if err != nil {
+			b.audit.Log("deny", "tcp", host, 443, "", "upstream dial: "+err.Error())
+			return
+		}
+		upstream := tls.Client(raw, upstreamCfg)
+		if err := upstream.Handshake(); err != nil {
+			upstream.Close()
+			b.audit.Log("deny", "tcp", host, 443, "", "upstream tls: "+err.Error())
+			return
+		}
 		if err != nil {
 			b.audit.Log("deny", "tcp", host, 443, "", "upstream dial: "+err.Error())
 			return

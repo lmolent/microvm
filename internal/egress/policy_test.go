@@ -34,6 +34,78 @@ func TestPolicyAllowDenyWins(t *testing.T) {
 	}
 }
 
+func TestPolicyViaCatchAllMatchesAnything(t *testing.T) {
+	// VM-level `via:` is built as ParseRule("*") in FromVM; it must match
+	// every host and port, not just port 443 / the literal "*".
+	r, err := ParseRule("*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		host string
+		port int
+	}{
+		{"api.openai.com", 443}, {"corp.example.com", 8443},
+		{"10.8.0.9", 5432}, {"8.8.8.8", 53},
+	} {
+		if !r.Matches(tc.host, tc.port) {
+			t.Fatalf("catch-all rule did not match %s:%d", tc.host, tc.port)
+		}
+	}
+}
+
+func TestPolicyAllowedViaRoute(t *testing.T) {
+	// A destination that only appears in egress_routes (not in
+	// egress_allow) must still pass the SYN gate, and deny must win
+	// over a route.
+	p := mustPolicy(t, nil, []string{"evil.example.com"})
+	rt, err := ParseRoutes([]struct {
+		Match string
+		Via   string
+	}{
+		{Match: "corp.example.com", Via: "headscale:att"},
+		{Match: "evil.example.com", Via: "headscale:att"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Routes = rt.Routes
+	if !p.Allowed("corp.example.com", 443) {
+		t.Fatal("routed host rejected by Allowed")
+	}
+	if p.Allowed("evil.example.com", 443) {
+		t.Fatal("deny did not win over route")
+	}
+	if p.Allowed("unknown.org", 443) {
+		t.Fatal("unrouted, unallowed host allowed")
+	}
+}
+
+func TestPolicyDNSAllowedAnyPort(t *testing.T) {
+	// DNS is port-agnostic: a host allowed only on a non-443 port, or
+	// only via a route, must still resolve.
+	p := mustPolicy(t, []string{"api.example.com:8443"}, nil)
+	if !p.DNSAllowed("api.example.com") {
+		t.Fatal("DNSAllowed rejected host allowed only on 8443")
+	}
+	rt, err := ParseRoutes([]struct {
+		Match string
+		Via   string
+	}{
+		{Match: "corp.example.com", Via: "headscale:att"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Routes = rt.Routes
+	if !p.DNSAllowed("corp.example.com") {
+		t.Fatal("DNSAllowed rejected routed-only host")
+	}
+	if p.DNSAllowed("unknown.org") {
+		t.Fatal("DNSAllowed allowed unknown host")
+	}
+}
+
 func TestPolicyCIDRAndPorts(t *testing.T) {
 	p := mustPolicy(t, []string{"10.1.0.0/24:5432", "github.com:22"}, nil)
 	if !p.Allowed("10.1.0.9", 5432) || p.Allowed("10.2.0.9", 5432) || p.Allowed("10.1.0.9", 443) {

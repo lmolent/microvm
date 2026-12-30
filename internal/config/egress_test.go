@@ -124,6 +124,11 @@ func TestValidateEgressErrors(t *testing.T) {
 		{"secret host denied", "vms:\n  x:\n    egress: balanced\n    egress_deny: [api.openai.com]\n    egress_secrets:\n      K: [api.openai.com]\n"},
 		{"invalid rule", "vms:\n  x:\n    egress: deny\n    egress_allow: [host:notaport]\n"},
 		{"bad on_mismatch", "vms:\n  x:\n    egress: deny\n    egress_allow: [api.openai.com]\n    egress_secrets:\n      K:\n        hosts: [api.openai.com]\n        on_mismatch: log\n"},
+		{"via with open egress", "vms:\n  x:\n    egress: open\n    via: headscale:att\n"},
+		{"via bad scheme", "vms:\n  x:\n    egress: balanced\n    via: vpn:att\n"},
+		{"egress_routes with open egress", "vms:\n  x:\n    egress: open\n    egress_routes:\n      - { match: corp.example.com, via: headscale:att }\n"},
+		{"egress_routes bad scheme", "vms:\n  x:\n    egress: balanced\n    egress_routes:\n      - { match: corp.example.com, via: wg:att }\n"},
+		{"egress_routes bad match", "vms:\n  x:\n    egress: balanced\n    egress_routes:\n      - { match: 'host:notaport', via: headscale:att }\n"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

@@ -511,12 +511,17 @@ func (b *Broker) onData(key connKey, c *guestConn, p ipv4Packet, seg tcpSegment)
 			}
 			return
 		}
-		// verified: dial upstream and flush pending bytes.
-		dialHost := c.host
+		// verified: dial upstream and flush pending bytes. Routed
+		// destinations go via the gateway (tsnet -> SOCKS5); everything
+		// else dials directly from the host. host_services always dial
+		// the host loopback directly, never via a gateway.
+		var up net.Conn
+		var err error
 		if c.hostService {
-			dialHost = "127.0.0.1"
+			up, err = b.dialUpstreamChecked("127.0.0.1", int(c.key.destPort), false)
+		} else {
+			up, err = b.dialRouted(c.host, int(c.key.destPort))
 		}
-		up, err := b.dialUpstreamChecked(dialHost, int(c.key.destPort), !c.hostService)
 		if err != nil {
 			b.audit.Log("deny", "tcp", c.host, int(c.key.destPort), "", err.Error())
 			b.sendTCP(p.Dst, p.Src, seg.DstPort, seg.SrcPort, c.serverSeq.Load(), c.guestNext.Load(), tcpFlagRST|tcpFlagACK, nil)
@@ -767,7 +772,9 @@ func (b *Broker) dialRouted(host string, port int) (net.Conn, error) {
 			if err != nil {
 				return nil, err
 			}
-			return dc.DialSOCKS5(context.Background(), net.JoinHostPort(host, strconv.Itoa(port)))
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			return dc.DialSOCKS5(ctx, net.JoinHostPort(host, strconv.Itoa(port)))
 		}
 	}
 	return b.dialUpstream(host, port)

@@ -23,7 +23,7 @@ TEMPLATE ?= debian
 # not override it, building the image under the host user instead of "guest".
 GUEST_USER ?= guest
 
-.PHONY: all build install kernel kernel-gui image image-gui e2e test vet clean
+.PHONY: all build gateway-proxy install kernel kernel-gui image image-gui e2e test vet clean
 
 all: build
 
@@ -32,8 +32,13 @@ all: build
 ## injected from the newest git tag (release builds get their tag
 ## version; untagged trees fall back to 0.1.0).
 BIN_VERSION ?= $(shell git describe --tags --match 'v[0-9]*' --abbrev=0 2>/dev/null | sed 's/^v//')
-build:
+build: gateway-proxy
 	$(GO) build -trimpath -buildvcs=false -ldflags "-s -w -X main.version=$(BIN_VERSION)" -o $(BINARY) ./cmd/microvm
+
+## gateway-proxy: small static binary staged into gateway guests
+## (stdlib only; CGO off so it runs on glibc and musl bases alike).
+gateway-proxy:
+	CGO_ENABLED=0 $(GO) build -trimpath -buildvcs=false -ldflags "-s -w" -o gateway-proxy ./cmd/gateway-proxy
 
 ## install: build + install do ~/.local/bin
 install: build
