@@ -394,8 +394,8 @@ vms:
 	if err != nil {
 		t.Fatal(err)
 	}
-	if vm.VPN != "openconnect" {
-		t.Fatalf("VPN = %q, want openconnect", vm.VPN)
+	if !vm.VPN.Has("openconnect") {
+		t.Fatalf("VPN = %v, want openconnect", vm.VPN)
 	}
 	if len(vm.Forwards) != 1 || vm.Forwards[0].Host != 51820 {
 		t.Fatalf("forwards = %+v", vm.Forwards)
