@@ -382,7 +382,7 @@ func unknownKeys(data []byte) []string {
 func specKeys() map[string]bool {
 	return map[string]bool{
 		"template": true, "base": true, "from": true, "image_url": true, "image_source": true, "source": true, "cpus": true, "mem": true, "max_mem": true,
-		"shared": true, "shared_mode": true, "share_driver": true, "shared_at_host": true, "mounts": true, "autostart": true, "forwards": true, "ssh": true, "vpn": true, "vpn_conf": true, "ts_authkey": true, "command": true, "init": true,
+		"shared": true, "shared_mode": true, "share_driver": true, "shared_at_host": true, "mounts": true, "autostart": true, "forwards": true, "ssh": true, "vpn": true, "vpn_conf": true, "ts_authkey": true, "tailscale": true, "command": true, "init": true,
 		"use": true, "packages": true, "mise": true, "run": true, "env": true,
 		"kernel": true, "machine": true, "memory_mode": true, "disk": true, "ephemeral": true,
 		"env_file": true, "group": true, "allow_sensitive": true,
