@@ -59,6 +59,15 @@ func TestSlirpCIDR(t *testing.T) {
 	}
 }
 
+func TestForwardKeyDistinguishesProto(t *testing.T) {
+	if forwardKey("tcp", 8443) == forwardKey("udp", 8443) {
+		t.Fatal("tcp and udp forwards on the same host port must not collide")
+	}
+	if forwardKey("", 8443) != forwardKey("tcp", 8443) {
+		t.Fatal("empty proto must default to tcp")
+	}
+}
+
 func TestSlirpCIDROverride(t *testing.T) {
 	if got := vmSlirpCIDR("gwtest", "172.20.5.0/24"); got != "172.20.5.0/24" {
 		t.Fatalf("override ignored: got %q", got)

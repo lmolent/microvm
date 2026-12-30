@@ -271,22 +271,22 @@ func (e *Engine) stageMounts(w *startWork) (err error) {
 
 	sshPort := int(vm.SSH.Port)
 	var forwards []qemu.PortForward
-	usedPorts := map[int]bool{}
+	usedForwards := map[string]bool{}
 	for _, f := range vm.Forwards {
 		if f.Host == sshPort && sshPort != 0 {
-			usedPorts[sshPort] = true
+			usedForwards[forwardKey("tcp", sshPort)] = true
 		}
 		if f.Host < 1024 || f.Host > 65535 {
 			return fmt.Errorf("VM %q: forward host port %d out of range", name, f.Host)
 		}
-		if usedPorts[f.Host] {
-			return fmt.Errorf("VM %q: duplicate forward host port %d", name, f.Host)
-		}
-		usedPorts[f.Host] = true
 		proto := f.Proto
 		if proto == "" {
 			proto = "tcp"
 		}
+		if usedForwards[forwardKey(proto, f.Host)] {
+			return fmt.Errorf("VM %q: duplicate forward %s:%d", name, proto, f.Host)
+		}
+		usedForwards[forwardKey(proto, f.Host)] = true
 		forwards = append(forwards, qemu.PortForward{Proto: proto, Host: f.Host, Guest: f.Guest})
 	}
 	// allocClaims are .alloc reservations (port/CID) held until Start
@@ -1043,6 +1043,15 @@ func gatewayVPNCScript(g *config.GatewaySpec, guestSubnet string) string {
 	}
 	b.WriteString("ip r replace 100.64.0.0/10 dev eth0\n")
 	return b.String()
+}
+
+// forwardKey identifies a host forward for duplicate detection:
+// tcp and udp forwards may share a host port, tcp/udp pairs are distinct.
+func forwardKey(proto string, host int) string {
+	if proto == "" {
+		proto = "tcp"
+	}
+	return fmt.Sprintf("%s:%d", proto, host)
 }
 
 // slirpCIDR gives each VM its own QEMU user-net subnet inside
