@@ -36,6 +36,74 @@ func TestBuildArgsCommaPath(t *testing.T) {
 	}
 }
 
+func TestBuildArgsMachineForms(t *testing.T) {
+	base := Launch{Name: "microvm-x", Kernel: "/k/vmlinuz", Disk: "/d/a.qcow2", CPUs: 1, Mem: 1 << 30, MaxMem: 2 << 30}
+	mmio, err := BuildArgs(base) // Machine "" defaults to microvm
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.Join(mmio, " "), "virtio-blk-device") || !strings.Contains(strings.Join(mmio, " "), "virtio-balloon-device") {
+		t.Fatalf("microvm machine should use virtio-mmio device forms: %v", mmio)
+	}
+	q35 := base
+	q35.Machine = "q35"
+	pci, err := BuildArgs(q35)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.Join(pci, " "), "virtio-blk-pci") || !strings.Contains(strings.Join(pci, " "), "virtio-balloon-pci") {
+		t.Fatalf("q35 should use -pci device forms: %v", pci)
+	}
+}
+
+func TestBuildArgsVirtioMemVsBalloon(t *testing.T) {
+	base := Launch{Name: "microvm-x", Kernel: "/k/vmlinuz", Disk: "/d/a.qcow2", Machine: "q35", CPUs: 1, Mem: 1 << 30, MaxMem: 4 << 30}
+	balloonArgs, err := BuildArgs(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.Join(balloonArgs, " "), "virtio-balloon-pci") || strings.Contains(strings.Join(balloonArgs, " "), "virtio-mem") {
+		t.Fatalf("default mem mode should be balloon, no virtio-mem: %v", balloonArgs)
+	}
+	vmem := base
+	vmem.MemMode = "virtio-mem"
+	vmemArgs, err := BuildArgs(vmem)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.Join(vmemArgs, " "), "virtio-mem-pci") || strings.Contains(strings.Join(vmemArgs, " "), "virtio-balloon") {
+		t.Fatalf("virtio-mem mode should use virtio-mem, no balloon: %v", vmemArgs)
+	}
+}
+
+func TestBuildArgsMicrovmMMIOBudget(t *testing.T) {
+	// The microvm machine has 8 virtio-mmio slots. A maximal default VM
+	// (blk, net, balloon, 3 9p shares, virtiofs, vsock) must stay <= 8.
+	args, err := BuildArgs(Launch{
+		Name: "microvm-x", Kernel: "/k/vmlinuz", Disk: "/d/a.qcow2",
+		Machine: "microvm", CPUs: 1, Mem: 1 << 30, MaxMem: 1 << 30,
+		Shares: []Share{
+			{HostPath: "/a", Tag: "hostbootstrap"},
+			{HostPath: "/b", Tag: "hostvpn"},
+			{HostPath: "/c", Tag: "hostfiles"},
+		},
+		VirtioFS: &VirtioFS{Socket: "/tmp/vfs.sock", Tag: "hostshare"},
+		VsockCID: 3,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mmio := 0
+	for i, a := range args {
+		if a == "-device" && i+1 < len(args) && strings.Contains(args[i+1], "-device,") {
+			mmio++
+		}
+	}
+	if mmio > 8 {
+		t.Fatalf("microvm machine: %d virtio-mmio devices, budget is 8: %v", mmio, args)
+	}
+}
+
 func TestBuildArgsRejectsControlCharsInPaths(t *testing.T) {
 	base := Launch{Name: "microvm-x", Kernel: "/k/vmlinuz", Disk: "/d/a.qcow2", Machine: "q35", CPUs: 1, Mem: 1 << 30, MaxMem: 1 << 30}
 	for field, mutate := range map[string]func(*Launch){
