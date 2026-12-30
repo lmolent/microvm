@@ -40,6 +40,22 @@ func TestGatewayConnectScript(t *testing.T) {
 	}
 }
 
+func TestSlirpCIDR(t *testing.T) {
+	a, b := slirpCIDR("osk-gw"), slirpCIDR("osk-gw")
+	if a != b {
+		t.Fatalf("slirpCIDR not deterministic: %q vs %q", a, b)
+	}
+	if slirpCIDR("osk-gw") == slirpCIDR("gwtest") {
+		t.Fatal("osk-gw and gwtest share a slirp subnet")
+	}
+	for _, name := range []string{"a", "balvm", "devbox", "microvm-egress-test", "x"} {
+		cidr := slirpCIDR(name)
+		if !strings.HasPrefix(cidr, "192.168.") || !strings.HasSuffix(cidr, ".0/24") {
+			t.Errorf("slirpCIDR(%q) = %q, want 192.168.<n>.0/24", name, cidr)
+		}
+	}
+}
+
 func TestGatewayTailscaleSpecDerivesRoutes(t *testing.T) {
 	vm := &config.VM{
 		Gateway:   &config.GatewaySpec{Routes: []string{"10.0.0.0/8", "85.237.225.0/24"}},

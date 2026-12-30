@@ -123,6 +123,21 @@ func TestBuildArgsEgressStreamNetdev(t *testing.T) {
 	}
 }
 
+func TestBuildArgsUserNetCIDR(t *testing.T) {
+	args, err := BuildArgs(Launch{
+		Name: "microvm-x", Kernel: "/k/vmlinuz", Disk: "/d/a.qcow2",
+		Machine: "q35", CPUs: 1, Mem: 1 << 30, MaxMem: 1 << 30,
+		NetCIDR:  "10.42.0.0/24",
+		Forwards: []PortForward{{Proto: "tcp", Host: 2222, Guest: 22}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if joined := strings.Join(args, " "); !strings.Contains(joined, "-netdev user,id=net0,net=10.42.0.0/24,dhcpstart=10.42.0.15,hostfwd=tcp:127.0.0.1:2222-10.42.0.15:22") {
+		t.Fatalf("expected user netdev with net= + hostfwd, got: %v", args)
+	}
+}
+
 func TestBuildArgsRejectsControlCharsInPaths(t *testing.T) {
 	base := Launch{Name: "microvm-x", Kernel: "/k/vmlinuz", Disk: "/d/a.qcow2", Machine: "q35", CPUs: 1, Mem: 1 << 30, MaxMem: 1 << 30}
 	for field, mutate := range map[string]func(*Launch){

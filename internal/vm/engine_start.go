@@ -3,6 +3,7 @@ package vm
 import (
 	"encoding/json"
 	"fmt"
+	"hash/fnv"
 	"io/fs"
 	"net"
 	"os"
@@ -460,7 +461,7 @@ func (e *Engine) stageMounts(w *startWork) (err error) {
 				return err
 			}
 		}
-		if err := stage("/usr/local/sbin/microvm-vpnc-script", []byte(gatewayVPNCScript(vm.Gateway)), 0o755); err != nil {
+		if err := stage("/usr/local/sbin/microvm-vpnc-script", []byte(gatewayVPNCScript(vm.Gateway, slirpCIDR(name))), 0o755); err != nil {
 			return err
 		}
 		if err := stage("/usr/local/sbin/microvm-gw-connect", []byte(gatewayConnectScript(vm.Gateway)), 0o755); err != nil {
@@ -881,6 +882,7 @@ func (e *Engine) launchAndWaitQMP(w *startWork, appendCmd string, opt StartOptio
 		}
 	}()
 	launch := qemu.Launch{
+		NetCIDR:      slirpCIDR(name),
 		Name:         qemuInstName(name),
 		Kernel:       kernelPath,
 		Append:       appendCmd,
@@ -1015,7 +1017,7 @@ done
 // split-include routes from gateway.routes, guest subnet + Headscale
 // prefixes preserved on eth0, VPN DNS written to
 // /run/microvm-gw/resolv.conf (never /etc/resolv.conf).
-func gatewayVPNCScript(g *config.GatewaySpec) string {
+func gatewayVPNCScript(g *config.GatewaySpec, guestSubnet string) string {
 	var b strings.Builder
 	b.WriteString("#!/bin/sh\n# microvm gateway vpnc-script (generated from gateway: block)\n")
 	b.WriteString("mkdir -p /run/microvm-gw\n")
@@ -1036,9 +1038,24 @@ func gatewayVPNCScript(g *config.GatewaySpec) string {
 	b.WriteString(". /usr/share/vpnc-scripts/vpnc-script\n")
 	// Preserve guest subnet + Headscale prefixes on eth0 after the
 	// tunnel routes are installed.
-	b.WriteString("ip r replace 10.0.2.0/24 dev eth0\n")
+	if guestSubnet != "" {
+		fmt.Fprintf(&b, "ip r replace %s dev eth0\n", guestSubnet)
+	}
 	b.WriteString("ip r replace 100.64.0.0/10 dev eth0\n")
 	return b.String()
+}
+
+// slirpCIDR gives each VM its own QEMU user-net subnet
+// (192.168.<n>.0.0/24), derived deterministically from the VM name.
+// QEMU's default 10.0.2.0/24 for every instance collides when several
+// VMs run concurrently, and a 10.x subnet is inside the gateway
+// prefixes (10.0.0.0/8) that tailscale accepts — replies to the
+// slirp gateway then leave via tailscale0 and hostfwd hangs.
+// 192.168.<n>.0.0/24 avoids both.
+func slirpCIDR(name string) string {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(name))
+	return fmt.Sprintf("192.168.%d.0/24", 1+int(h.Sum32()%254))
 }
 
 // gatewayTailscaleSpec returns the effective tailscale spec for a

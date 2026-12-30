@@ -3,6 +3,7 @@ package qemu
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"strconv"
@@ -46,6 +47,7 @@ type Launch struct {
 	Disk         string // rootfs qcow2 (per-VM overlay) or base image for ephemeral
 	Snapshot     bool   // ephemeral: write to a temp file instead of Disk (discard on stop)
 	Forwards     []PortForward
+	NetCIDR      string // user-net subnet (e.g. "10.7.0.0/24"); "" = QEMU default 10.0.2.0/24
 	Shares       []Share
 	VirtioFS     *VirtioFS // vhost-user-fs workspace share (nil = 9p only)
 	SerialLog    string    // log file for the serial console ("" = none)
@@ -211,10 +213,33 @@ func BuildArgs(l Launch) ([]string, error) {
 			"-device", dev("virtio-net-device", "virtio-net-pci")+",netdev=net0")
 	} else {
 		nd := "user,id=net0"
+		if l.NetCIDR != "" {
+			nd += ",net=" + l.NetCIDR
+			// Pin the DHCP start to base+15 so slirp's hostfwd uses
+			// the lease address from the start (its default guest
+			// IP stays 10.0.2.15 otherwise).
+			if ip, _, err := net.ParseCIDR(l.NetCIDR); err == nil && ip.To4() != nil {
+				b := ip.To4()
+				b[3] = 15
+				nd += ",dhcpstart=" + b.String()
+			}
+		}
 		for _, f := range l.Forwards {
 			proto := f.Proto
 			if proto == "" {
 				proto = "tcp"
+			}
+			if l.NetCIDR != "" {
+				// Pin the guest IP explicitly (base+15, the
+				// dhcpstart above): slirp's lease-tracked
+				// guest_ip loses hostfwd delivery when a
+				// second user-net instance starts.
+				if ip, _, err := net.ParseCIDR(l.NetCIDR); err == nil && ip.To4() != nil {
+					b := ip.To4()
+					b[3] = 15
+					nd += fmt.Sprintf(",hostfwd=%s:127.0.0.1:%d-%s:%d", proto, f.Host, b.String(), f.Guest)
+					continue
+				}
 			}
 			nd += fmt.Sprintf(",hostfwd=%s:127.0.0.1:%d-:%d", proto, f.Host, f.Guest)
 		}
