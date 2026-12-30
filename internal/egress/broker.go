@@ -820,7 +820,7 @@ func (b *Broker) viaDialerFor(gateway string) (*TsnetClient, error) {
 func (b *Broker) checkGatewayHealth(dc *TsnetClient, gateway string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	conn, err := dc.dial(ctx, "tcp", gateway+":1081")
+	conn, err := dc.dial(ctx, "tcp", dc.gatewayAddrFor(1081))
 	if err != nil {
 		if b.audit != nil {
 			b.audit.Log("deny", "tcp", gateway, 1081, "", "gateway health check failed (2FA VPN down? try microvm gw login "+gateway+")")

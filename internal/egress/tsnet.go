@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"strconv"
 	"time"
 
 	"tailscale.com/tsnet"
@@ -23,13 +24,31 @@ type ViaDialer interface {
 type TsnetClient struct {
 	// dial is the tailnet transport: srv.Dial in production.
 	dial func(ctx context.Context, network, addr string) (net.Conn, error)
-	// gw is the gateway SOCKS5 address: the full gateway VM name
-	// plus :1080, e.g. "gw-osk:1080".
+	// gateway is the full gateway VM name (e.g. "gw-osk"). The node's
+	// tailnet hostname is "microvm-<name>" (microvm-net-start).
+	gateway string
+	// resolve returns the gateway's Tailscale IP (no port), or an
+	// error when the peer is not (yet) in the netmap. Dialing by IP
+	// avoids depending on MagicDNS; the hostname is the fallback.
+	resolve func(ctx context.Context) (string, error)
+	// gw is the fallback SOCKS5 address used when resolve is nil
+	// (tests): a literal host:port.
 	gw string
 }
 
-// gatewayAddr returns the SOCKS5 address for a gateway VM by full name.
-func gatewayAddr(name string) string { return name + ":1080" }
+// gatewayAddrFor returns the address to dial for port: the resolved
+// Tailscale IP when available, else the node's tailnet hostname.
+func (c *TsnetClient) gatewayAddrFor(port int) string {
+	if c.resolve != nil {
+		if ip, err := c.resolve(context.Background()); err == nil && ip != "" {
+			return net.JoinHostPort(ip, strconv.Itoa(port))
+		}
+	}
+	if c.gw != "" {
+		return c.gw
+	}
+	return net.JoinHostPort("microvm-"+c.gateway, strconv.Itoa(port))
+}
 
 // disableTsnetLogUpload sets the env knob tsnet's logtail enable path
 // reads (envknob.NoLogsNoSupport), so broker nodes never upload logs
@@ -52,8 +71,9 @@ func NewTsnetClient(gateway, controlURL, authKey, dir string) (*TsnetClient, err
 		return nil, fmt.Errorf("tsnet start for %s: %w", gateway, err)
 	}
 	return &TsnetClient{
-		dial: srv.Dial,
-		gw:   gatewayAddr(gateway),
+		dial:    srv.Dial,
+		gateway: gateway,
+		resolve: gatewayIPResolver(srv, gateway),
 	}, nil
 }
 
@@ -68,12 +88,35 @@ func newViaDialerForTest(proxyAddr string) *TsnetClient {
 	}
 }
 
+// gatewayIPResolver looks the gateway up in the local netmap by
+// tailnet hostname ("microvm-<name>") and returns its first
+// Tailscale IP. Dialing by IP needs no MagicDNS.
+func gatewayIPResolver(srv *tsnet.Server, gateway string) func(context.Context) (string, error) {
+	return func(ctx context.Context) (string, error) {
+		lc, err := srv.LocalClient()
+		if err != nil {
+			return "", err
+		}
+		st, err := lc.Status(ctx)
+		if err != nil {
+			return "", err
+		}
+		for _, peer := range st.Peer {
+			if peer.HostName == "microvm-"+gateway && len(peer.TailscaleIPs) > 0 {
+				return peer.TailscaleIPs[0].String(), nil
+			}
+		}
+		return "", fmt.Errorf("gateway %s not in netmap", gateway)
+	}
+}
+
 // DialSOCKS5 connects through the gateway's SOCKS5 proxy (remote DNS,
 // ATYP=0x03 for hostnames) to target ("host:port").
 func (c *TsnetClient) DialSOCKS5(ctx context.Context, target string) (net.Conn, error) {
-	conn, err := c.dial(ctx, "tcp", c.gw)
+	addr := c.gatewayAddrFor(1080)
+	conn, err := c.dial(ctx, "tcp", addr)
 	if err != nil {
-		return nil, fmt.Errorf("dial gateway %s: %w", c.gw, err)
+		return nil, fmt.Errorf("dial gateway %s: %w", addr, err)
 	}
 	if err := socks5Handshake(conn, target); err != nil {
 		conn.Close()

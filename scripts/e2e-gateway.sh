@@ -120,10 +120,10 @@ echo "== preflight: KVM + headscale"
 [ -e /dev/kvm ] || { echo "FAIL: /dev/kvm missing"; exit 1; }
 # Always test the current tree, never a stale ./microvm.
 (cd "$SCRIPT_DIR/.." && go build -o ./microvm ./cmd/microvm && go build -o ./gateway-proxy ./cmd/gateway-proxy) || { echo "FAIL: go build"; exit 1; }
-if ! curl -fsS --max-time 5 "$HS_URL/health" >/dev/null 2>&1; then
-  "$SCRIPT_DIR/headscale-local.sh" start >/dev/null
-  sleep 3
-fi
+# Always (re)start: headscale-local.sh kills any existing instance, so
+# config changes (e.g. magic_dns for broker tsnet dialing) take effect.
+"$SCRIPT_DIR/headscale-local.sh" start >/dev/null
+sleep 3
 curl -fsS --max-time 5 "$HS_URL/health" >/dev/null || { echo "FAIL: headscale not reachable at $HS_URL"; exit 1; }
 
 for vm in gw-osk gwtest gwvia; do
