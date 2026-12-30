@@ -175,9 +175,10 @@ func TestBuildArgsQGAPath(t *testing.T) {
 func TestBuildArgsRejectsControlCharsInPaths(t *testing.T) {
 	base := Launch{Name: "microvm-x", Kernel: "/k/vmlinuz", Disk: "/d/a.qcow2", Machine: "q35", CPUs: 1, Mem: 1 << 30, MaxMem: 1 << 30}
 	for field, mutate := range map[string]func(*Launch){
-		"Kernel": func(l *Launch) { l.Kernel = "/k/bad\nkernel" },
-		"Disk":   func(l *Launch) { l.Disk = "/d/bad\x00.qcow2" },
-		"Share":  func(l *Launch) { l.Shares = []Share{{HostPath: "/x\n", Tag: "t"}} },
+		"Kernel":  func(l *Launch) { l.Kernel = "/k/bad\nkernel" },
+		"Disk":    func(l *Launch) { l.Disk = "/d/bad\x00.qcow2" },
+		"QGAPath": func(l *Launch) { l.QGAPath = "/state/bad\x00qga.sock" },
+		"Share":   func(l *Launch) { l.Shares = []Share{{HostPath: "/x\n", Tag: "t"}} },
 	} {
 		l := base
 		mutate(&l)

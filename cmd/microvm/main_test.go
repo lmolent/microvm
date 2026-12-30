@@ -578,8 +578,8 @@ func TestStatusStoppedDiskOnly(t *testing.T) {
 	if report.Name != "stateonly" || report.Running {
 		t.Fatalf("report = %+v, want stateonly running:false", report)
 	}
-	if string(report.VPN) != "[]" && string(report.VPN) != "null" {
-		t.Fatalf("report.vpn = %s, want empty", report.VPN)
+	if string(report.VPN) != "[]" {
+		t.Fatalf("report.vpn = %s, want [] only (not null)", report.VPN)
 	}
 }
 

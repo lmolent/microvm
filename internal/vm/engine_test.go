@@ -242,6 +242,13 @@ func TestSnapshotVPN(t *testing.T) {
 			wantWG:  false,
 			wantOC:  "",
 		},
+		{
+			name:    "nil VM",
+			vm:      nil,
+			wantVPN: nil,
+			wantWG:  false,
+			wantOC:  "",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
