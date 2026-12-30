@@ -204,7 +204,7 @@ func templateView(t config.Spec) map[string]any {
 		put("ssh", t.SSH)
 	}
 	if t.VPN != nil {
-		put("vpn", *t.VPN)
+		put("vpn", t.VPN.String())
 	}
 	if t.VpnConf != nil {
 		put("vpn_conf", *t.VpnConf)
@@ -588,7 +588,7 @@ func runCheck(jsonFlag bool, outFmt string, diffFlag bool) error {
 			fwList = append(fwList, fmt.Sprintf("%d:%d/%s", f.Host, f.Guest, f.Proto))
 		}
 		if format != "text" {
-			rows = append(rows, checkRow{n, vm.Template, vm.CPUs, vm.Mem, vm.MaxMem, vm.VPN, vm.Init, vm.Shared, fwList})
+			rows = append(rows, checkRow{n, vm.Template, vm.CPUs, vm.Mem, vm.MaxMem, strings.Join(vm.VPN, ","), vm.Init, vm.Shared, fwList})
 			continue
 		}
 		shared := vm.Shared
@@ -606,7 +606,7 @@ func runCheck(jsonFlag bool, outFmt string, diffFlag bool) error {
 			fwds = "(none)"
 		}
 		fmt.Printf("  %-16s template=%s cpus=%d mem=%s/%s vpn=%s init=%s shared=%s forwards=%s\n",
-			n, vm.Template, vm.CPUs, humanBytes(vm.Mem), humanBytes(vm.MaxMem), vm.VPN, vm.Init, shared, fwds)
+			n, vm.Template, vm.CPUs, humanBytes(vm.Mem), humanBytes(vm.MaxMem), strings.Join(vm.VPN, ","), vm.Init, shared, fwds)
 	}
 	if format != "text" {
 		if rows == nil {

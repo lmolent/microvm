@@ -206,8 +206,8 @@ func (e *Engine) prepareArtifacts(w *startWork) error {
 		}
 		diskImg, topHash = top, th
 	}
-	if vm.VPN != "" && vm.VPN != "none" {
-		top, th, verr := recipe.StackVPN(vm.VPN, diskImg, topHash, kernelPath, logf)
+	for _, vpnKind := range vm.VPN {
+		top, th, verr := recipe.StackVPN(vpnKind, diskImg, topHash, kernelPath, logf)
 		if verr != nil {
 			return verr
 		}
@@ -385,7 +385,7 @@ func (e *Engine) stageMounts(w *startWork) (err error) {
 	// Tailscale auth key, staged into the state dir and mounted at
 	// /run/microvm-vpn in the guest for boot-time connect (see init). Keys
 	// never touch the image or recipe artifacts.
-	if vm.VPN == "wg" && vm.VpnConf != "" {
+	if vm.VPN.Has("wg") && vm.VpnConf != "" {
 		if fi, err := os.Stat(vm.VpnConf); err != nil || fi.IsDir() {
 			return fmt.Errorf("VM %q: vpn_conf %s is not a file", name, vm.VpnConf)
 		}
@@ -401,13 +401,22 @@ func (e *Engine) stageMounts(w *startWork) (err error) {
 			return err
 		}
 		shares = append(shares, qemu.Share{HostPath: vpnDir, Tag: "hostvpn"})
-	} else if vm.VPN == "tailscale" && vm.TsAuthkey != "" {
+	} else if vm.VPN.Has("tailscale") && (vm.TsAuthkey != "" || vm.Tailscale != nil) {
 		vpnDir := filepath.Join(stateDir, "vpn")
 		if err := os.MkdirAll(vpnDir, 0o700); err != nil {
 			return err
 		}
-		if err := os.WriteFile(filepath.Join(vpnDir, "ts-authkey"), []byte(vm.TsAuthkey), 0o600); err != nil {
-			return err
+		if vm.TsAuthkey != "" {
+			if err := os.WriteFile(filepath.Join(vpnDir, "ts-authkey"), []byte(vm.TsAuthkey), 0o600); err != nil {
+				return err
+			}
+		}
+		if vm.Tailscale != nil {
+			if flags := vm.Tailscale.TailscaleFlags(); len(flags) > 0 {
+				if err := os.WriteFile(filepath.Join(vpnDir, "ts-flags"), []byte(strings.Join(flags, "\n")+"\n"), 0o600); err != nil {
+					return err
+				}
+			}
 		}
 		shares = append(shares, qemu.Share{HostPath: vpnDir, Tag: "hostvpn"})
 	}
@@ -730,10 +739,10 @@ func (e *Engine) buildCmdline(w *startWork) (string, error) {
 		}
 		appendCmd += " microvm.workspace=" + vm.Shared
 	}
-	if vm.VPN != "" && vm.VPN != "none" {
-		// VPN kind for boot-time connect in init (tools come from the VPN
-		// recipe; credentials come via the hostvpn share when configured).
-		appendCmd += " microvm.vpn=" + vm.VPN
+	if len(vm.VPN) > 0 {
+		// VPN kinds for boot-time connect in init (tools come from the VPN
+		// recipes; credentials come via the hostvpn share when configured).
+		appendCmd += " microvm.vpn=" + strings.Join(vm.VPN, ",")
 	}
 	// VM name for guest-side identity (e.g. Tailscale hostname) and the
 	// initial kernel hostname (systemd reads it; busybox init also

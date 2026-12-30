@@ -388,9 +388,10 @@ else
   echo "[init] WARNING: /usr/sbin/sshd not found"
 fi
 
-# --- VPN autostart ---
+# --- VPN autostart (synchronous: MICROVM_READY waits for the tailscale
+# backend to report Running, see microvm-net-start.sh) ---
 if [ -x /usr/local/sbin/microvm-net-start ]; then
-  /usr/local/sbin/microvm-net-start >/dev/console 2>&1 &
+  /usr/local/sbin/microvm-net-start >/dev/console 2>&1
 fi
 
 # --- ACPI power button handler (clean shutdown on QMP system_powerdown) ---

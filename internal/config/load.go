@@ -394,14 +394,14 @@ func specKeys() map[string]bool {
 func (f *File) collectWarnings() {
 	for _, name := range f.sortedVMNames() {
 		vm := f.VMs[name]
-		switch vm.VPN {
-		case nil:
-		default:
-			switch *vm.VPN {
-			case "none", "wg", "tailscale", "openconnect":
-			default:
-				f.Warnings = append(f.Warnings,
-					fmt.Sprintf("VM %q: unknown vpn %q (none|wg|tailscale|openconnect)", name, *vm.VPN))
+		if vm.VPN != nil {
+			for _, v := range *vm.VPN {
+				switch v {
+				case "none", "wg", "tailscale", "openconnect":
+				default:
+					f.Warnings = append(f.Warnings,
+						fmt.Sprintf("VM %q: unknown vpn %q (none|wg|tailscale|openconnect)", name, v))
+				}
 			}
 		}
 		if vm.Init != nil {
@@ -443,10 +443,12 @@ func (f *File) collectWarnings() {
 			"deprecated: defaults.ts_authkey: — store it with `microvm secret set TS_AUTHKEY` (stdin → keyring) instead")
 	}
 	if f.Defaults.VPN != nil {
-		switch *f.Defaults.VPN {
-		case "none", "wg", "tailscale", "openconnect":
-		default:
-			f.Warnings = append(f.Warnings, fmt.Sprintf("defaults: unknown vpn %q", *f.Defaults.VPN))
+		for _, v := range *f.Defaults.VPN {
+			switch v {
+			case "none", "wg", "tailscale", "openconnect":
+			default:
+				f.Warnings = append(f.Warnings, fmt.Sprintf("defaults: unknown vpn %q", v))
+			}
 		}
 	}
 }

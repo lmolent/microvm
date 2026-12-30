@@ -17,7 +17,9 @@ WS=$(busybox cat /proc/cmdline 2>/dev/null | busybox tr ' ' '\n' | busybox sed -
 [ -n "$WS" ] || WS=/workspace
 VPN_DIR=/run/microvm-vpn
 
-case "$MODE" in
+# MODE may be a comma-separated list (vpn: [tailscale, openconnect]).
+for _mode in $(busybox printf '%s' "$MODE" | busybox tr ',' ' '); do
+case "$_mode" in
   wg)
     if ! command -v wg-quick >/dev/null 2>&1; then
       echo "[net] wireguard-tools missing, skipping"
@@ -46,18 +48,39 @@ case "$MODE" in
     for _k in "$VPN_DIR"/ts-authkey "$WS"/tailscale-authkey; do
       [ -f "$_k" ] && KEYFILE="$_k" && break
     done
+    # Flags from the hostvpn ts-flags file (tailscale: block in config)
+    # or $TS_LOGIN_SERVER; one flag per line, passed through verbatim.
+    FLAGS=""
+    if [ -f "$VPN_DIR/ts-flags" ]; then
+      FLAGS=$(busybox cat "$VPN_DIR/ts-flags")
+    elif [ -n "${TS_LOGIN_SERVER:-}" ]; then
+      FLAGS="--login-server=$TS_LOGIN_SERVER"
+    fi
     if [ -n "$KEYFILE" ]; then
       KEY=$(tr -d '\n' <"$KEYFILE")
-      tailscale up --authkey="$KEY" --hostname="microvm-$HOST" 2>&1 | sed 's/^/[net] /'
+      # shellcheck disable=SC2086
+      tailscale up --authkey="$KEY" --hostname="microvm-$HOST" $FLAGS 2>&1 | sed 's/^/[net] /'
     else
       echo "[net] no ts-authkey — running 'tailscale up' (login URL below)"
-      tailscale up 2>&1 | sed 's/^/[net] /'
+      # shellcheck disable=SC2086
+      tailscale up $FLAGS 2>&1 | sed 's/^/[net] /'
     fi
+    # Gate MICROVM_READY on the backend actually being up (15s max).
+    _i=0
+    while [ "$_i" -lt 15 ]; do
+      if tailscale status --json 2>/dev/null | busybox grep -q '"BackendState": *"Running"'; then
+        break
+      fi
+      busybox sleep 1
+      _i=$((_i + 1))
+    done
+    tailscale status --json 2>/dev/null | busybox grep -q '"BackendState": *"Running"' \
+      || echo "[net] WARNING: tailscale backend not Running after 15s"
     ;;
   openconnect)
     echo "[net] openconnect ready (manual connect: sudo openconnect --protocol=fortinet <server>)"
     ;;
   *)
-    exit 0
     ;;
 esac
+done

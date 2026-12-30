@@ -62,7 +62,7 @@ type Launch struct {
 	// EgressSock, when set, replaces the user-mode netdev with a stream
 	// netdev to the host egress broker (egress: balanced|deny). Host
 	// forwards are then served by the broker, not QEMU.
-	EgressSock   string
+	EgressSock string
 }
 
 // qprop escapes a value embedded in a comma-separated QEMU property

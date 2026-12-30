@@ -28,7 +28,7 @@ func injectTsAuthkey(e *vm.Engine, name string) {
 		return
 	}
 	v, err := e.Loaded.Merge(name)
-	if err != nil || v.VPN != "tailscale" || v.TsAuthkey != "" {
+	if err != nil || !v.VPN.Has("tailscale") || v.TsAuthkey != "" {
 		return
 	}
 	scopes := []secrets.Scope{{Kind: "vm", Name: name}}

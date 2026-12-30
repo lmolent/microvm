@@ -233,7 +233,7 @@ func (l *Loaded) Merge(name string) (*VM, error) {
 		Mem:       sizePtr(DefaultMem),
 		MaxMem:    sizePtr(DefaultMaxMem),
 		SSH:       &SSHSpec{User: DefaultUser},
-		VPN:       strPtr(DefaultVPN),
+		VPN:       &VPNList{DefaultVPN},
 		Init:      strPtr(DefaultInit),
 		GroupApps: boolPtr(true),
 		Egress:    strPtr("open"),
@@ -433,7 +433,7 @@ func (l *Loaded) Merge(name string) (*VM, error) {
 		MaxMem:     int64(*spec.MaxMem),
 		Forwards:   spec.Forwards,
 		SSH:        *spec.SSH,
-		VPN:        *spec.VPN,
+		VPN:        spec.VPN.Active(),
 		Init:       *spec.Init,
 		Kernel:     KernelSpec{},
 		Machine:    DefaultMachine,
@@ -666,6 +666,9 @@ func mergeSpec(dst *Spec, src Spec) {
 	}
 	if src.VPN != nil {
 		dst.VPN = src.VPN
+	}
+	if src.Tailscale != nil {
+		dst.Tailscale = src.Tailscale
 	}
 	if src.VpnConf != nil {
 		dst.VpnConf = src.VpnConf

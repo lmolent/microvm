@@ -348,7 +348,7 @@ func runRun(posArgs, cmdArgs []string, rf *runFlags, flagSet map[string]bool) er
 			spec.MaxMem = m2s(int(maxMem))
 		}
 		if flagSet["vpn"] || flagSet["v"] {
-			spec.VPN = strPtr(rf.vpn)
+			spec.VPN = &config.VPNList{rf.vpn}
 		}
 		if flagSet["init"] {
 			spec.Init = strPtr(rf.initMode)

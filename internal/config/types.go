@@ -75,7 +75,8 @@ type Spec struct {
 	Forwards     []Forward         `yaml:"forwards"`
 	SSH          *SSHSpec          `yaml:"ssh"`
 	SSHAgentKeys []string          `yaml:"ssh_agent_keys"` // pubkey files exposed via filtered SSH agent proxy
-	VPN          *string           `yaml:"vpn"`            // none | wg | tailscale | openconnect (selects a built-in VPN recipe)
+	VPN          *VPNList          `yaml:"vpn"`            // none | wg | tailscale | openconnect, or a list of them
+	Tailscale    *TailscaleSpec    `yaml:"tailscale"`      // Headscale/tailscale options (login_server, routes, tags, ...)
 	VpnConf      *string           `yaml:"vpn_conf"`       // wg: host path to a wg*.conf, delivered read-only into the guest
 	TsAuthkey    *string           `yaml:"ts_authkey"`     // tailscale: auth key for boot-time `tailscale up`
 	// Command is the default session command (from a template or the VM);
@@ -684,7 +685,8 @@ type VM struct {
 	Forwards       []Forward
 	SSH            SSHSpec
 	SSHAgentKeys   []string
-	VPN            string
+	VPN            VPNList // active VPN kinds (none filtered out)
+	Tailscale      *TailscaleSpec
 	VpnConf        string // wg: host path to the WireGuard config ("" = none)
 	TsAuthkey      string // tailscale: auth key for boot-time `tailscale up` ("" = none)
 	Command        string // default session command ("" = interactive shell)
