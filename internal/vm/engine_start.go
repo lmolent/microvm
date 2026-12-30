@@ -1083,6 +1083,34 @@ func startEgressBroker(w *startWork) error {
 		secretW.Close()
 		return fmt.Errorf("VM %q: egress CA pipe: %w", w.name, err)
 	}
+	// tsnet via config (fd 6): only when the VM routes via a gateway.
+	var viaR, viaW *os.File
+	var viaCfg *viaPipeConfig
+	if needsVia(w.vm) {
+		viaR, viaW, err = os.Pipe()
+		if err != nil {
+			secretR.Close()
+			secretW.Close()
+			caR.Close()
+			caW.Close()
+			return fmt.Errorf("VM %q: egress via pipe: %w", w.name, err)
+		}
+		authKey, ok := resolveViaAuthKey(w.vm)
+		if !ok {
+			viaR.Close()
+			viaW.Close()
+			secretR.Close()
+			secretW.Close()
+			caR.Close()
+			caW.Close()
+			return fmt.Errorf("VM %q: via: headscale requires TS_AUTHKEY (secret store or environment)", w.name)
+		}
+		controlURL := ""
+		if w.vm.Tailscale != nil {
+			controlURL = w.vm.Tailscale.LoginServer
+		}
+		viaCfg = &viaPipeConfig{ControlURL: controlURL, AuthKey: authKey}
+	}
 	sockPath := filepath.Join(dir, "net.sock")
 	os.Remove(sockPath)
 	ln, err := net.Listen("unix", sockPath)
@@ -1110,7 +1138,7 @@ func startEgressBroker(w *startWork) error {
 	}
 	exe, _ := os.Executable()
 	cmd := exec.Command(exe, "egress-broker", dir)
-	cmd.ExtraFiles = []*os.File{lf, secretR, caR}
+	cmd.ExtraFiles = append([]*os.File{lf, secretR, caR}, viaFiles(viaR)...)
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
@@ -1120,6 +1148,7 @@ func startEgressBroker(w *startWork) error {
 		secretW.Close()
 		caR.Close()
 		caW.Close()
+		closeVia(viaR, viaW)
 		logFile.Close()
 		ln.Close()
 		return fmt.Errorf("VM %q: start egress broker: %w", w.name, err)
@@ -1131,6 +1160,7 @@ func startEgressBroker(w *startWork) error {
 		secretW.Close()
 		caR.Close()
 		caW.Close()
+		closeVia(viaR, viaW)
 		logFile.Close()
 		ln.Close()
 		return fmt.Errorf("VM %q: write broker pid: %w", w.name, err)
@@ -1144,13 +1174,19 @@ func startEgressBroker(w *startWork) error {
 	go func() {
 		defer secretW.Close()
 		defer caW.Close()
+		defer closeVia(nil, viaW)
 		_ = egress.WriteSecretPipe(secretW, bindings)
 		if ca != nil {
 			_ = ca.WriteCAPipe(caW)
 		}
+		if viaCfg != nil {
+			data, _ := json.Marshal(viaCfg)
+			_, _ = viaW.Write(append(data, '\n'))
+		}
 	}()
 	secretR.Close()
 	caR.Close()
+	closeVia(viaR, nil)
 	w.egressSock = sockPath
 	return nil
 }
@@ -1276,4 +1312,53 @@ func stagedCount(filesDir string) int {
 		return 0
 	}
 	return strings.Count(string(data), "\n")
+}
+
+// viaPipeConfig is the JSON handed to the broker on fd 6.
+type viaPipeConfig struct {
+	ControlURL string `json:"control_url,omitempty"`
+	AuthKey    string `json:"auth_key"`
+}
+
+func needsVia(vm *config.VM) bool {
+	if vm.Via != "" {
+		return true
+	}
+	for _, r := range vm.EgressRoutes {
+		if strings.HasPrefix(r.Via, "headscale:") {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveViaAuthKey(vm *config.VM) (string, bool) {
+	var scopes []secrets.Scope
+	if vm.Name != "" {
+		scopes = append(scopes, secrets.Scope{Kind: "vm", Name: vm.Name})
+	}
+	if vm.Group != "" {
+		scopes = append(scopes, secrets.Scope{Kind: "group", Name: vm.Group})
+	}
+	scopes = append(scopes, secrets.Scope{})
+	if v, _, ok := secrets.Lookup("TS_AUTHKEY", scopes); ok {
+		return v, true
+	}
+	return os.LookupEnv("TS_AUTHKEY")
+}
+
+func viaFiles(r *os.File) []*os.File {
+	if r == nil {
+		return nil
+	}
+	return []*os.File{r}
+}
+
+func closeVia(r, w *os.File) {
+	if r != nil {
+		r.Close()
+	}
+	if w != nil {
+		w.Close()
+	}
 }

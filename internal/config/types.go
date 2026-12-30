@@ -102,6 +102,8 @@ type Spec struct {
 	IdleTimeout    *string                 `yaml:"idle_timeout"`     // e.g. "15m": power off after this long with no SSH session
 	Gateway        *GatewaySpec            `yaml:"gateway"`          // customer VPN gateway VM declaration
 	CaCerts        []string                `yaml:"ca_certs"`         // host PEM files trusted upstream + delivered to guest
+	Via            *string                 `yaml:"via"`              // headscale:<client> — route via a gateway VM
+	EgressRoutes   []EgressRoute           `yaml:"egress_routes"`    // per-domain/CIDR routing via gateways
 	Ephemeral      *bool                   `yaml:"ephemeral"`        // true = run on a snapshot of the base image; disk changes are discarded on stop
 	GUI            *bool                   `yaml:"gui"`              // gui profile: virtio-gpu + sound + GUI kernel
 	WindowColor    *string                 `yaml:"window_color"`     // gui: per-VM headerbar tint (palette name or #hex)
@@ -718,6 +720,8 @@ type VM struct {
 	IdleTimeout    string // e.g. "15m" ("" = never idle-poweroff)
 	Gateway        *GatewaySpec
 	CaCerts        []string
+	Via            string
+	EgressRoutes   []EgressRoute
 	Source         string // human provenance of the merged fields
 }
 

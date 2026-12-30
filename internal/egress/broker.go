@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -74,6 +75,9 @@ type Broker struct {
 	secrets      []SecretBinding
 	upstreamTLS  *tls.Config // test hook; nil = system roots
 	upstreamPort int         // test hook; 0 = 443
+	viaOpts      BrokerOpts
+	viaDialers   map[string]*TsnetClient
+	viaMu        sync.Mutex
 	conn         net.Conn
 
 	mu        sync.Mutex
@@ -88,8 +92,11 @@ type Broker struct {
 
 // BrokerOpts carries P2 material handed from Engine.Start.
 type BrokerOpts struct {
-	Secrets []SecretBinding
-	CA      *VMCA
+	Secrets       []SecretBinding
+	CA            *VMCA
+	ViaAuthKey    string
+	ViaControlURL string
+	ViaStateDir   string
 }
 
 // RunBroker serves one QEMU stream connection until it closes.
@@ -101,7 +108,8 @@ func RunBroker(conn net.Conn, p Policy, dir string, opts BrokerOpts) error {
 	defer audit.Close()
 	b := &Broker{
 		policy: &p, fakeIP: NewFakeIPAllocator(), audit: audit, conn: conn,
-		checkIP: (&p).CheckIP, ca: opts.CA, secrets: opts.Secrets,
+		checkIP: (&p).CheckIP, ca: opts.CA, secrets: opts.Secrets, viaOpts: opts,
+		viaDialers:  map[string]*TsnetClient{},
 		upstreamTLS: upstreamTLSConfig(p.CaCerts),
 		conns:       map[connKey]*guestConn{},
 		tcpSem:      make(chan struct{}, 512), udpSem: make(chan struct{}, 256),
@@ -745,6 +753,64 @@ func (b *Broker) dialUpstreamChecked(host string, port int, checkIP bool) (net.C
 		return dialViaProxy(d, proxyURL, target)
 	}
 	return d.DialContext(context.Background(), "tcp", target)
+}
+
+// dialRouted dials host:port, preferring an egress_routes gateway when
+// one matches (tsnet -> gw-<client>:1080 SOCKS5).
+func (b *Broker) dialRouted(host string, port int) (net.Conn, error) {
+	for _, r := range b.policy.Routes {
+		if r.Rule.Matches(host, port) {
+			client := ClientOf(r.Via)
+			dc, err := b.viaDialerFor(client)
+			if err != nil {
+				return nil, err
+			}
+			return dc.DialSOCKS5(context.Background(), net.JoinHostPort(host, strconv.Itoa(port)))
+		}
+	}
+	return b.dialUpstream(host, port)
+}
+
+// viaDialerFor returns (creating on first use) the tsnet client for a
+// gateway client. With no auth key configured it fails closed.
+func (b *Broker) viaDialerFor(client string) (*TsnetClient, error) {
+	b.viaMu.Lock()
+	defer b.viaMu.Unlock()
+	if dc, ok := b.viaDialers[client]; ok {
+		return dc, nil
+	}
+	if b.viaOpts.ViaAuthKey == "" {
+		return nil, fmt.Errorf("egress_routes via headscale:%s: no TS_AUTHKEY configured", client)
+	}
+	dc, err := NewTsnetClient(client, b.viaOpts.ViaControlURL, b.viaOpts.ViaAuthKey,
+		filepath.Join(b.viaOpts.ViaStateDir, client))
+	if err != nil {
+		return nil, err
+	}
+	b.viaDialers[client] = dc
+	go b.checkGatewayHealth(dc, client)
+	return dc, nil
+}
+
+// checkGatewayHealth pings gw-<client>:1081/health over tsnet; a dead
+// gateway (2FA VPN down) is surfaced in the audit log.
+func (b *Broker) checkGatewayHealth(dc *TsnetClient, client string) {
+	conn, err := dc.dial(context.Background(), "tcp", "gw-"+client+":1081")
+	if err != nil {
+		if b.audit != nil {
+			b.audit.Log("deny", "tcp", "gw-"+client, 1081, "", "gateway health check failed (2FA VPN down? try microvm gw login "+client+")")
+		}
+		return
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	_, _ = conn.Write([]byte("GET /health HTTP/1.0\r\nHost: gw-" + client + ":1081\r\n\r\n"))
+	buf := make([]byte, 64)
+	if _, err := conn.Read(buf); err != nil {
+		if b.audit != nil {
+			b.audit.Log("deny", "tcp", "gw-"+client, 1081, "", "gateway health check: no response")
+		}
+	}
 }
 
 // dialViaProxy opens a CONNECT tunnel through an HTTP proxy.

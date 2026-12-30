@@ -542,6 +542,10 @@ func (l *Loaded) Merge(name string) (*VM, error) {
 	}
 	vm.Gateway = spec.Gateway
 	vm.CaCerts = spec.CaCerts
+	vm.EgressRoutes = spec.EgressRoutes
+	if spec.Via != nil {
+		vm.Via = *spec.Via
+	}
 	vm.Apps = spec.Apps
 	for i := range vm.SSH.Keys {
 		p, err := ExpandPath(vm.SSH.Keys[i])
@@ -760,6 +764,12 @@ func mergeSpec(dst *Spec, src Spec) {
 	}
 	if len(src.CaCerts) > 0 {
 		dst.CaCerts = append(dst.CaCerts, src.CaCerts...)
+	}
+	if src.Via != nil {
+		dst.Via = src.Via
+	}
+	if len(src.EgressRoutes) > 0 {
+		dst.EgressRoutes = append(dst.EgressRoutes, src.EgressRoutes...)
 	}
 	if len(src.SSHAgentKeys) > 0 {
 		dst.SSHAgentKeys = append(dst.SSHAgentKeys, src.SSHAgentKeys...)

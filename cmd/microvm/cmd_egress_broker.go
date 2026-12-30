@@ -53,6 +53,21 @@ func newEgressBrokerCmd() *cobra.Command {
 				}
 				opts.CA = ca
 			}
+			if f6 := os.NewFile(6, "egress-via"); f6 != nil {
+				defer f6.Close()
+				data, err := io.ReadAll(f6)
+				if err == nil && len(bytes.TrimSpace(data)) > 0 {
+					var vc struct {
+						ControlURL string `json:"control_url"`
+						AuthKey    string `json:"auth_key"`
+					}
+					if err := json.Unmarshal(data, &vc); err == nil {
+						opts.ViaControlURL = vc.ControlURL
+						opts.ViaAuthKey = vc.AuthKey
+						opts.ViaStateDir = filepath.Join(args[0], "tsnet")
+					}
+				}
+			}
 			conn, err := ln.Accept()
 			if err != nil {
 				return fmt.Errorf("egress-broker: accept: %w", err)

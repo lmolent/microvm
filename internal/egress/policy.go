@@ -19,6 +19,7 @@ type Rule struct {
 	CIDR    *net.IPNet
 	Port    int // 0 = rule has no explicit port
 	HasPort bool
+	AnyPort bool // CIDR routes only: match any port
 	Raw     string
 }
 
@@ -56,9 +57,10 @@ func ParseRule(s string) (Rule, error) {
 }
 
 // Matches reports whether the rule covers host:port. A rule without an
-// explicit port covers port 443 only (D8).
+// explicit port covers port 443 only (D8), unless AnyPort is set
+// (CIDR egress_routes, which span customer networks on any port).
 func (r Rule) Matches(host string, port int) bool {
-	if !r.HasPort && port != 443 {
+	if !r.HasPort && !r.AnyPort && port != 443 {
 		return false
 	}
 	if r.HasPort && r.Port != port {
@@ -95,6 +97,7 @@ type Policy struct {
 	UDPAllow     []Rule
 	HostServices []Rule
 	CaCerts      []string
+	Routes       []Route
 	Forwards     []Forward
 }
 
@@ -149,13 +152,30 @@ func FromVM(vm *config.VM) (Policy, error) {
 	if err != nil {
 		return Policy{}, err
 	}
+	routes := RouteTable{}
+	for _, e := range vm.EgressRoutes {
+		rt, err := ParseRoutes([]struct {
+			Match string
+			Via   string
+		}{{Match: e.Match, Via: e.Via}})
+		if err != nil {
+			return Policy{}, err
+		}
+		routes.Routes = append(routes.Routes, rt.Routes...)
+	}
+	if vm.Via != "" {
+		// VM-level via is the catch-all fallback route.
+		if r, err := ParseRule("*"); err == nil {
+			routes.Routes = append(routes.Routes, Route{Rule: r, Via: vm.Via})
+		}
+	}
 	forwards := make([]Forward, 0, len(vm.Forwards))
 	for _, f := range vm.Forwards {
 		forwards = append(forwards, Forward{Host: f.Host, Guest: f.Guest, Proto: f.Proto})
 	}
 	return Policy{
 		VM: vm.Name, Mode: vm.Egress, Allow: allow, Deny: deny,
-		UDP: vm.EgressUDP, UDPAllow: udpAllow, HostServices: hostServices, CaCerts: vm.CaCerts, Forwards: forwards,
+		UDP: vm.EgressUDP, UDPAllow: udpAllow, HostServices: hostServices, CaCerts: vm.CaCerts, Routes: routes.Routes, Forwards: forwards,
 	}, nil
 }
 
