@@ -47,6 +47,25 @@ templates:
       - ~/.config/opencode/opencode.json:copy?
       - ~/.local/share/opencode/auth.json:seed?
 
+  claude:
+    egress: balanced
+    mise: [claude]
+    command: claude
+    mounts:
+      - ~/.claude/skills:ro?
+      - ~/.claude/settings.json:copy?
+      - ~/.claude/CLAUDE.md:copy?
+      - ~/.claude/.credentials.json:seed?
+      - ~/.claude.json:seed?
+
+  codex:
+    egress: balanced
+    mise: [codex]
+    command: codex
+    mounts:
+      - ~/.codex/config.toml:copy?
+      - ~/.codex/auth.json:seed?
+
   agy:
     egress: balanced
     mise: [agy]
