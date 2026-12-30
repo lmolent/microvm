@@ -278,26 +278,40 @@ func runRm(pos []string, all, force, dryRun bool) error {
 // Mutating actions require the VM to be stopped (qemu-img refuses an in-use image).
 
 func newSnapshotCmd() *cobra.Command {
-	return &cobra.Command{
-		Use:     "snapshot <vm> [list | create <tag> | restore <tag> | delete <tag>]",
-		Short:   "Manage qcow2 snapshots of a VM's disk overlay",
-		Long:    "Manage qcow2 snapshots of a VM's disk overlay. The VM must be stopped to create, restore or delete.",
-		Example: `  microvm snapshot devbox create before-upgrade`,
-		Args:    cobra.RangeArgs(1, 3),
-		RunE:    func(cmd *cobra.Command, args []string) error { return runSnapshot(args) },
+	cmd := &cobra.Command{
+		Use:   "snapshot",
+		Short: "Manage qcow2 snapshots of a VM's disk overlay",
+		Long:  "Manage qcow2 snapshots of a VM's disk overlay. The VM must be stopped to create, restore or delete.",
 	}
+	list := &cobra.Command{
+		Use:   "list <vm>",
+		Short: "List snapshots of a VM's disk overlay",
+		Args:  cobra.ExactArgs(1),
+		RunE:  func(cmd *cobra.Command, args []string) error { return runSnapshot(args[0], "list", "") },
+	}
+	create := &cobra.Command{
+		Use:   "create <vm> <tag>",
+		Short: "Create a snapshot of a VM's disk overlay",
+		Args:  cobra.ExactArgs(2),
+		RunE:  func(cmd *cobra.Command, args []string) error { return runSnapshot(args[0], "create", args[1]) },
+	}
+	restore := &cobra.Command{
+		Use:   "restore <vm> <tag>",
+		Short: "Restore a snapshot of a VM's disk overlay",
+		Args:  cobra.ExactArgs(2),
+		RunE:  func(cmd *cobra.Command, args []string) error { return runSnapshot(args[0], "restore", args[1]) },
+	}
+	deleteCmd := &cobra.Command{
+		Use:   "delete <vm> <tag>",
+		Short: "Delete a snapshot of a VM's disk overlay",
+		Args:  cobra.ExactArgs(2),
+		RunE:  func(cmd *cobra.Command, args []string) error { return runSnapshot(args[0], "delete", args[1]) },
+	}
+	cmd.AddCommand(list, create, restore, deleteCmd)
+	return cmd
 }
 
-func runSnapshot(pos []string) error {
-	name := pos[0]
-	sub := "list"
-	tag := ""
-	if len(pos) > 1 {
-		sub = pos[1]
-	}
-	if len(pos) > 2 {
-		tag = pos[2]
-	}
+func runSnapshot(name, sub, tag string) error {
 	overlay := filepath.Join(paths.VMStateDir(name), "disk.qcow2")
 	if _, err := os.Stat(overlay); err != nil {
 		return fmt.Errorf("VM %q has no disk overlay yet — start it once first", name)
@@ -307,21 +321,18 @@ func runSnapshot(pos []string) error {
 	if st := vm.LoadState(name); st.Running() {
 		return fmt.Errorf("VM %q is running — stop it before snapshot %s", name, sub)
 	}
-	if sub != "list" && tag == "" {
-		return usageErr("usage: microvm snapshot %s %s <tag>", name, sub)
-	}
 	var cmdArgs []string
 	verb := ""
 	switch sub {
 	case "list":
 		cmdArgs = []string{"snapshot", "-l", overlay}
-	case "save", "create":
+	case "create":
 		cmdArgs = []string{"snapshot", "-c", tag, overlay}
 		verb = "created"
 	case "restore":
 		cmdArgs = []string{"snapshot", "-a", tag, overlay}
 		verb = "restored"
-	case "rm", "delete":
+	case "delete":
 		cmdArgs = []string{"snapshot", "-d", tag, overlay}
 		verb = "removed"
 	default:
@@ -347,10 +358,10 @@ func newListCmd() *cobra.Command {
 	var outFmt string
 	var all bool
 	cmd := &cobra.Command{
-		Use:     "ls",
+		Use: "ls",
 
-		Short:   "List sandboxes (running first)",
-		Long:    "List sandboxes, running first. With -a/--all, also show VMs known only from their state directory (created from other projects), marked SOURCE=state.",
+		Short: "List sandboxes (running first)",
+		Long:  "List sandboxes, running first. With -a/--all, also show VMs known only from their state directory (created from other projects), marked SOURCE=state.",
 		Example: `  microvm ls
   microvm ls -a
   microvm ls -o json`,
@@ -649,13 +660,13 @@ func setShared(e *vm.Engine, name, dir string) {
 
 func newMemCmd() *cobra.Command {
 	return &cobra.Command{
-		Use:     "mem <vm> <size|stats>",
-		Short:   "Resize a VM's memory (balloon or virtio-mem) or show balloon stats",
-		Long:    "For balloon-mode VMs: set the virtio-balloon size (guest gives up that much memory) or show balloon stats. For virtio-mem VMs: resize the requested memory (host-side QMP qom-set).",
+		Use:   "mem <vm> <size|stats>",
+		Short: "Resize a VM's memory (balloon or virtio-mem) or show balloon stats",
+		Long:  "For balloon-mode VMs: set the virtio-balloon size (guest gives up that much memory) or show balloon stats. For virtio-mem VMs: resize the requested memory (host-side QMP qom-set).",
 		Example: `  microvm mem devbox 512M
   microvm mem devbox stats`,
-		Args:   cobra.ExactArgs(2),
-		RunE:   func(cmd *cobra.Command, args []string) error { return runMem(args) },
+		Args: cobra.ExactArgs(2),
+		RunE: func(cmd *cobra.Command, args []string) error { return runMem(args) },
 	}
 }
 

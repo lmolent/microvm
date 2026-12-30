@@ -30,10 +30,10 @@ import (
 func newShellCmd() *cobra.Command {
 	var timeFlag bool
 	cmd := &cobra.Command{
-		Use:     "shell [vm]",
+		Use: "shell [vm]",
 
-		Short:   "Attach the serial console (starts the VM if needed)",
-		Long:    "Attach the serial console (Ctrl-] to detach); starts the VM if needed. Without a name: project mode.",
+		Short: "Attach the serial console (starts the VM if needed)",
+		Long:  "Attach the serial console (Ctrl-] to detach); starts the VM if needed. Without a name: project mode.",
 		Example: `  microvm shell devbox
   microvm shell`,
 		Args: cobra.MaximumNArgs(1),
@@ -183,9 +183,10 @@ func newSSHCmd() *cobra.Command {
 	}
 	cmd.AddCommand(
 		&cobra.Command{
-			Use:   "config-install",
-			Short: "Install the generated ssh_config include in ~/.ssh/config",
-			Args:  cobra.NoArgs,
+			Use:    "config-install",
+			Hidden: true,
+			Short:  "Install the generated ssh_config include in ~/.ssh/config",
+			Args:   cobra.NoArgs,
 			RunE: func(cmd *cobra.Command, args []string) error {
 				e, err := newEngine()
 				if err != nil {
@@ -195,15 +196,17 @@ func newSSHCmd() *cobra.Command {
 			},
 		},
 		&cobra.Command{
-			Use:   "config-uninstall",
-			Short: "Remove the generated ssh_config include from ~/.ssh/config",
-			Args:  cobra.NoArgs,
-			RunE:  func(cmd *cobra.Command, args []string) error { return sshcfg.Uninstall() },
+			Use:    "config-uninstall",
+			Hidden: true,
+			Short:  "Remove the generated ssh_config include from ~/.ssh/config",
+			Args:   cobra.NoArgs,
+			RunE:   func(cmd *cobra.Command, args []string) error { return sshcfg.Uninstall() },
 		},
 		&cobra.Command{
-			Use:   "refresh",
-			Short: "Regenerate the generated ssh_config",
-			Args:  cobra.NoArgs,
+			Use:    "refresh",
+			Hidden: true,
+			Short:  "Regenerate the generated ssh_config",
+			Args:   cobra.NoArgs,
 			RunE: func(cmd *cobra.Command, args []string) error {
 				e, err := newEngine()
 				if err != nil {
@@ -224,9 +227,10 @@ func newSSHCmd() *cobra.Command {
 
 func newSSHKeyCmd() *cobra.Command {
 	cmd := &cobra.Command{
-		Use:   "key",
-		Short: "Manage staged ssh keys for a VM",
-		Args:  cobra.NoArgs,
+		Use:    "key",
+		Hidden: true,
+		Short:  "Manage staged ssh keys for a VM",
+		Args:   cobra.NoArgs,
 	}
 	add := &cobra.Command{
 		Use:   "add <vm> <pubkey-file>",
@@ -1087,19 +1091,19 @@ func runAttach(name string, workdir string, envFlags, envFiles envList, shellFla
 // command's own status (127 = command not found, from the guest shell).
 
 func newExecCmd() *cobra.Command {
-	var tty bool
+	var tty, keep bool
 	var workdir string
 	var envFlags, envFiles envList
 	cmd := &cobra.Command{
-		Use:     "exec [-t] [-w dir] [-e K=V] [--env-file f] <vm> [-- command...]",
+		Use:     "exec [-t] [--keep] [-w dir] [-e K=V] [--env-file f] <vm> [-- command...]",
 		Short:   "Run a command in a VM and propagate its exit code",
-		Long:    "Run a command in a VM's workspace and propagate its exit code (125 = infra failure, e.g. VM not running).",
+		Long:    "Run a command in a VM's workspace and propagate its exit code (125 = infra failure, e.g. VM not running). A VM started by exec stops afterwards unless --keep is given; a VM that was already running stays running.",
 		Example: `  microvm exec devbox -- make test`,
 		Args:    cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			before, cmdArgs := splitDashDash(args)
 			if len(before) == 0 {
-				return usageErr("usage: microvm exec [-t] [-w dir] [-e K=V] [--env-file f] <vm> [-- command...]")
+				return usageErr("usage: microvm exec [-t] [--keep] [-w dir] [-e K=V] [--env-file f] <vm> [-- command...]")
 			}
 			name := before[0]
 			// Positional tokens after the VM name (without --) are treated
@@ -1107,17 +1111,18 @@ func newExecCmd() *cobra.Command {
 			if len(cmdArgs) == 0 {
 				cmdArgs = before[1:]
 			}
-			return runExec(name, cmdArgs, tty, workdir, envFlags, envFiles)
+			return runExec(name, cmdArgs, tty, keep, workdir, envFlags, envFiles)
 		},
 	}
 	cmd.Flags().BoolVarP(&tty, "tty", "t", false, "allocate a pseudo-TTY")
+	cmd.Flags().BoolVar(&keep, "keep", false, "leave a VM started by exec running after the command")
 	cmd.Flags().StringVarP(&workdir, "workdir", "w", "", "working directory inside the sandbox")
 	cmd.Flags().VarP(&envFlags, "env", "e", "environment variable KEY=VALUE (repeatable)")
 	cmd.Flags().Var(&envFiles, "env-file", "env file with KEY=VALUE lines (repeatable)")
 	return cmd
 }
 
-func runExec(name string, cmdArgs []string, tty bool, workdir string, envFlags, envFiles envList) error {
+func runExec(name string, cmdArgs []string, tty, keep bool, workdir string, envFlags, envFiles envList) error {
 	{
 		_ = tty
 		e, err := newEngine()
@@ -1166,6 +1171,9 @@ func runExec(name string, cmdArgs []string, tty bool, workdir string, envFlags, 
 			workspace: guestWorkspace(v), workdir: workdir,
 			command: quoteArgs(cmdArgs), tty: tty, env: sessionEnv,
 		})
+		if startedByUs && !keep {
+			_ = e.Stop(name)
+		}
 		if serr != nil {
 			return serr
 		}

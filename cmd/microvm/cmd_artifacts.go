@@ -19,32 +19,20 @@ import (
 )
 
 func newKernelCmd() *cobra.Command {
+	var jsonFlag bool
+	var outFmt string
 	cmd := &cobra.Command{
 		Use:   "kernel",
 		Short: "Show cached guest kernels",
 		Long:  "Show cached guest kernels. Building a kernel is done outside the binary (`make kernel`).",
-		Example: `  microvm kernel status
-  microvm kernel list -o json`,
+		Example: `  microvm kernel
+  microvm kernel -o json`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runKernelList("status", false, "text")
+			return runKernelList("status", jsonFlag, outFmt)
 		},
 	}
-	for _, sub := range []string{"status", "list"} {
-		sub := sub
-		var jsonFlag bool
-		var outFmt string
-		c := &cobra.Command{
-			Use:   sub,
-			Short: "List cached kernels",
-			Args:  cobra.NoArgs,
-			RunE: func(cmd *cobra.Command, args []string) error {
-				return runKernelList(sub, jsonFlag, outFmt)
-			},
-		}
-		addOutputFlags(c, &jsonFlag, &outFmt)
-		cmd.AddCommand(c)
-	}
+	addOutputFlags(cmd, &jsonFlag, &outFmt)
 	var dryRun bool
 	prune := &cobra.Command{
 		Use:     "prune",
@@ -144,29 +132,20 @@ func runKernelPrune(dryRun bool) error {
 // (`make image`), so there is no `image build` subcommand.
 
 func newImageCmd() *cobra.Command {
+	var jsonFlag bool
+	var outFmt string
 	cmd := &cobra.Command{
 		Use:   "image",
 		Short: "List cached guest rootfs images",
 		Long:  "List cached guest rootfs images, or prune unreferenced base images. Building images is done outside the binary (`make image`).",
-		Example: `  microvm image ls
+		Example: `  microvm image
   microvm image prune --dry-run`,
 		Args: cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			return runImageList(false, "text")
-		},
-	}
-	var jsonFlag bool
-	var outFmt string
-	ls := &cobra.Command{
-		Use:     "ls",
-
-		Short:   "List cached guest rootfs images",
-		Args:    cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runImageList(jsonFlag, outFmt)
 		},
 	}
-	addOutputFlags(ls, &jsonFlag, &outFmt)
+	addOutputFlags(cmd, &jsonFlag, &outFmt)
 	var dryRun bool
 	prune := &cobra.Command{
 		Use:     "prune",
@@ -177,7 +156,7 @@ func newImageCmd() *cobra.Command {
 		RunE:    func(cmd *cobra.Command, args []string) error { return runImagePrune(dryRun) },
 	}
 	prune.Flags().BoolVarP(&dryRun, "dry-run", "n", false, "show what would be deleted, without deleting it")
-	cmd.AddCommand(ls, prune)
+	cmd.AddCommand(prune)
 	return cmd
 }
 

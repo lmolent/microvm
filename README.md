@@ -328,7 +328,7 @@ overridden per-user at `~/.local/share/microvm/templates/` or system-wide
 at `/usr/share/microvm/templates/`. List them with `microvm template list`,
 inspect one with `microvm template show <name>`.
 
-Commands: `microvm check` (validate + show merged VMs, exit 1 on failure),
+Commands: `microvm config check` (validate + show merged VMs, exit 1 on failure),
 `list`/`ls`, `status`, `start`, `stop`, `logs`, `shell`/`console`,
 `balloon`, `ssh`, `run`, `attach`, `exec`, `cp`, `kernel`, `image`,
 `config`, `template`, `secret`, `df`, `doctor`, `completion`. Listing

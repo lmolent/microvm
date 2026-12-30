@@ -53,7 +53,7 @@ func newConfigCmd() *cobra.Command {
 	initCmd.Flags().BoolVar(&globalFlag, "global", false, "write personal defaults to $XDG_CONFIG_HOME/microvm/config.yaml (default ~/.config/microvm/config.yaml)")
 	initCmd.Flags().StringVar(&pathFlag, "path", "", "write to this path instead of <DIR>/microvm.yaml")
 	initCmd.Flags().BoolVar(&force, "force", false, "overwrite an existing target file (kept as <target>.bak)")
-	cmd.AddCommand(example, initCmd)
+	cmd.AddCommand(example, initCmd, newCheckCmd())
 	return cmd
 }
 
@@ -293,28 +293,20 @@ func templateSummary(t config.Spec) string {
 // newTemplateCmd lists/shows guest image templates.
 
 func newTemplateCmd() *cobra.Command {
+	var jsonFlag bool
+	var outFmt string
 	cmd := &cobra.Command{
 		Use:   "template",
 		Short: "List, inspect, build or export templates",
 		Long:  "List, inspect, build or export templates (config templates and built-in presets).",
-		Example: `  microvm template list
+		Example: `  microvm template
   microvm template show opencode`,
 		Args: cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			return runTemplateList(false, "text")
-		},
-	}
-	var jsonFlag bool
-	var outFmt string
-	ls := &cobra.Command{
-		Use:   "list",
-		Short: "List templates (config, built-in presets, base images)",
-		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runTemplateList(jsonFlag, outFmt)
 		},
 	}
-	addOutputFlags(ls, &jsonFlag, &outFmt)
+	addOutputFlags(cmd, &jsonFlag, &outFmt)
 	show := &cobra.Command{
 		Use:   "show NAME",
 		Short: "Print a template / built-in preset as YAML",
@@ -344,7 +336,7 @@ func newTemplateCmd() *cobra.Command {
 		},
 	}
 	export.Flags().StringVar(&exportKernel, "kernel", "", "builder kernel version (default: newest LTS)")
-	cmd.AddCommand(ls, show, build, export)
+	cmd.AddCommand(show, build, export)
 	return cmd
 }
 
@@ -506,8 +498,8 @@ func newCheckCmd() *cobra.Command {
 		Use:   "check",
 		Short: "Load configs, show merged VMs (exit 1 if any fails)",
 		Long:  "Load configs and show merged VMs; exits 1 if any VM fails validation.",
-		Example: `  microvm check
-  microvm check --diff`,
+		Example: `  microvm config check
+  microvm config check --diff`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runCheck(jsonFlag, outFmt, diffFlag)

@@ -16,8 +16,9 @@ import (
 func newPatchCmd() *cobra.Command {
 	var apply bool
 	cmd := &cobra.Command{
-		Use:   "patch <vm> [--apply]",
-		Short: "Diff a clone-mode guest workspace against the host repo (optionally apply)",
+		Use:    "patch <vm> [--apply]",
+		Hidden: true,
+		Short:  "Diff a clone-mode guest workspace against the host repo (optionally apply)",
 		Long: "Runs `git diff` in the guest clone (shared_mode: clone) against\n" +
 			"the host tree mounted at /mnt/host, prints the patch, and with\n" +
 			"--apply applies it to the host workspace with `git apply`.",

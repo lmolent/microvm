@@ -43,8 +43,16 @@ func TestRootHelpAndUnknownCommand(t *testing.T) {
 	root2.SetErr(&out)
 	root2.SetArgs([]string{"chek"})
 	err := root2.Execute()
-	if err == nil || !strings.Contains(err.Error(), "check") {
-		t.Fatalf("unknown command chek: err = %v, want suggestion mentioning check", err)
+	if err == nil {
+		t.Fatalf("unknown command chek: expected error")
+	}
+	// check moved under `config`; the root must reject it.
+	root3 := newRootCmd()
+	root3.SetOut(&out)
+	root3.SetErr(&out)
+	root3.SetArgs([]string{"check"})
+	if err := root3.Execute(); err == nil {
+		t.Fatalf("bare `check` must no longer exist (use `config check`)")
 	}
 }
 
@@ -53,7 +61,7 @@ func TestPersistentConfigFlagSetsEnv(t *testing.T) {
 	root := newRootCmd()
 	root.SetOut(io.Discard)
 	root.SetErr(io.Discard)
-	root.SetArgs([]string{"check", "--config", filepath.Join(t.TempDir(), "alt.yaml")})
+	root.SetArgs([]string{"config", "check", "--config", filepath.Join(t.TempDir(), "alt.yaml")})
 	// check will fail on the missing explicit config, but the flag must
 	// have set MICROVM_CONFIG via PersistentPreRun before Load ran.
 	_ = root.Execute()
