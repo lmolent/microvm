@@ -9,6 +9,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -114,6 +115,9 @@ func RunBroker(conn net.Conn, p Policy, dir string, opts BrokerOpts) error {
 func (b *Broker) writeFrame(frame []byte) {
 	b.writeMu.Lock()
 	defer b.writeMu.Unlock()
+	var prefix [4]byte
+	binary.BigEndian.PutUint32(prefix[:], uint32(len(frame)))
+	_, _ = b.conn.Write(prefix[:])
 	_, _ = b.conn.Write(frame)
 }
 
@@ -150,54 +154,23 @@ func (b *Broker) sendTCP(src, dst net.IP, sport, dport uint16, seq, ack uint32, 
 }
 
 func (b *Broker) frameLoop() error {
-	var pending []byte
-	buf := make([]byte, 65536)
+	// QEMU's -netdev stream prefixes every packet with a 4-byte
+	// big-endian length; packet boundaries are therefore explicit.
+	br := bufio.NewReader(b.conn)
 	for {
-		n, err := b.conn.Read(buf)
-		if n > 0 {
-			pending = append(pending, buf[:n]...)
-			for len(pending) >= 14 {
-				size, ok := frameSize(pending)
-				if !ok {
-					break
-				}
-				frame := pending[:size]
-				pending = append([]byte(nil), pending[size:]...)
-				b.handleFrame(frame)
-			}
-		}
-		if err != nil {
-			b.mu.Lock()
-			for _, c := range b.conns {
-				if c.upstream != nil {
-					c.upstream.Close()
-				}
-				if c.hostConn != nil {
-					c.hostConn.Close()
-				}
-			}
-			b.mu.Unlock()
+		var lenBuf [4]byte
+		if _, err := io.ReadFull(br, lenBuf[:]); err != nil {
 			return err
 		}
-	}
-}
-
-// frameSize returns the full Ethernet frame length if it can be
-// determined from the header, ok=false when more bytes are needed.
-func frameSize(b []byte) (int, bool) {
-	if len(b) < 14 {
-		return 0, false
-	}
-	switch binary.BigEndian.Uint16(b[12:14]) {
-	case etherTypeIPv4:
-		if len(b) < 20 {
-			return 0, false
+		n := binary.BigEndian.Uint32(lenBuf[:])
+		if n == 0 || n > 65536 {
+			return fmt.Errorf("bad stream packet length %d", n)
 		}
-		return 14 + int(binary.BigEndian.Uint16(b[16:18])), true
-	case etherTypeARP:
-		return 14 + 28, true
-	default:
-		return 14, true
+		frame := make([]byte, n)
+		if _, err := io.ReadFull(br, frame); err != nil {
+			return err
+		}
+		b.handleFrame(frame)
 	}
 }
 
@@ -394,6 +367,15 @@ func (b *Broker) handleTCP(p ipv4Packet) {
 	key := connKey{guestPort: seg.SrcPort, destIP: p.Dst.String(), destPort: seg.DstPort}
 	b.mu.Lock()
 	c, ok := b.conns[key]
+	if !ok && c == nil {
+		// Ingress connections are keyed by the broker's ephemeral
+		// source port; guest->broker segments carry it as DstPort.
+		mirror := connKey{guestPort: seg.DstPort, destIP: p.Src.String(), destPort: seg.SrcPort}
+		c, ok = b.conns[mirror]
+		if ok {
+			key = mirror
+		}
+	}
 	b.mu.Unlock()
 
 	if seg.Flags&tcpFlagSYN != 0 && seg.Flags&tcpFlagACK == 0 {
@@ -401,11 +383,17 @@ func (b *Broker) handleTCP(p ipv4Packet) {
 		return
 	}
 	if seg.Flags&tcpFlagSYN != 0 && seg.Flags&tcpFlagACK != 0 {
-		// SYN-ACK: only for ingress (host-initiated) connections.
-		if ok && c.ingress && !c.established.Load() {
-			c.guestNext.Store(seg.Seq + 1)
-			c.established.Store(true)
-			b.sendTCP(p.Dst, p.Src, seg.DstPort, seg.SrcPort, c.serverSeq.Load(), seg.Seq+1, tcpFlagACK, nil)
+		// SYN-ACK: only for ingress (host-initiated) connections. The
+		// key is mirrored: our ephemeral port is the destination here.
+		ingKey := connKey{guestPort: seg.DstPort, destIP: p.Src.String(), destPort: seg.SrcPort}
+		b.mu.Lock()
+		ic, ok := b.conns[ingKey]
+		b.mu.Unlock()
+		if ok && ic.ingress && !ic.established.Load() {
+			ic.guestNext.Store(seg.Seq + 1)
+			ic.established.Store(true)
+			ic.serverSeq.Add(1) // SYN consumed one sequence number
+			b.sendTCP(p.Dst, p.Src, seg.DstPort, seg.SrcPort, ic.serverSeq.Load(), seg.Seq+1, tcpFlagACK, nil)
 			b.audit.Log("allow", "tcp", p.Dst.String(), int(seg.SrcPort), "", "ingress established")
 		}
 		return
@@ -472,6 +460,7 @@ func (b *Broker) onData(key connKey, c *guestConn, p ipv4Packet, seg tcpSegment)
 		if c.hostConn != nil && seg.Seq >= c.guestNext.Load() {
 			_, _ = c.hostConn.Write(seg.Data)
 			c.guestNext.Add(uint32(len(seg.Data)))
+			b.sendTCP(p.Dst, p.Src, seg.DstPort, seg.SrcPort, c.serverSeq.Load(), c.guestNext.Load(), tcpFlagACK, nil)
 		}
 		return
 	}
@@ -821,22 +810,21 @@ func (b *Broker) startIngress(hostConn net.Conn, f Forward) {
 	b.mu.Lock()
 	b.conns[key] = c
 	b.mu.Unlock()
-	b.sendTCP(guestIP, gatewayIP, c.key.destPort, srcPort, c.isn, 0, tcpFlagSYN, nil)
-	// host -> guest relay once established.
+	b.sendTCP(gatewayIP, guestIP, srcPort, c.key.destPort, c.isn, 0, tcpFlagSYN, nil)
+	// host -> guest relay: the client may send its banner/KEXINIT
+	// before the SYN-ACK lands, so wait for establishment first
+	// (data read in the meantime is buffered by the kernel).
 	go func() {
+		for !c.established.Load() {
+			time.Sleep(20 * time.Millisecond)
+		}
 		buf := make([]byte, 65536)
 		for {
 			n, err := hostConn.Read(buf)
 			if err != nil || n == 0 {
 				return
 			}
-			b.mu.Lock()
-			est := c.established.Load()
-			b.mu.Unlock()
-			if !est {
-				return
-			}
-			b.sendTCP(guestIP, gatewayIP, c.key.destPort, srcPort, c.serverSeq.Load(), c.guestNext.Load(), tcpFlagPSH|tcpFlagACK, buf[:n])
+			b.sendTCP(gatewayIP, guestIP, srcPort, c.key.destPort, c.serverSeq.Load(), c.guestNext.Load(), tcpFlagPSH|tcpFlagACK, buf[:n])
 			c.serverSeq.Add(uint32(n))
 		}
 	}()

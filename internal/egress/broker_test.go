@@ -43,12 +43,15 @@ func newTestBroker(t *testing.T, allow, deny []string) (*Broker, net.Conn) {
 func readFrame(t *testing.T, c net.Conn) ethernetFrame {
 	t.Helper()
 	_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
-	buf := make([]byte, 65536)
-	n, err := c.Read(buf)
-	if err != nil {
+	var prefix [4]byte
+	if _, err := io.ReadFull(c, prefix[:]); err != nil {
+		t.Fatalf("read frame prefix: %v", err)
+	}
+	buf := make([]byte, binary.BigEndian.Uint32(prefix[:]))
+	if _, err := io.ReadFull(c, buf); err != nil {
 		t.Fatalf("read frame: %v", err)
 	}
-	f, err := parseEthernet(buf[:n])
+	f, err := parseEthernet(buf)
 	if err != nil {
 		t.Fatalf("parse frame: %v", err)
 	}
@@ -57,7 +60,13 @@ func readFrame(t *testing.T, c net.Conn) ethernetFrame {
 
 func writeFrame(t *testing.T, c net.Conn, f []byte) {
 	t.Helper()
+	// QEMU prefixes each stream packet with a 4-byte big-endian length.
+	var prefix [4]byte
+	binary.BigEndian.PutUint32(prefix[:], uint32(len(f)))
 	_ = c.SetWriteDeadline(time.Now().Add(3 * time.Second))
+	if _, err := c.Write(prefix[:]); err != nil {
+		t.Fatalf("write prefix: %v", err)
+	}
 	if _, err := c.Write(f); err != nil {
 		t.Fatalf("write frame: %v", err)
 	}
@@ -328,6 +337,77 @@ func TestDialViaProxyConnect(t *testing.T) {
 	}
 	if string(buf) != "ping" {
 		t.Fatalf("tunneled echo = %q", buf)
+	}
+}
+
+func TestBrokerIngressSynAckEstablishes(t *testing.T) {
+	b, guest := newTestBroker(t, nil, nil)
+	srcPort := uint16(40001)
+	key := connKey{guestPort: srcPort, destIP: guestIP.String(), destPort: 22}
+	c := &guestConn{
+		key: key, host: guestIP.String(), destIP: guestIP, ingress: true,
+		hostConn: nil, isn: 5000,
+	}
+	c.serverSeq.Store(5000)
+	b.conns[key] = c
+	// Guest replies SYN-ACK: src guestIP:22, dst gatewayIP:srcPort.
+	writeFrame(t, guest, buildEthernet(brokerMAC, testGuestMAC, etherTypeIPv4,
+		buildIPv4(guestIP, gatewayIP, protoTCP, 20,
+			buildTCP(guestIP, gatewayIP, 22, srcPort, 9000, 5001, tcpFlagSYN|tcpFlagACK, 65535, nil))))
+	// Broker must ACK the SYN-ACK.
+	f := readFrame(t, guest)
+	p, err := parseIPv4(f.Payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seg, err := parseTCP(p.Src, p.Dst, p.Data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if seg.Flags&tcpFlagACK == 0 || seg.SrcPort != srcPort || seg.DstPort != 22 {
+		t.Fatalf("expected ACK to port 22, got flags %#x %d->%d", seg.Flags, seg.SrcPort, seg.DstPort)
+	}
+	if !c.established.Load() || c.guestNext.Load() != 9001 {
+		t.Fatalf("ingress not established: %v guestNext=%d", c.established.Load(), c.guestNext.Load())
+	}
+}
+
+func TestBrokerIngressGuestDataFlowsToHost(t *testing.T) {
+	b, guest := newTestBroker(t, nil, nil)
+	srcPort := uint16(40001)
+	hostEnd, brokerEnd := net.Pipe()
+	key := connKey{guestPort: srcPort, destIP: guestIP.String(), destPort: 22}
+	c := &guestConn{
+		key: key, host: guestIP.String(), destIP: guestIP, ingress: true,
+		hostConn: brokerEnd, isn: 5000,
+	}
+	c.serverSeq.Store(5000)
+	b.conns[key] = c
+	// Guest SYN-ACK.
+	writeFrame(t, guest, buildEthernet(brokerMAC, testGuestMAC, etherTypeIPv4,
+		buildIPv4(guestIP, gatewayIP, protoTCP, 20,
+			buildTCP(guestIP, gatewayIP, 22, srcPort, 9000, 5001, tcpFlagSYN|tcpFlagACK, 65535, nil))))
+	_ = readFrame(t, guest) // broker ACK
+	// Guest sends SSH banner.
+	banner := []byte("SSH-2.0-OpenSSH_9.6\r\n")
+	writeFrame(t, guest, buildEthernet(brokerMAC, testGuestMAC, etherTypeIPv4,
+		buildIPv4(guestIP, gatewayIP, protoTCP, 21,
+			buildTCP(guestIP, gatewayIP, 22, srcPort, 9001, 5001, tcpFlagPSH|tcpFlagACK, 65535, banner))))
+	// Host side must receive the banner.
+	_ = hostEnd.SetReadDeadline(time.Now().Add(3 * time.Second))
+	buf := make([]byte, 64)
+	if _, err := io.ReadFull(hostEnd, buf[:len(banner)]); err != nil {
+		t.Fatalf("host did not receive banner: %v", err)
+	}
+	if string(buf[:len(banner)]) != string(banner) {
+		t.Fatalf("host received %q, want banner", buf[:len(banner)])
+	}
+	// Broker must ACK the banner data back to the guest.
+	f := readFrame(t, guest)
+	p, _ := parseIPv4(f.Payload)
+	seg, _ := parseTCP(p.Src, p.Dst, p.Data)
+	if seg.Flags&tcpFlagACK == 0 || seg.Ack != 9001+uint32(len(banner)) {
+		t.Fatalf("expected ACK ack=%d, got flags %#x ack=%d", 9001+uint32(len(banner)), seg.Flags, seg.Ack)
 	}
 }
 
