@@ -43,6 +43,20 @@ func TestInitBusyboxPkgCacheReadOnlyOutsideBuild(t *testing.T) {
 	}
 }
 
+func TestInitBusyboxGuestSudoOff(t *testing.T) {
+	script := readInitBusybox(t)
+	if !strings.Contains(script, `microvm.guest_sudo=0`) || !strings.Contains(script, `rm -f /etc/sudoers.d/90-microvm`) {
+		t.Fatal("init-busybox.sh must drop /etc/sudoers.d/90-microvm when microvm.guest_sudo=0")
+	}
+	engine, err := os.ReadFile("engine.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(engine), `microvm.guest_sudo=0`) {
+		t.Fatal("Engine.Start must pass microvm.guest_sudo=0 when guest_sudo: false")
+	}
+}
+
 func TestInitBusyboxChownGuardedToGuestHome(t *testing.T) {
 	script := readInitBusybox(t)
 	// Extra-mount and staged-file parent chains may only be chown'd

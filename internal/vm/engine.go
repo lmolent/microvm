@@ -173,6 +173,16 @@ type StartOptions struct {
 	Time bool // print boot timing
 }
 
+// egressGate rejects egress policies the host broker does not implement
+// yet (P0 is model + validation only). Failing here, before any build or
+// launch, keeps `check` from ever claiming protection that is not running.
+func egressGate(vm *config.VM) error {
+	if vm.Egress != "" && vm.Egress != "open" {
+		return fmt.Errorf("egress: %s is not yet implemented (host egress broker lands in P1; use egress: open for now)", vm.Egress)
+	}
+	return nil
+}
+
 // Start boots (or rebuilds+boots) a named VM.
 func (e *Engine) Start(name string, opt StartOptions) (st *State, err error) {
 	logf := e.Logf
@@ -185,6 +195,9 @@ func (e *Engine) Start(name string, opt StartOptions) (st *State, err error) {
 	}
 	vm, err := e.Loaded.Merge(name)
 	if err != nil {
+		return nil, err
+	}
+	if err := egressGate(vm); err != nil {
 		return nil, err
 	}
 	if st := LoadState(name); st.Running() {
@@ -670,6 +683,10 @@ func (e *Engine) Start(name string, opt StartOptions) (st *State, err error) {
 	// and one cached image serves every host uid.
 	appendCmd := "console=ttyS0 rw root=/dev/vda rootflags=discard panic=-1 loglevel=4 psi=1"
 	appendCmd += fmt.Sprintf(" microvm.uid=%d:%d", os.Getuid(), os.Getgid())
+	if !vm.GuestSudo {
+		// init drops the baked-in NOPASSWD sudoers drop-in on boot.
+		appendCmd += " microvm.guest_sudo=0"
+	}
 	if kernelInit != "" {
 		appendCmd += " " + kernelInit
 	}

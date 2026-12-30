@@ -70,6 +70,11 @@ if [ -n "${_MU:-}" ] && [ -n "$GUEST" ]; then
   fi
 fi
 
+# --- guest sudo (guest_sudo: false drops the baked-in NOPASSWD drop-in) ---
+for _a in $(busybox cat /proc/cmdline 2>/dev/null); do
+  case "$_a" in microvm.guest_sudo=0) rm -f /etc/sudoers.d/90-microvm ;; esac
+done
+
 # --- online filesystem resize (per-VM disk: config grows the qcow2 overlay) ---
 if command -v resize2fs >/dev/null 2>&1 && [ -b /dev/vda ]; then
   busybox resize2fs /dev/vda >/dev/null 2>&1 && echo "[init] resized rootfs to fill /dev/vda" || true

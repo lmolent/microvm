@@ -3,6 +3,8 @@ package vm
 import (
 	"os"
 	"testing"
+
+	"microvm/internal/config"
 )
 
 func TestQEMUInstName(t *testing.T) {
@@ -46,6 +48,20 @@ func TestStateRunningRejectsNonPositivePID(t *testing.T) {
 	zero := State{}
 	if zero.Running() || (*State)(nil).Running() {
 		t.Fatal("zero/nil State.Running() = true, want false")
+	}
+}
+
+func TestEgressGate(t *testing.T) {
+	if err := egressGate(&config.VM{Egress: "open"}); err != nil {
+		t.Fatalf("egressGate(open) = %v, want nil", err)
+	}
+	if err := egressGate(&config.VM{Egress: ""}); err != nil {
+		t.Fatalf("egressGate(\"\") = %v, want nil", err)
+	}
+	for _, mode := range []string{"balanced", "deny"} {
+		if err := egressGate(&config.VM{Egress: mode}); err == nil {
+			t.Fatalf("egressGate(%s) = nil, want not-implemented error", mode)
+		}
 	}
 }
 
