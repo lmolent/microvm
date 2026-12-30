@@ -970,6 +970,9 @@ func startEgressBroker(w *startWork) error {
 		ln.Close()
 		return fmt.Errorf("VM %q: egress listener is not a Unix listener", w.name)
 	}
+	// The child inherits the fd; closing the parent copy must not
+	// unlink the socket path QEMU connects to.
+	uf.SetUnlinkOnClose(false)
 	lf, err := uf.File()
 	if err != nil {
 		ln.Close()
