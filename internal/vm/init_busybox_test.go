@@ -64,8 +64,8 @@ func TestInitBusyboxClonePassesDestAsArgument(t *testing.T) {
 	if strings.Contains(script, `su "$GUEST" -c "PATH=`) {
 		t.Fatal("git clone command interpolates $WS_DEST into su -c (shell injection)")
 	}
-	if !strings.Contains(script, `-- "$WS_DEST"`) || !strings.Contains(script, `git clone /mnt/host "$1"`) {
-		t.Fatal("git clone must pass the destination as -- \"$WS_DEST\" and use \"$1\"")
+	if !strings.Contains(script, `sh "$WS_DEST"`) || !strings.Contains(script, `git clone /mnt/host "$1"`) {
+		t.Fatal("git clone must pass the destination as $1 (explicit sh $0 placeholder) and use \"$1\"")
 	}
 }
 

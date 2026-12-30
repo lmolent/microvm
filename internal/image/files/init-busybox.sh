@@ -151,7 +151,9 @@ case "$SHARE_MODE" in
         echo "[init] $WS_DEST already cloned; keeping existing clone"
       elif [ -d /mnt/host/.git ] && command -v git >/dev/null 2>&1; then
         chown "$GUEST" "$WS_DEST" 2>/dev/null
-        if su "$GUEST" -s /bin/sh -c 'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin exec git clone /mnt/host "$1"' -- "$WS_DEST" 2>/dev/null; then
+        # `sh` is the $0 placeholder: busybox su shifts `--` into $0,
+        # leaving $1 empty; with an explicit $0, $1 is the destination.
+        if su "$GUEST" -s /bin/sh -c 'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin exec git clone /mnt/host "$1"' sh "$WS_DEST" 2>/dev/null; then
           echo "[init] $WS_DEST = private clone of host repo (shared_mode=clone)"
         else
           busybox mount --bind /mnt/host "$WS_DEST" 2>/dev/null
