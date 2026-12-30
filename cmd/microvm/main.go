@@ -31,6 +31,7 @@ import (
 	"microvm/internal/paths"
 	"microvm/internal/qemu"
 	"microvm/internal/recipe"
+	"microvm/internal/secrets"
 	"microvm/internal/sshcfg"
 	"microvm/internal/vm"
 	"microvm/templates"
@@ -1340,12 +1341,12 @@ func injectTsAuthkey(e *vm.Engine, name string) {
 	if err != nil || v.VPN != "tailscale" || v.TsAuthkey != "" {
 		return
 	}
-	scopes := []secretScope{{Kind: "vm", Name: name}}
+	scopes := []secrets.Scope{{Kind: "vm", Name: name}}
 	if v.Group != "" {
-		scopes = append(scopes, secretScope{Kind: "group", Name: v.Group})
+		scopes = append(scopes, secrets.Scope{Kind: "group", Name: v.Group})
 	}
-	scopes = append(scopes, secretScope{})
-	val, _, ok := secretLookup("TS_AUTHKEY", scopes)
+	scopes = append(scopes, secrets.Scope{})
+	val, _, ok := secrets.Lookup("TS_AUTHKEY", scopes)
 	if !ok || val == "" {
 		return
 	}
@@ -3402,179 +3403,6 @@ func mergeSessionEnv(configFiles, cliFiles []string, explicit envList) ([]string
 // Lookup tries vm, then group, then global. --vm and --group are mutually
 // exclusive on set/rm/list.
 
-type secretScope struct {
-	Kind string // "", "vm", or "group"
-	Name string // vm/group name ("" for global)
-}
-
-func (s secretScope) label() string {
-	if s.Kind == "" {
-		return "global"
-	}
-	return s.Kind + ":" + s.Name
-}
-
-func validSecretSegment(kind, v string) error {
-	if v == "" || strings.ContainsAny(v, "/\\") || v == "." || v == ".." {
-		return fmt.Errorf("invalid %s %q", kind, v)
-	}
-	return nil
-}
-
-// parseSecretScope validates the --vm/--group flags into a secretScope.
-func parseSecretScope(vm, group string) (secretScope, error) {
-	switch {
-	case vm != "" && group != "":
-		return secretScope{}, fmt.Errorf("--vm and --group are mutually exclusive")
-	case vm != "":
-		if err := validSecretSegment("vm name", vm); err != nil {
-			return secretScope{}, err
-		}
-		return secretScope{Kind: "vm", Name: vm}, nil
-	case group != "":
-		if err := validSecretSegment("group name", group); err != nil {
-			return secretScope{}, err
-		}
-		return secretScope{Kind: "group", Name: group}, nil
-	default:
-		return secretScope{}, nil
-	}
-}
-
-func secretPathScoped(sc secretScope, name string) (string, error) {
-	if err := validSecretSegment("secret name", name); err != nil {
-		return "", err
-	}
-	if sc.Kind != "" {
-		if err := validSecretSegment(sc.Kind+" name", sc.Name); err != nil {
-			return "", err
-		}
-		return filepath.Join(paths.SecretsDir(), sc.Kind, sc.Name, name), nil
-	}
-	return filepath.Join(paths.SecretsDir(), name), nil
-}
-
-func secretPath(name string) (string, error) { return secretPathScoped(secretScope{}, name) }
-
-func secretSetScoped(sc secretScope, name, value string) error {
-	p, err := secretPathScoped(sc, name)
-	if err != nil {
-		return err
-	}
-	value = strings.TrimRight(value, "\n")
-	if stored, _ := keyringSet(sc, name, value); stored {
-		// Drop any stale file copy from an earlier fallback, so it
-		// cannot resurface if the keyring later becomes unavailable.
-		_ = os.Remove(p)
-		return nil
-	}
-	// No keyring (headless) or keyring write failed: fall back to the
-	// file store. Remove a stale keyring entry first — reads prefer
-	// the keyring, so an old keyring value would shadow the new file
-	// value written below.
-	_, _ = keyringDelete(sc, name)
-	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
-		return err
-	}
-	return os.WriteFile(p, []byte(value), 0o600)
-}
-
-func secretSet(name, value string) error { return secretSetScoped(secretScope{}, name, value) }
-
-func secretGetScoped(sc secretScope, name string) (string, bool) {
-	if v, ok := keyringGet(sc, name); ok {
-		return v, true
-	}
-	p, err := secretPathScoped(sc, name)
-	if err != nil {
-		return "", false
-	}
-	b, err := os.ReadFile(p)
-	if err != nil {
-		return "", false
-	}
-	return strings.TrimRight(string(b), "\n"), true
-}
-
-// secretDelete removes a secret from the keyring and/or the file store.
-func secretDelete(sc secretScope, name string) error {
-	removed, _ := keyringDelete(sc, name)
-	p, err := secretPathScoped(sc, name)
-	if err != nil {
-		return err
-	}
-	if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
-		return err
-	} else if err != nil && os.IsNotExist(err) && !removed {
-		return fmt.Errorf("secret %q not found (%s)", name, sc.label())
-	}
-	return nil
-}
-
-func secretGet(name string) (string, bool) { return secretGetScoped(secretScope{}, name) }
-
-// secretLookup returns the first hit across scopes, in order.
-func secretLookup(name string, scopes []secretScope) (string, secretScope, bool) {
-	for _, sc := range scopes {
-		if v, ok := secretGetScoped(sc, name); ok {
-			return v, sc, true
-		}
-	}
-	return "", secretScope{}, false
-}
-
-// secretList returns "scope NAME" entries for every stored secret, sorted.
-func secretList() ([]string, error) {
-	var out []string
-	addDir := func(dir string, sc secretScope) error {
-		entries, err := os.ReadDir(dir)
-		if os.IsNotExist(err) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		for _, e := range entries {
-			if !e.IsDir() {
-				out = append(out, sc.label()+" "+e.Name())
-			}
-		}
-		return nil
-	}
-	if err := addDir(paths.SecretsDir(), secretScope{}); err != nil {
-		return nil, err
-	}
-	for _, kind := range []string{"vm", "group"} {
-		parents, err := os.ReadDir(filepath.Join(paths.SecretsDir(), kind))
-		if os.IsNotExist(err) {
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
-		for _, p := range parents {
-			if p.IsDir() {
-				if err := addDir(filepath.Join(paths.SecretsDir(), kind, p.Name()), secretScope{Kind: kind, Name: p.Name()}); err != nil {
-					return nil, err
-				}
-			}
-		}
-	}
-	if entries, ok := keyringList(); ok {
-		seen := map[string]bool{}
-		for _, e := range out {
-			seen[e] = true
-		}
-		for _, e := range entries {
-			if !seen[e] {
-				out = append(out, e)
-			}
-		}
-	}
-	sort.Strings(out)
-	return out, nil
-}
-
 func newSecretCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "secret",
@@ -3592,7 +3420,7 @@ func newSecretCmd() *cobra.Command {
 		Example: `  printf '%s' "$TOKEN" | microvm secret set TOKEN --group dev`,
 		Args:    cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			sc, err := parseSecretScope(setVM, setGroup)
+			sc, err := secrets.ParseScope(setVM, setGroup)
 			if err != nil {
 				return usageErr("%v", err)
 			}
@@ -3612,7 +3440,7 @@ func newSecretCmd() *cobra.Command {
 		Example: `  microvm secret list -o json`,
 		Args:    cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			sc, err := parseSecretScope(listVM, listGroup)
+			sc, err := secrets.ParseScope(listVM, listGroup)
 			if err != nil {
 				return usageErr("%v", err)
 			}
@@ -3629,7 +3457,7 @@ func newSecretCmd() *cobra.Command {
 		Example: `  microvm secret rm TOKEN`,
 		Args:    cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			sc, err := parseSecretScope(rmVM, rmGroup)
+			sc, err := secrets.ParseScope(rmVM, rmGroup)
 			if err != nil {
 				return usageErr("%v", err)
 			}
@@ -3642,7 +3470,7 @@ func newSecretCmd() *cobra.Command {
 	return cmd
 }
 
-func runSecretSet(sc secretScope, name string) error {
+func runSecretSet(sc secrets.Scope, name string) error {
 	{
 		rest := []string{name}
 		b, err := io.ReadAll(os.Stdin)
@@ -3652,21 +3480,21 @@ func runSecretSet(sc secretScope, name string) error {
 		if len(strings.TrimSpace(string(b))) == 0 {
 			fmt.Fprintf(os.Stderr, "warning: storing an empty value for secret %q\n", rest[0])
 		}
-		if err := secretSetScoped(sc, rest[0], string(b)); err != nil {
+		if err := secrets.Set(sc, rest[0], string(b)); err != nil {
 			return err
 		}
-		fmt.Printf("secret %q stored (%s)\n", rest[0], sc.label())
+		fmt.Printf("secret %q stored (%s)\n", rest[0], sc.Label())
 		return nil
 	}
 }
 
-func runSecretList(sc secretScope, jsonFlag bool, outFmt string) error {
+func runSecretList(sc secrets.Scope, jsonFlag bool, outFmt string) error {
 	{
 		format, ferr := outputFormat(outFmt, jsonFlag)
 		if ferr != nil {
 			return ferr
 		}
-		names, err := secretList()
+		names, err := secrets.List()
 		if err != nil {
 			return err
 		}
@@ -3676,7 +3504,7 @@ func runSecretList(sc secretScope, jsonFlag bool, outFmt string) error {
 		}
 		var rows []secretRow
 		for _, n := range names {
-			if sc.Kind != "" && !strings.HasPrefix(n, sc.label()+" ") {
+			if sc.Kind != "" && !strings.HasPrefix(n, sc.Label()+" ") {
 				continue
 			}
 			if i := strings.Index(n, " "); i > 0 {
@@ -3700,13 +3528,13 @@ func runSecretList(sc secretScope, jsonFlag bool, outFmt string) error {
 	}
 }
 
-func runSecretRm(sc secretScope, name string) error {
+func runSecretRm(sc secrets.Scope, name string) error {
 	{
 		rest := []string{name}
-		if err := secretDelete(sc, rest[0]); err != nil {
+		if err := secrets.Delete(sc, rest[0]); err != nil {
 			return err
 		}
-		fmt.Printf("secret %q removed (%s)\n", rest[0], sc.label())
+		fmt.Printf("secret %q removed (%s)\n", rest[0], sc.Label())
 		return nil
 	}
 }
@@ -3718,21 +3546,21 @@ func resolveBareSecrets(v *config.VM, flags envList) envList {
 	if v == nil {
 		return flags
 	}
-	var scopes []secretScope
+	var scopes []secrets.Scope
 	if v.Name != "" {
-		scopes = append(scopes, secretScope{Kind: "vm", Name: v.Name})
+		scopes = append(scopes, secrets.Scope{Kind: "vm", Name: v.Name})
 	}
 	if v.Group != "" {
-		scopes = append(scopes, secretScope{Kind: "group", Name: v.Group})
+		scopes = append(scopes, secrets.Scope{Kind: "group", Name: v.Group})
 	}
-	scopes = append(scopes, secretScope{})
+	scopes = append(scopes, secrets.Scope{})
 	out := make(envList, 0, len(flags))
 	for _, f := range flags {
 		if strings.Contains(f, "=") || f == "" {
 			out = append(out, f)
 			continue
 		}
-		if val, _, ok := secretLookup(f, scopes); ok {
+		if val, _, ok := secrets.Lookup(f, scopes); ok {
 			out = append(out, f+"="+val)
 		} else {
 			out = append(out, f)

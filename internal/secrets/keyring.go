@@ -1,4 +1,4 @@
-package main
+package secrets
 
 import (
 	"fmt"
@@ -20,26 +20,26 @@ type keyringSession struct {
 	session dbus.ObjectPath
 }
 
-func keyringUsername(sc secretScope, name string) string {
-	return sc.label() + ":" + name
+func keyringUsername(sc Scope, name string) string {
+	return sc.Label() + ":" + name
 }
 
 // parseKeyringUsername splits a keyring username back into scope+name:
 // "global:<NAME>" or "<kind>:<scope-name>:<NAME>". The name may itself
 // contain colons, so the global form splits only on the first colon and
 // the scoped form takes everything after the second colon as the name.
-func parseKeyringUsername(u string) (secretScope, string, bool) {
+func parseKeyringUsername(u string) (Scope, string, bool) {
 	if rest, ok := strings.CutPrefix(u, "global:"); ok {
 		if rest == "" {
-			return secretScope{}, "", false
+			return Scope{}, "", false
 		}
-		return secretScope{}, rest, true
+		return Scope{}, rest, true
 	}
 	parts := strings.SplitN(u, ":", 3)
 	if len(parts) == 3 && parts[0] != "" && parts[1] != "" && parts[2] != "" {
-		return secretScope{Kind: parts[0], Name: parts[1]}, parts[2], true
+		return Scope{Kind: parts[0], Name: parts[1]}, parts[2], true
 	}
-	return secretScope{}, "", false
+	return Scope{}, "", false
 }
 
 func keyringOpen() (*keyringSession, error) {
@@ -98,7 +98,7 @@ func (k *keyringSession) find(username string) ([]dbus.ObjectPath, error) {
 
 // keyringSet stores value in the OS keyring. stored=false means the
 // keyring was unavailable and the caller should use the file store.
-func keyringSet(sc secretScope, name, value string) (bool, error) {
+func keyringSet(sc Scope, name, value string) (bool, error) {
 	k, err := keyringOpen()
 	if err != nil {
 		return false, nil
@@ -160,7 +160,7 @@ func keyringSet(sc secretScope, name, value string) (bool, error) {
 }
 
 // keyringGet returns the keyring value for (sc, name), if present.
-func keyringGet(sc secretScope, name string) (string, bool) {
+func keyringGet(sc Scope, name string) (string, bool) {
 	k, err := keyringOpen()
 	if err != nil {
 		return "", false
@@ -188,7 +188,7 @@ func keyringGet(sc secretScope, name string) (string, bool) {
 }
 
 // keyringDelete removes all keyring items for (sc, name).
-func keyringDelete(sc secretScope, name string) (bool, error) {
+func keyringDelete(sc Scope, name string) (bool, error) {
 	k, err := keyringOpen()
 	if err != nil {
 		return false, nil
@@ -236,7 +236,7 @@ func keyringList() ([]string, bool) {
 			continue
 		}
 		if sc, name, ok := parseKeyringUsername(attrs["username"]); ok {
-			out = append(out, sc.label()+" "+name)
+			out = append(out, sc.Label()+" "+name)
 		}
 	}
 	return out, true

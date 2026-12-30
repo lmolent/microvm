@@ -1,4 +1,4 @@
-package vm
+package secrets
 
 import (
 	"encoding/base64"
@@ -14,7 +14,7 @@ import (
 // from go-keyring's base64 envelope when present) and must hold a
 // token.refresh_token. ok=false when no session bus, no item, or no usable
 // document is found.
-func readKeyringToken(service, username, fallbackUsername string) ([]byte, bool) {
+func ReadKeyringToken(service, username, fallbackUsername string) ([]byte, bool) {
 	conn, err := dbus.SessionBus()
 	if err != nil {
 		return nil, false

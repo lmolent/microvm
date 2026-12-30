@@ -24,6 +24,7 @@ import (
 	"microvm/internal/paths"
 	"microvm/internal/qemu"
 	"microvm/internal/recipe"
+	"microvm/internal/secrets"
 	"microvm/internal/virtiofs"
 )
 
@@ -536,7 +537,7 @@ func (e *Engine) Start(name string, opt StartOptions) (st *State, err error) {
 			if strings.HasSuffix(username, "-unified") {
 				fallback = strings.TrimSuffix(username, "-unified")
 			}
-			doc, ok := readKeyringToken(service, username, fallback)
+			doc, ok := secrets.ReadKeyringToken(service, username, fallback)
 			if !ok {
 				continue
 			}

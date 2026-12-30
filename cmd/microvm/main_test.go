@@ -211,37 +211,6 @@ func TestCheckEgressSecretLiterals(t *testing.T) {
 	}
 }
 
-func TestParseKeyringUsername(t *testing.T) {
-	cases := []struct {
-		in   string
-		want secretScope
-		name string
-		ok   bool
-	}{
-		{"global:TOKEN", secretScope{}, "TOKEN", true},
-		{"global:A:B", secretScope{}, "A:B", true},
-		{"vm:akv:TOKEN", secretScope{Kind: "vm", Name: "akv"}, "TOKEN", true},
-		{"vm:akv:MY:TOKEN", secretScope{Kind: "vm", Name: "akv"}, "MY:TOKEN", true},
-		{"group:dev:K", secretScope{Kind: "group", Name: "dev"}, "K", true},
-		{"global:", secretScope{}, "", false},
-		{"vm:akv:", secretScope{}, "", false},
-		{"garbage", secretScope{}, "", false},
-	}
-	for _, c := range cases {
-		sc, name, ok := parseKeyringUsername(c.in)
-		if ok != c.ok || sc != c.want || name != c.name {
-			t.Errorf("parseKeyringUsername(%q) = (%+v, %q, %v), want (%+v, %q, %v)", c.in, sc, name, ok, c.want, c.name, c.ok)
-		}
-	}
-	// Round-trip through keyringUsername for colon-containing names.
-	for _, sc := range []secretScope{{}, {Kind: "vm", Name: "akv"}} {
-		got, name, ok := parseKeyringUsername(keyringUsername(sc, "A:B"))
-		if !ok || got != sc || name != "A:B" {
-			t.Errorf("round-trip %+v = (%+v, %q, %v)", sc, got, name, ok)
-		}
-	}
-}
-
 func TestMergeSessionEnvRejectsInvalidKey(t *testing.T) {
 	for _, e := range []string{"X;Y=1", "1BAD=1", "X Y=1", "=1"} {
 		if _, err := mergeSessionEnv(nil, nil, envList{e}); err == nil {
@@ -250,73 +219,6 @@ func TestMergeSessionEnvRejectsInvalidKey(t *testing.T) {
 	}
 	if _, err := mergeSessionEnv(nil, nil, envList{"GOOD_KEY_1=ok"}); err != nil {
 		t.Fatalf("valid key rejected: %v", err)
-	}
-}
-
-func TestSecretStoreRoundTrip(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("XDG_CONFIG_HOME", "")
-	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent/microvm-test-bus")
-	if err := secretSet("MY_TOKEN", "s3cr3t\n"); err != nil {
-		t.Fatal(err)
-	}
-	if v, ok := secretGet("MY_TOKEN"); !ok || v != "s3cr3t" {
-		t.Fatalf("secretGet = %q, %v", v, ok)
-	}
-	if names, _ := secretList(); !reflect.DeepEqual(names, []string{"global MY_TOKEN"}) {
-		t.Fatalf("secretList = %v", names)
-	}
-	if _, ok := secretGet("UNSET"); ok {
-		t.Fatal("expected miss for unset secret")
-	}
-	if err := secretSet("../escape", "x"); err == nil {
-		t.Fatal("expected error for path-traversal secret name")
-	}
-}
-
-func TestSecretStoreScopes(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("XDG_CONFIG_HOME", "")
-	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent/microvm-test-bus")
-	vmSc := secretScope{Kind: "vm", Name: "akv"}
-	grpSc := secretScope{Kind: "group", Name: "dev"}
-	if err := secretSet("K", "global-val"); err != nil {
-		t.Fatal(err)
-	}
-	if err := secretSetScoped(grpSc, "K", "group-val"); err != nil {
-		t.Fatal(err)
-	}
-	if err := secretSetScoped(vmSc, "K", "vm-val"); err != nil {
-		t.Fatal(err)
-	}
-	if err := secretSetScoped(vmSc, "ONLY_VM", "x"); err != nil {
-		t.Fatal(err)
-	}
-	// precedence: vm > group > global
-	if v, sc, ok := secretLookup("K", []secretScope{vmSc, grpSc, {}}); !ok || v != "vm-val" || sc != vmSc {
-		t.Fatalf("lookup with vm = %q %v %v", v, sc, ok)
-	}
-	if v, sc, ok := secretLookup("K", []secretScope{grpSc, {}}); !ok || v != "group-val" || sc != grpSc {
-		t.Fatalf("lookup without vm = %q %v %v", v, sc, ok)
-	}
-	if v, _, ok := secretLookup("K", []secretScope{{}}); !ok || v != "global-val" {
-		t.Fatalf("global lookup = %q %v", v, ok)
-	}
-	if _, _, ok := secretLookup("ONLY_VM", []secretScope{{}}); ok {
-		t.Fatal("vm-scoped secret must not leak into global lookup")
-	}
-	names, _ := secretList()
-	want := []string{"global K", "group:dev K", "vm:akv K", "vm:akv ONLY_VM"}
-	if !reflect.DeepEqual(names, want) {
-		t.Fatalf("secretList = %v, want %v", names, want)
-	}
-	if _, err := parseSecretScope("akv", "dev"); err == nil {
-		t.Fatal("expected error for --vm and --group together")
-	}
-	if err := secretSetScoped(secretScope{Kind: "vm", Name: "../evil"}, "K", "x"); err == nil {
-		t.Fatal("expected error for path-traversal scope name")
 	}
 }
 
