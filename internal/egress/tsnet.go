@@ -10,7 +10,9 @@ import (
 	"strconv"
 	"time"
 
+	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/tsnet"
+	"tailscale.com/types/key"
 )
 
 // ViaDialer dials a target through a gateway VM's SOCKS5 proxy over
@@ -101,13 +103,40 @@ func gatewayIPResolver(srv *tsnet.Server, gateway string) func(context.Context) 
 		if err != nil {
 			return "", err
 		}
-		for _, peer := range st.Peer {
-			if peer.HostName == "microvm-"+gateway && len(peer.TailscaleIPs) > 0 {
-				return peer.TailscaleIPs[0].String(), nil
-			}
+		if ip, ok := pickGatewayIP(st.Peer, gateway); ok {
+			return ip, nil
 		}
 		return "", fmt.Errorf("gateway %s not in netmap", gateway)
 	}
+}
+
+// pickGatewayIP picks the Tailscale IP of the gateway VM from the
+// netmap. Hostnames are not unique: every VM start with a reusable
+// preauth key registers a fresh node, leaving stale offline peers
+// behind. Online peers win; among them the most recently written
+// one wins. Returns false when no peer matches.
+func pickGatewayIP(peers map[key.NodePublic]*ipnstate.PeerStatus, gateway string) (string, bool) {
+	var best *ipnstate.PeerStatus
+	for _, peer := range peers {
+		if peer == nil || peer.HostName != "microvm-"+gateway || len(peer.TailscaleIPs) == 0 {
+			continue
+		}
+		if best == nil || peerOnlineRank(peer) > peerOnlineRank(best) ||
+			(peerOnlineRank(peer) == peerOnlineRank(best) && peer.LastWrite.After(best.LastWrite)) {
+			best = peer
+		}
+	}
+	if best == nil {
+		return "", false
+	}
+	return best.TailscaleIPs[0].String(), true
+}
+
+func peerOnlineRank(p *ipnstate.PeerStatus) int {
+	if p.Online {
+		return 1
+	}
+	return 0
 }
 
 // DialSOCKS5 connects through the gateway's SOCKS5 proxy (remote DNS,
