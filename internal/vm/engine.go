@@ -123,17 +123,25 @@ func saveState(s *State) error {
 	return os.WriteFile(StatePath(s.Name), b, 0o600)
 }
 
-// Running reports whether the VM's qemu process is alive.
+// Running reports whether the VM's qemu process is alive. The PID must be
+// a live process whose cmdline names this VM's QEMU instance: a bare
+// Signal(0) would accept a recycled PID (or PID -1, which kill(-1, 0)
+// treats as "any process") and block start/rm forever.
 func (s *State) Running() bool {
-	if s == nil || s.PID == 0 {
+	if s == nil || s.PID <= 0 {
 		return false
 	}
 	p, err := os.FindProcess(s.PID)
 	if err != nil {
 		return false
 	}
-	return p.Signal(syscall.Signal(0)) == nil
+	return p.Signal(syscall.Signal(0)) == nil && pidIsQEMU(s.PID, qemuInstName(s.Name))
 }
+
+// qemuInstName is the -name value QEMU is launched with for a VM. QEMU
+// cmdline checks must compare against this prefixed form, not the bare
+// VM name, or they never match.
+func qemuInstName(name string) string { return "microvm-" + name }
 
 // StartOptions tune a start.
 type StartOptions struct {
@@ -290,7 +298,7 @@ func (e *Engine) Start(name string, opt StartOptions) (st *State, err error) {
 				if p, ferr := os.FindProcess(pid); ferr == nil {
 					_ = p.Kill()
 				}
-			} else if pid := findQEMUPID("microvm-" + name); pid > 0 {
+			} else if pid := findQEMUPID(qemuInstName(name)); pid > 0 {
 				if p, ferr := os.FindProcess(pid); ferr == nil {
 					_ = p.Kill()
 				}
@@ -700,7 +708,7 @@ func (e *Engine) Start(name string, opt StartOptions) (st *State, err error) {
 	}
 
 	launch := qemu.Launch{
-		Name:         "microvm-" + name,
+		Name:         qemuInstName(name),
 		Kernel:       kernelPath,
 		Append:       appendCmd,
 		Machine:      machine,
@@ -757,7 +765,7 @@ func (e *Engine) Start(name string, opt StartOptions) (st *State, err error) {
 
 	st = &State{
 		Name:      name,
-		PID:       -1, // real pid discovered below via qemu -pidfile
+		PID:       0, // real pid discovered below via qemu -pidfile; 0 = not yet known
 		StartedAt: time.Now(),
 		SSHPort:   sshPort,
 		VsockCID:  vsockCID,
@@ -794,7 +802,7 @@ func (e *Engine) Start(name string, opt StartOptions) (st *State, err error) {
 	}
 	st.PID = readPidFile(pidFile)
 	if st.PID == 0 {
-		st.PID = findQEMUPID("microvm-" + name) // fallback
+		st.PID = findQEMUPID(qemuInstName(name)) // fallback
 	}
 	saveState(st) //nolint:errcheck
 
@@ -871,7 +879,7 @@ func (e *Engine) stopVM(name string) error {
 	// Never signal a stale PID: after QEMU exits the PID can be
 	// reused by an unrelated process. Verify the cmdline is the
 	// qemu instance for this VM before signaling.
-	if !pidIsQEMU(st.PID, st.Name) {
+	if !pidIsQEMU(st.PID, qemuInstName(st.Name)) {
 		cleanup(st)
 		return fmt.Errorf("VM %q: pid %d is not qemu for this VM (stale state); cleaned up", name, st.PID)
 	}
@@ -1151,11 +1159,20 @@ func readPidFile(path string) int {
 }
 
 // pidIsQEMU reports whether pid is a qemu-system process whose cmdline
-// names instName (the -name qemu argument). False when /proc is
-// unreadable: callers fail closed rather than signal a stale PID.
+// names instName (the -name qemu argument, see qemuInstName). False when
+// /proc is unreadable: callers fail closed rather than signal a stale PID.
 func pidIsQEMU(pid int, instName string) bool {
 	cmdline, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
-	if err != nil || !strings.Contains(string(cmdline), "qemu-system") {
+	if err != nil {
+		return false
+	}
+	return cmdlineMatchesQEMU(cmdline, instName)
+}
+
+// cmdlineMatchesQEMU reports whether a NUL-separated argv is a
+// qemu-system process whose argv contains instName as a whole token.
+func cmdlineMatchesQEMU(cmdline []byte, instName string) bool {
+	if !strings.Contains(string(cmdline), "qemu-system") {
 		return false
 	}
 	for _, tok := range strings.Split(string(cmdline), "\x00") {
@@ -1184,13 +1201,11 @@ func findQEMUPID(instName string) int {
 			continue
 		}
 		cmdline, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
-		if err != nil || !strings.Contains(string(cmdline), "qemu-system") {
+		if err != nil {
 			continue
 		}
-		for _, tok := range strings.Split(string(cmdline), "\x00") {
-			if tok == instName {
-				return pid
-			}
+		if cmdlineMatchesQEMU(cmdline, instName) {
+			return pid
 		}
 	}
 	return 0

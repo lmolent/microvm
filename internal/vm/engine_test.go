@@ -1,0 +1,61 @@
+package vm
+
+import (
+	"os"
+	"testing"
+)
+
+func TestQEMUInstName(t *testing.T) {
+	if got := qemuInstName("devbox"); got != "microvm-devbox" {
+		t.Fatalf("qemuInstName(%q) = %q, want %q", "devbox", got, "microvm-devbox")
+	}
+}
+
+func TestCmdlineMatchesQEMU(t *testing.T) {
+	// Real QEMU cmdline: argv is NUL-separated, -name takes the next token.
+	match := []byte("qemu-system-x86_64\x00-name\x00microvm-foo\x00-machine\x00q35\x00")
+	if !cmdlineMatchesQEMU(match, qemuInstName("foo")) {
+		t.Fatal("cmdlineMatchesQEMU(microvm-foo) = false, want true")
+	}
+	// A longer VM name must not match a shorter prefix: token equality only.
+	other := []byte("qemu-system-x86_64\x00-name\x00microvm-foobar\x00")
+	if cmdlineMatchesQEMU(other, qemuInstName("foo")) {
+		t.Fatal("cmdlineMatchesQEMU(microvm-foobar, foo) = true, want false (prefix collision)")
+	}
+	// The name must be a whole argv token, not a substring of a path.
+	substr := []byte("qemu-system-x86_64\x00-drive\x00file=/tmp/microvm-foo.qcow2\x00")
+	if cmdlineMatchesQEMU(substr, qemuInstName("foo")) {
+		t.Fatal("cmdlineMatchesQEMU(substring in path) = true, want false")
+	}
+	// Non-QEMU binaries never match, even with a -name token.
+	notQEMU := []byte("/usr/bin/foo\x00-name\x00microvm-foo\x00")
+	if cmdlineMatchesQEMU(notQEMU, qemuInstName("foo")) {
+		t.Fatal("cmdlineMatchesQEMU(non-qemu binary) = true, want false")
+	}
+	if cmdlineMatchesQEMU(nil, qemuInstName("foo")) || cmdlineMatchesQEMU([]byte(""), qemuInstName("foo")) {
+		t.Fatal("cmdlineMatchesQEMU(empty) = true, want false")
+	}
+}
+
+func TestStateRunningRejectsNonPositivePID(t *testing.T) {
+	for _, pid := range []int{-1, 0} {
+		if (&State{Name: "devbox", PID: pid}).Running() {
+			t.Fatalf("State{PID: %d}.Running() = true, want false", pid)
+		}
+	}
+	zero := State{}
+	if zero.Running() || (*State)(nil).Running() {
+		t.Fatal("zero/nil State.Running() = true, want false")
+	}
+}
+
+func TestStateRunningRejectsForeignLivePID(t *testing.T) {
+	// A live process that is not this VM's QEMU (here: the test binary
+	// itself) must not count as running, even though Signal(0) succeeds.
+	if (&State{Name: "devbox", PID: os.Getpid()}).Running() {
+		t.Fatal("State{PID: own pid}.Running() = true, want false (not QEMU)")
+	}
+	if (&State{Name: "devbox", PID: 999999}).Running() {
+		t.Fatal("State{PID: 999999}.Running() = true, want false")
+	}
+}
