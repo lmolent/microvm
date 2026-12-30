@@ -471,6 +471,20 @@ func (e *Engine) stageMounts(w *startWork) (err error) {
 		if err := stage("/usr/local/sbin/microvm-gw-connect", []byte(gatewayConnectScript(vm.Gateway)), 0o755); err != nil {
 			return err
 		}
+		// gateway-proxy is a small static binary built next to the
+		// microvm binary (make gateway-proxy); stage it so the guest
+		// can serve SOCKS5 on tailscale0 for egress `via:` routing.
+		exe, err := os.Executable()
+		if err != nil {
+			return fmt.Errorf("VM %q: locate gateway-proxy binary: %w", name, err)
+		}
+		gwProxy, err := os.ReadFile(filepath.Join(filepath.Dir(exe), "gateway-proxy"))
+		if err != nil {
+			return fmt.Errorf("VM %q: gateway-proxy binary not found next to microvm (build it with `make gateway-proxy`): %w", name, err)
+		}
+		if err := stage("/usr/local/sbin/gateway-proxy", gwProxy, 0o755); err != nil {
+			return err
+		}
 	}
 	type dirMount struct{ host, to, mode string }
 	var dirMounts []dirMount
@@ -1273,9 +1287,15 @@ func startEgressBroker(w *startWork) error {
 			caW.Close()
 			return fmt.Errorf("VM %q: via: headscale requires TS_AUTHKEY (secret store or environment)", w.name)
 		}
-		controlURL := ""
-		if w.vm.Tailscale != nil {
-			controlURL = w.vm.Tailscale.LoginServer
+		controlURL := resolveViaControlURL(w.vm)
+		if controlURL == "" {
+			viaR.Close()
+			viaW.Close()
+			secretR.Close()
+			secretW.Close()
+			caR.Close()
+			caW.Close()
+			return fmt.Errorf("VM %q: via: headscale requires a control URL (vpn.tailscale.login_server, TS_CONTROL_URL or TS_LOGIN_SERVER)", w.name)
 		}
 		viaCfg = &viaPipeConfig{ControlURL: controlURL, AuthKey: authKey}
 	}
@@ -1483,6 +1503,20 @@ func needsVia(vm *config.VM) bool {
 		}
 	}
 	return false
+}
+
+// resolveViaControlURL finds the Headscale control URL for the broker's
+// tsnet node. Egress VMs cannot carry vpn.tailscale (mutual exclusion
+// with egress), so the VM's own login_server is only a fallback for
+// merged defaults; the host environment is the primary source.
+func resolveViaControlURL(vm *config.VM) string {
+	if vm != nil && vm.Tailscale != nil && vm.Tailscale.LoginServer != "" {
+		return vm.Tailscale.LoginServer
+	}
+	if v := os.Getenv("TS_CONTROL_URL"); v != "" {
+		return v
+	}
+	return os.Getenv("TS_LOGIN_SERVER")
 }
 
 func resolveViaAuthKey(vm *config.VM) (string, bool) {

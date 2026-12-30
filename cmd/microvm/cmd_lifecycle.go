@@ -18,6 +18,7 @@ import (
 	"golang.org/x/term"
 
 	"microvm/internal/config"
+	"microvm/internal/egress"
 	"microvm/internal/paths"
 	"microvm/internal/qemu"
 	"microvm/internal/secrets"
@@ -357,6 +358,61 @@ func stateOnlyNames(loaded []string, stateDirs []string) []string {
 	return out
 }
 
+// gwClientsFor lists distinct gateway clients for a VM, in
+// egress_routes order with the VM-level via last (matching the
+// broker's first-match, via-as-fallback route order).
+func gwClientsFor(v *config.VM) []string {
+	if v == nil {
+		return nil
+	}
+	var out []string
+	seen := map[string]bool{}
+	add := func(via string) {
+		gateway := strings.TrimPrefix(via, "headscale:")
+		if gateway != "" && !seen[gateway] {
+			seen[gateway] = true
+			out = append(out, gateway)
+		}
+	}
+	for _, r := range v.EgressRoutes {
+		add(r.Via)
+	}
+	if v.Via != "" {
+		add(v.Via)
+	}
+	return out
+}
+
+// gwStatusFor renders the GW column for a VM: gateway VMs are
+// marked "gw"; routed VMs show last-known health per gateway
+// (<gateway VM>:ok|down|?, "?" = never probed). Health comes from
+// the broker's local health file, so ls never makes network calls.
+func gwStatusFor(v *config.VM, health map[string]egress.GatewayHealth) string {
+	if v == nil {
+		return "-"
+	}
+	if v.Gateway != nil {
+		return "gw"
+	}
+	clients := gwClientsFor(v)
+	if len(clients) == 0 {
+		return "-"
+	}
+	parts := make([]string, 0, len(clients))
+	for _, gateway := range clients {
+		state := "?"
+		if h, ok := health[gateway]; ok {
+			if h.OK {
+				state = "ok"
+			} else {
+				state = "down"
+			}
+		}
+		parts = append(parts, gateway+":"+state)
+	}
+	return strings.Join(parts, ",")
+}
+
 func runList(jsonFlag bool, outFmt string, all bool) error {
 	format, ferr := outputFormat(outFmt, jsonFlag)
 	if ferr != nil {
@@ -395,8 +451,8 @@ func runList(jsonFlag bool, outFmt string, all bool) error {
 		return nil
 	}
 	type row struct {
-		name, status, port, workspace, src string
-		running                            bool
+		name, status, port, workspace, src, gw string
+		running                                bool
 		pid                                int
 		template                           string
 		cpus                               int
@@ -432,7 +488,7 @@ func runList(jsonFlag bool, outFmt string, all bool) error {
 		if stateOnly[n] {
 			src = "state"
 		}
-		r := row{name: n, status: status, port: port, src: src, running: running}
+		r := row{name: n, status: status, port: port, src: src, gw: "-", running: running}
 		if st != nil {
 			r.pid = st.PID
 		}
@@ -441,6 +497,7 @@ func runList(jsonFlag bool, outFmt string, all bool) error {
 			// No definition in the loaded configs: report only what
 			// the state knows (port from state.json), never
 			// synthesized Merge defaults.
+			r.gw = "-"
 			if st != nil && st.SSHPort != 0 {
 				r.port = strconv.Itoa(st.SSHPort)
 			}
@@ -451,6 +508,11 @@ func runList(jsonFlag bool, outFmt string, all bool) error {
 			r.workspace = or(f.Shared, "-")
 			r.template, r.cpus, r.mem, r.maxMem, r.vpn, r.init =
 				f.Template, f.CPUs, f.Mem, f.MaxMem, f.VPN, f.Init
+			if health, herr := egress.ReadGatewayHealth(filepath.Join(paths.VMStateDir(n), "egress")); herr == nil {
+				r.gw = gwStatusFor(f, health)
+			} else {
+				r.gw = gwStatusFor(f, nil)
+			}
 		}
 		rows = append(rows, r)
 	}
@@ -475,6 +537,7 @@ func runList(jsonFlag bool, outFmt string, all bool) error {
 			MaxMem    int64    `json:"max_mem,omitempty" yaml:"max_mem,omitempty"`
 			VPN       []string `json:"vpn,omitempty" yaml:"vpn,omitempty"`
 			Init      string   `json:"init,omitempty" yaml:"init,omitempty"`
+			GW        string   `json:"gw,omitempty" yaml:"gw,omitempty"`
 		}
 		out := make([]jsonRow, 0, len(rows))
 		for _, r := range rows {
@@ -482,7 +545,7 @@ func runList(jsonFlag bool, outFmt string, all bool) error {
 				Name: r.name, Status: r.status, Port: r.port,
 				Workspace: r.workspace, Source: r.src, PID: r.pid,
 				Template: r.template, CPUs: r.cpus, Mem: r.mem,
-				MaxMem: r.maxMem, VPN: r.vpn, Init: r.init,
+				MaxMem: r.maxMem, VPN: r.vpn, Init: r.init, GW: r.gw,
 			})
 		}
 		if err := printStructured(format, out); err != nil {
@@ -493,9 +556,9 @@ func runList(jsonFlag bool, outFmt string, all bool) error {
 		}
 		return nil
 	}
-	fmt.Printf("%-18s %-9s %-6s %-30s %s\n", "NAME", "STATUS", "PORT", "WORKSPACE", "SOURCE")
+	fmt.Printf("%-18s %-9s %-6s %-30s %-10s %s\n", "NAME", "STATUS", "PORT", "WORKSPACE", "SOURCE", "GW")
 	for _, r := range rows {
-		fmt.Printf("%-18s %-9s %-6s %-30s %s\n", r.name, r.status, r.port, r.workspace, r.src)
+		fmt.Printf("%-18s %-9s %-6s %-30s %-10s %s\n", r.name, r.status, r.port, r.workspace, r.src, r.gw)
 	}
 	if term.IsTerminal(int(os.Stdout.Fd())) {
 		fmt.Printf("\nenter one from anywhere:  microvm run --name <name> .   (or: microvm ssh <name> -- <cmd>)\n")

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -12,6 +13,8 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+
+	"microvm/internal/gateway"
 )
 
 var (
@@ -258,6 +261,102 @@ func TestBrokerTCPToCIDRServer(t *testing.T) {
 	seg, _ = parseTCP(p.Src, p.Dst, p.Data)
 	if string(seg.Data) != "hello" {
 		t.Fatalf("echoed data = %q, want %q", seg.Data, "hello")
+	}
+}
+
+func TestBrokerTCPViaGateway(t *testing.T) {
+	// Echo server reachable only through a mock gateway SOCKS5 proxy;
+	// a route for 127.0.0.0/8 via headscale:gw-test must steer the guest
+	// connection through the proxy instead of dialing directly.
+	ln, err := net.Listen("tcp", net.JoinHostPort(testEchoIP.String(), strconv.Itoa(int(testEchoPort))))
+	if err != nil {
+		t.Skipf("cannot bind test echo server: %v", err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				buf := make([]byte, 1024)
+				for {
+					n, err := c.Read(buf)
+					if err != nil || n == 0 {
+						c.Close()
+						return
+					}
+					if _, err := c.Write(buf[:n]); err != nil {
+						c.Close()
+						return
+					}
+				}
+			}(c)
+		}
+	}()
+	proxyLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxyLn.Close()
+	go func() { _ = (&gateway.Server{ListenAddr: proxyLn.Addr().String()}).Serve(proxyLn) }()
+
+	p := mustPolicy(t, nil, nil)
+	rt, err := ParseRoutes([]struct {
+		Match string
+		Via   string
+	}{{Match: "127.0.0.0/8", Via: "headscale:gw-test"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Routes = rt.Routes
+	b := &Broker{
+		policy: p,
+		fakeIP: NewFakeIPAllocator(),
+		// Direct dials to loopback are fail-closed; only the gateway
+		// SOCKS5 path (which dials inside the VPN) may reach the echo.
+		checkIP: func(ip net.IP) error {
+			if v4 := ip.To4(); v4 != nil && v4[0] == 127 {
+				return fmt.Errorf("blocked destination %s", v4)
+			}
+			return nil
+		},
+		conns:   map[connKey]*guestConn{},
+		tcpSem:  make(chan struct{}, 512),
+		udpSem:  make(chan struct{}, 256),
+		viaDialers: map[string]*TsnetClient{
+			"gw-test": newViaDialerForTest(proxyLn.Addr().String()),
+		},
+	}
+	guestEnd, brokerEnd := net.Pipe()
+	b.conn = brokerEnd
+	go func() { _ = b.frameLoop() }()
+	t.Cleanup(func() { guestEnd.Close(); brokerEnd.Close() })
+
+	writeFrame(t, guestEnd, buildEthernet(brokerMAC, testGuestMAC, etherTypeIPv4,
+		buildIPv4(testGuestIP, testEchoIP, protoTCP, 10,
+			buildTCP(testGuestIP, testEchoIP, 40000, testEchoPort, 1000, 0, tcpFlagSYN, 65535, nil))))
+	synAck := readFrame(t, guestEnd)
+	pkt, err := parseIPv4(synAck.Payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seg, err := parseTCP(pkt.Src, pkt.Dst, pkt.Data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if seg.Flags&(tcpFlagSYN|tcpFlagACK) != tcpFlagSYN|tcpFlagACK {
+		t.Fatalf("expected SYN-ACK, got flags %#x", seg.Flags)
+	}
+	writeFrame(t, guestEnd, buildEthernet(brokerMAC, testGuestMAC, etherTypeIPv4,
+		buildIPv4(testGuestIP, testEchoIP, protoTCP, 11,
+			buildTCP(testGuestIP, testEchoIP, 40000, testEchoPort, 1001, seg.Seq+1, tcpFlagPSH|tcpFlagACK, 65535, []byte("hello")))))
+	f := readFrame(t, guestEnd)
+	pkt, _ = parseIPv4(f.Payload)
+	seg, _ = parseTCP(pkt.Src, pkt.Dst, pkt.Data)
+	if string(seg.Data) != "hello" {
+		t.Fatalf("echoed data = %q, want %q (via gateway SOCKS5)", seg.Data, "hello")
 	}
 }
 

@@ -32,7 +32,7 @@ func (h *DNSHandler) Answer(r *dns.Msg) *dns.Msg {
 		case dns.TypeA:
 			// host_services names resolve to the broker's host-service
 			// address; learn mode answers Fake-IP for everything.
-			if _, ok := h.Policy.HostServicePort(host, 443); ok {
+			if h.Policy.HostServiceAddr(host) {
 				m.Answer = append(m.Answer, &dns.A{
 					Hdr: dns.RR_Header{Name: q.Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
 					A:   net.ParseIP("10.0.2.100").To4(),
@@ -48,7 +48,7 @@ func (h *DNSHandler) Answer(r *dns.Msg) *dns.Msg {
 				}
 				break
 			}
-			if !h.Policy.Allowed(host, 443) {
+			if !h.Policy.DNSAllowed(host) {
 				m.Rcode = dns.RcodeRefused
 				if h.Audit != nil {
 					h.Audit.Log("deny", "dns", host, 53, "", "not in egress policy")
@@ -65,7 +65,7 @@ func (h *DNSHandler) Answer(r *dns.Msg) *dns.Msg {
 				A:   ip,
 			})
 		case dns.TypeAAAA:
-			if !h.Policy.Allowed(host, 443) {
+			if !h.Policy.DNSAllowed(host) {
 				m.Rcode = dns.RcodeRefused
 				if h.Audit != nil {
 					h.Audit.Log("deny", "dns", host, 53, "", "not in egress policy")

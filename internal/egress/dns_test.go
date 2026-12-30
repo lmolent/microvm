@@ -31,6 +31,30 @@ func query(t *testing.T, addr, name string, qtype uint16) *dns.Msg {
 	return resp
 }
 
+func TestDNSNon443AndRoutedHostResolve(t *testing.T) {
+	// Host allowed only on 8443 and host only present as a route
+	// must still get a Fake-IP A answer (DNS is port-agnostic).
+	p := mustPolicy(t, []string{"api.example.com:8443"}, nil)
+	rt, err := ParseRoutes([]struct {
+		Match string
+		Via   string
+	}{
+		{Match: "corp.example.com", Via: "headscale:gw-att"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Routes = rt.Routes
+	h := &DNSHandler{Policy: p, FakeIP: NewFakeIPAllocator()}
+	addr := serveDNS(t, h)
+	for _, name := range []string{"api.example.com.", "corp.example.com."} {
+		resp := query(t, addr, name, dns.TypeA)
+		if resp.Rcode != dns.RcodeSuccess || len(resp.Answer) != 1 {
+			t.Fatalf("%s: rcode=%v answers=%v, want Fake-IP", name, resp.Rcode, resp.Answer)
+		}
+	}
+}
+
 func TestDNSFakeIPAndRefused(t *testing.T) {
 	p := mustPolicy(t, []string{"api.example.com", "*.example.com"}, nil)
 	h := &DNSHandler{Policy: p, FakeIP: NewFakeIPAllocator()}

@@ -31,7 +31,7 @@ func TestTsnetDialAgainstLocalHeadscale(t *testing.T) {
 	base := t.TempDir()
 
 	// Gateway node: SOCKS5 proxy on :1080 inside the tsnet netstack
-	// (the gw-<client> role).
+	// (the <gateway VM name> role).
 	gwSrv := &tsnet.Server{
 		Dir:        base + "/gw",
 		Hostname:   "gw-test",
