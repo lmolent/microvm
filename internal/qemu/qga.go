@@ -13,14 +13,17 @@ import (
 // unix socket. It mirrors the QMP client: JSON-line requests, line-wise
 // responses, with guest-sync-delimited establishing stream sync first.
 type QGAClient struct {
-	conn net.Conn
-	r    *bufio.Reader
+	conn    net.Conn
+	r       *bufio.Reader
+	timeout time.Duration // per-operation read deadline
 }
 
-// AgentInfo is the guest-info result: agent version and supported commands.
+// AgentInfo is the guest-info result. SupportedCommands is the flattened
+// host-side list of command names; on the wire each command is an object
+// with name/enabled/success-response (see Info).
 type AgentInfo struct {
 	Version           string   `json:"version"`
-	SupportedCommands []string `json:"supported_commands"`
+	SupportedCommands []string // flattened from wire objects; see Info()
 }
 
 // IPAddr is one address assigned to an interface.
@@ -70,7 +73,9 @@ type Load struct {
 
 // DialQGA connects to a QGA unix socket, retrying every 100 ms until the
 // deadline (the guest agent may start after QEMU), then sends
-// guest-sync-delimited with a random id and verifies the echo.
+// guest-sync-delimited with a random id and verifies the echo. Reads after
+// the connection is established are bounded by timeout, so a socket that
+// accepts but whose agent never responds fails instead of hanging.
 func DialQGA(path string, timeout time.Duration) (*QGAClient, error) {
 	deadline := time.Now().Add(timeout)
 	var conn net.Conn
@@ -85,7 +90,7 @@ func DialQGA(path string, timeout time.Duration) (*QGAClient, error) {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	c := &QGAClient{conn: conn, r: bufio.NewReader(conn)}
+	c := &QGAClient{conn: conn, r: bufio.NewReader(conn), timeout: timeout}
 	if err := c.sync(); err != nil {
 		conn.Close()
 		return nil, err
@@ -94,7 +99,7 @@ func DialQGA(path string, timeout time.Duration) (*QGAClient, error) {
 }
 
 // readLine reads one response line, stripping a single leading 0xFF delimiter
-// byte (guest-sync-delimited prefixes responses with it).
+// byte (guest-sync-delimited prefixes its response with it).
 func (c *QGAClient) readLine() ([]byte, error) {
 	line, err := c.r.ReadBytes('\n')
 	if err != nil {
@@ -106,13 +111,22 @@ func (c *QGAClient) readLine() ([]byte, error) {
 	return line, nil
 }
 
-// sync sends guest-sync-delimited and verifies the echoed id, discarding any
-// stale lines the agent may emit first.
+// sync sends guest-sync-delimited and waits for the echoed id, ignoring all
+// other output until it arrives (per the protocol: stale data from a previous
+// client must be skipped, not treated as a mismatch). The request is prefixed
+// with 0xFF so the agent flushes partially-read JSON from a previous client.
 func (c *QGAClient) sync() error {
+	if err := c.conn.SetReadDeadline(time.Now().Add(c.timeout)); err != nil {
+		return fmt.Errorf("qga sync: %w", err)
+	}
+	defer c.conn.SetReadDeadline(time.Time{}) //nolint:errcheck
 	id := rand.Int63()
 	req, _ := json.Marshal(map[string]any{"execute": "guest-sync-delimited", "id": id})
-	req = append(req, '\n')
-	if _, err := c.conn.Write(req); err != nil {
+	buf := make([]byte, 0, len(req)+2)
+	buf = append(buf, 0xFF)
+	buf = append(buf, req...)
+	buf = append(buf, '\n')
+	if _, err := c.conn.Write(buf); err != nil {
 		return fmt.Errorf("qga sync: %w", err)
 	}
 	for {
@@ -124,18 +138,23 @@ func (c *QGAClient) sync() error {
 			Return *int64 `json:"return"`
 		}
 		if json.Unmarshal(line, &msg) != nil || msg.Return == nil {
-			continue // stale or non-sync output; keep looking for the echo
+			continue // stale or non-sync output; ignore until the echo arrives
 		}
 		if *msg.Return != id {
-			return fmt.Errorf("qga sync: echo mismatch: got %d, want %d", *msg.Return, id)
+			continue // stale response from a previous client; keep waiting
 		}
 		return nil
 	}
 }
 
-// call executes a QGA command and decodes its "return" value into out (which
-// may be nil). Async event messages are skipped; error responses become errors.
+// call executes a QGA command and decodes its "return" value into out. Reads
+// are bounded by a fresh timeout deadline per call. Async event messages are
+// skipped; error responses become errors.
 func (c *QGAClient) call(cmd string, out any) error {
+	if err := c.conn.SetReadDeadline(time.Now().Add(c.timeout)); err != nil {
+		return err
+	}
+	defer c.conn.SetReadDeadline(time.Time{}) //nolint:errcheck
 	req, _ := json.Marshal(map[string]string{"execute": cmd})
 	req = append(req, '\n')
 	if _, err := c.conn.Write(req); err != nil {
@@ -163,7 +182,10 @@ func (c *QGAClient) call(cmd string, out any) error {
 		if msg.Error != nil {
 			return fmt.Errorf("qga error: %s: %s", msg.Error.Class, msg.Error.Desc)
 		}
-		if out != nil && len(msg.Return) > 0 {
+		if len(msg.Return) == 0 {
+			return fmt.Errorf("qga %s: response has no return value", cmd)
+		}
+		if out != nil {
 			if err := json.Unmarshal(msg.Return, out); err != nil {
 				return fmt.Errorf("qga %s: decoding return: %w", cmd, err)
 			}
@@ -200,6 +222,7 @@ func (c *QGAClient) Info() (AgentInfo, error) {
 }
 
 // NetworkInterfaces returns the guest's interfaces with addresses and stats.
+// The agent returns a bare array of interfaces.
 func (c *QGAClient) NetworkInterfaces() ([]Interface, error) {
 	var ifaces []Interface
 	if err := c.call("guest-network-get-interfaces", &ifaces); err != nil {
@@ -208,26 +231,26 @@ func (c *QGAClient) NetworkInterfaces() ([]Interface, error) {
 	return ifaces, nil
 }
 
-// NetworkRoutes returns the guest's routing table entries.
+// NetworkRoutes returns the guest's routing table entries. The agent returns
+// a bare array of routes (QAPI: guest-network-get-route -> [GuestNetworkRoute]).
 func (c *QGAClient) NetworkRoutes() ([]Route, error) {
-	var wrap struct {
-		Routes []Route `json:"routes"`
-	}
-	if err := c.call("guest-network-get-route", &wrap); err != nil {
+	var routes []Route
+	if err := c.call("guest-network-get-route", &routes); err != nil {
 		return nil, err
 	}
-	return wrap.Routes, nil
+	return routes, nil
 }
 
-// HostName returns the guest's hostname.
+// HostName returns the guest's hostname. The command is guest-get-host-name
+// (QAPI: GuestHostName { "host-name" }).
 func (c *QGAClient) HostName() (string, error) {
 	var wrap struct {
-		Hostname string `json:"hostname"`
+		HostName string `json:"host-name"`
 	}
-	if err := c.call("guest-get-hostname", &wrap); err != nil {
+	if err := c.call("guest-get-host-name", &wrap); err != nil {
 		return "", err
 	}
-	return wrap.Hostname, nil
+	return wrap.HostName, nil
 }
 
 // Load returns the guest's 1/5/15-minute load averages.

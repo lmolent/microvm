@@ -11,9 +11,9 @@ import (
 	"time"
 )
 
-// fixed guest-network-get-interfaces payload: one eth0 with IPv4/IPv6
-// addresses and statistics, one tailscale0 without statistics. Must be a
-// single line, like the real agent's output.
+// Fixed single-line guest-network-get-interfaces payload (the real agent
+// emits one line per response): eth0 with IPv4/IPv6 addresses and
+// statistics, tailscale0 without statistics.
 const fakeIfacesPayload = `[{"name": "eth0", "hardware-address": "52:54:00:12:34:56",` +
 	`"ip-addresses": [` +
 	`{"ip-address": "10.0.2.15", "ip-address-type": "ipv4", "prefix": 24},` +
@@ -24,12 +24,24 @@ const fakeIfacesPayload = `[{"name": "eth0", "hardware-address": "52:54:00:12:34
 	`"ip-addresses": [{"ip-address": "100.64.0.5", "ip-address-type": "ipv4", "prefix": 32}],` +
 	`"statistics": null}]`
 
+// guest-network-get-route returns a bare array of GuestNetworkRoute (QAPI).
+const fakeRoutesPayload = `[{"iface": "eth0", "destination": "0.0.0.0", "metric": 100,` +
+	`"gateway": "10.0.2.2", "mask": "0.0.0.0", "mtu": 1500, "version": 4},` +
+	`{"iface": "tailscale0", "destination": "100.64.0.0", "metric": 0,` +
+	`"mask": "255.255.255.255", "version": 4}]`
+
+// fakeQGAOpts tunes the fake agent. unsupported lists commands that answer
+// with a CommandNotFound error (simulating an older agent).
+type fakeQGAOpts struct {
+	unsupported map[string]bool
+}
+
 // startFakeQGA starts a fake QGA server on a unix socket under t.TempDir and
-// returns its path. It answers guest-sync-delimited (echoing the id),
-// guest-info, and guest-network-get-interfaces with fixed payloads; every
-// other command (e.g. guest-network-get-route when unsupported) gets a
-// CommandNotFound error. Responses are 0xFF-prefixed like the real agent.
-func startFakeQGA(t *testing.T) string {
+// returns its path. It mirrors the real agent's wire format: single-line
+// JSON responses, only the guest-sync-delimited response prefixed with 0xFF,
+// bare-array returns for interfaces and routes, guest-get-host-name returning
+// {"host-name": ...}.
+func startFakeQGA(t *testing.T, opts fakeQGAOpts) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "qga.sock")
 	ln, err := net.Listen("unix", path)
@@ -44,26 +56,25 @@ func startFakeQGA(t *testing.T) string {
 		defer conn.Close()
 		sc := bufio.NewScanner(conn)
 		for sc.Scan() {
-			var req struct {
-				Execute string `json:"execute"`
-				ID      int64  `json:"id"`
+			line := sc.Bytes()
+			if len(line) > 0 && line[0] == 0xFF {
+				line = line[1:] // client may prefix the sync request with 0xFF
 			}
-			if err := json.Unmarshal(sc.Bytes(), &req); err != nil {
+			var req fakeQGARequest
+			if err := json.Unmarshal(line, &req); err != nil {
 				continue
 			}
-			var resp []byte
-			switch req.Execute {
-			case "guest-sync-delimited":
-				resp = []byte(`{"return": ` + strconv.FormatInt(req.ID, 10) + `}`)
-			case "guest-info":
-				resp = []byte(`{"return": {"version": "9.0.0", "supported_commands": [{"name": "guest-network-get-interfaces", "enabled": true, "success-response": true}]}}`)
-			case "guest-network-get-interfaces":
-				// Real QGA returns a bare array here (QAPI: guest-network-get-interfaces).
-				resp = []byte(`{"return": ` + fakeIfacesPayload + `}`)
-			default:
-				resp = []byte(`{"error": {"class": "CommandNotFound", "desc": "unknown"}}`)
+			resp, err := fakeQGAReply(req, opts)
+			if err != nil {
+				return
 			}
-			if _, err := conn.Write(append(append([]byte{0xFF}, resp...), '\n')); err != nil {
+			out := make([]byte, 0, len(resp)+2)
+			if req.Execute == "guest-sync-delimited" {
+				out = append(out, 0xFF) // only the sync response carries the sentinel
+			}
+			out = append(out, resp...)
+			out = append(out, '\n')
+			if _, err := conn.Write(out); err != nil {
 				return
 			}
 		}
@@ -72,8 +83,36 @@ func startFakeQGA(t *testing.T) string {
 	return path
 }
 
+type fakeQGARequest struct {
+	Execute string `json:"execute"`
+	ID      int64  `json:"id"`
+}
+
+func fakeQGAReply(req fakeQGARequest, opts fakeQGAOpts) ([]byte, error) {
+	if opts.unsupported[req.Execute] {
+		return []byte(`{"error": {"class": "CommandNotFound", "desc": "unknown"}}`), nil
+	}
+	switch req.Execute {
+	case "guest-sync-delimited":
+		return []byte(`{"return": ` + strconv.FormatInt(req.ID, 10) + `}`), nil
+	case "guest-info":
+		return []byte(`{"return": {"version": "9.0.0", "supported_commands": [` +
+			`{"name": "guest-network-get-interfaces", "enabled": true, "success-response": true},` +
+			`{"name": "guest-get-host-name", "enabled": true, "success-response": true}]}}`), nil
+	case "guest-network-get-interfaces":
+		return []byte(`{"return": ` + fakeIfacesPayload + `}`), nil
+	case "guest-network-get-route":
+		return []byte(`{"return": ` + fakeRoutesPayload + `}`), nil
+	case "guest-get-host-name":
+		return []byte(`{"return": {"host-name": "vm-guest"}}`), nil
+	case "guest-get-load":
+		return []byte(`{"return": {"load1m": 0.42, "load5m": 0.31, "load15m": 0.25}}`), nil
+	}
+	return []byte(`{"error": {"class": "CommandNotFound", "desc": "unknown"}}`), nil
+}
+
 func TestDialQGAAndInterfaces(t *testing.T) {
-	path := startFakeQGA(t)
+	path := startFakeQGA(t, fakeQGAOpts{})
 	c, err := DialQGA(path, 3*time.Second)
 	if err != nil {
 		t.Fatalf("DialQGA: %v", err)
@@ -120,8 +159,61 @@ func TestDialQGAAndInterfaces(t *testing.T) {
 	}
 }
 
+func TestQGANetworkRoutes(t *testing.T) {
+	path := startFakeQGA(t, fakeQGAOpts{})
+	c, err := DialQGA(path, 3*time.Second)
+	if err != nil {
+		t.Fatalf("DialQGA: %v", err)
+	}
+	defer c.Close()
+
+	routes, err := c.NetworkRoutes()
+	if err != nil {
+		t.Fatalf("NetworkRoutes: %v", err)
+	}
+	if len(routes) != 2 {
+		t.Fatalf("got %d routes, want 2", len(routes))
+	}
+	def := routes[0]
+	if def.Iface != "eth0" || def.Destination != "0.0.0.0" || def.Metric != 100 ||
+		def.Gateway != "10.0.2.2" || def.Mask != "0.0.0.0" || def.MTU != 1500 || def.Version != 4 {
+		t.Fatalf("route[0] = %+v, want default route via eth0", def)
+	}
+	ts := routes[1]
+	if ts.Iface != "tailscale0" || ts.Destination != "100.64.0.0" || ts.Version != 4 {
+		t.Fatalf("route[1] = %+v, want tailscale0 route", ts)
+	}
+}
+
+func TestQGAHostNameAndLoad(t *testing.T) {
+	path := startFakeQGA(t, fakeQGAOpts{})
+	c, err := DialQGA(path, 3*time.Second)
+	if err != nil {
+		t.Fatalf("DialQGA: %v", err)
+	}
+	defer c.Close()
+
+	name, err := c.HostName()
+	if err != nil {
+		t.Fatalf("HostName: %v", err)
+	}
+	if name != "vm-guest" {
+		t.Fatalf("HostName = %q, want vm-guest", name)
+	}
+
+	load, err := c.Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if load.Load1m != 0.42 || load.Load5m != 0.31 || load.Load15m != 0.25 {
+		t.Fatalf("Load = %+v, want 0.42/0.31/0.25", load)
+	}
+}
+
 func TestQGAErrorResponse(t *testing.T) {
-	path := startFakeQGA(t)
+	path := startFakeQGA(t, fakeQGAOpts{
+		unsupported: map[string]bool{"guest-network-get-route": true},
+	})
 	c, err := DialQGA(path, 3*time.Second)
 	if err != nil {
 		t.Fatalf("DialQGA: %v", err)
@@ -134,5 +226,84 @@ func TestQGAErrorResponse(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "CommandNotFound") {
 		t.Fatalf("NetworkRoutes error = %q, want it to contain CommandNotFound", err)
+	}
+}
+
+// TestQGASyncIgnoresStaleReturns checks the stale-stream protocol: unparseable
+// lines and parseable returns with a different id must be skipped until the
+// echoed id arrives.
+func TestQGASyncIgnoresStaleReturns(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "qga.sock")
+	ln, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		sc := bufio.NewScanner(conn)
+		for sc.Scan() {
+			line := sc.Bytes()
+			if len(line) > 0 && line[0] == 0xFF {
+				line = line[1:] // client prefixes the sync request with 0xFF
+			}
+			var req fakeQGARequest
+			if err := json.Unmarshal(line, &req); err != nil {
+				continue
+			}
+			if req.Execute != "guest-sync-delimited" {
+				continue
+			}
+			// Stale junk from a previous client, then a stale integer return,
+			// then the real echo (with the 0xFF sentinel).
+			conn.Write([]byte("{not json\n"))
+			conn.Write([]byte("{\"return\": 12345}\n"))
+			conn.Write([]byte("\xff{\"return\": " + strconv.FormatInt(req.ID, 10) + "}\n"))
+		}
+	}()
+	t.Cleanup(func() { ln.Close() })
+
+	c, err := DialQGA(path, 3*time.Second)
+	if err != nil {
+		t.Fatalf("DialQGA with stale stream: %v", err)
+	}
+	c.Close()
+}
+
+// TestQGADeadAgentTimeout checks that a socket that accepts but never answers
+// (dead guest agent) makes DialQGA fail within roughly the timeout instead of
+// hanging forever.
+func TestQGADeadAgentTimeout(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "qga.sock")
+	ln, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Accept connections but never reply.
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_ = conn // hold it open, say nothing
+		}
+	}()
+	t.Cleanup(func() { ln.Close() })
+
+	start := time.Now()
+	_, err = DialQGA(path, 500*time.Millisecond)
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("DialQGA against dead agent: expected error, got nil")
+	}
+	if elapsed > 5*time.Second {
+		t.Fatalf("DialQGA took %v, want bounded by ~500ms timeout", elapsed)
+	}
+	if !strings.Contains(err.Error(), "timeout") && !strings.Contains(err.Error(), "i/o timeout") {
+		t.Logf("note: error does not mention timeout: %v", err)
 	}
 }
