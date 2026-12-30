@@ -60,7 +60,7 @@ vm_ssh() { ssh -i "$WORK/testkey" -o StrictHostKeyChecking=no -o UserKnownHostsF
 
 echo "== denyvm: boot under egress: deny"
 T0=$(date +%s%N)
-"$BIN" start denyvm --time >/dev/null
+"$BIN" run -d --name denyvm . --time >/dev/null
 wait_ready denyvm
 T1=$(date +%s%N)
 BOOT_MS=$(( (T1 - T0) / 1000000 ))
@@ -93,7 +93,7 @@ echo "OK: broker exited with QEMU"
 
 echo "== balvm: boot under egress: balanced"
 T0=$(date +%s%N)
-"$BIN" start balvm --time >/dev/null
+"$BIN" run -d --name balvm . --time >/dev/null
 wait_ready balvm
 T1=$(date +%s%N)
 BOOT_MS=$(( (T1 - T0) / 1000000 ))

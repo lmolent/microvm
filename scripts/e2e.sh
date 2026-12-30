@@ -67,7 +67,7 @@ echo "== image (scripts/build-image.sh; keys are injected at boot, not baked)"
 
 echo "== start"
 T0=$(date +%s%N)
-"$BIN" start e2e --time
+"$BIN" run -d --name e2e . --time
 
 echo "== wait for ready marker in serial log"
 STATE="$HOME/.local/state/microvm/e2e"
@@ -126,7 +126,7 @@ AFTER=$(du -B1 "$OVERLAY" 2>/dev/null | cut -f1)
 echo "== persistence across restart"
 $SSH 'echo persist-ok > /var/tmp/persist' 2>/dev/null
 "$BIN" stop e2e >/dev/null 2>&1
-"$BIN" start e2e >/dev/null 2>&1
+"$BIN" run -d --name e2e . >/dev/null 2>&1
 for _ in $(seq 1 400); do grep -q MICROVM_READY "$STATE/serial.log" 2>/dev/null && break; sleep 0.02; done
 PORT=$(python3 -c "import json;print(json.load(open('$STATE/state.json'))['ssh_port'])")
 SSH2="ssh -i $WORK/testkey -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=15 -o LogLevel=ERROR -p $PORT guest@127.0.0.1"
@@ -135,7 +135,7 @@ PMARK=$($SSH2 'cat /var/tmp/persist 2>/dev/null')
   || { echo "FAIL: persistence broken (got '$PMARK')"; exit 1; }
 
 echo "== status"
-"$BIN" status e2e
+"$BIN" ls | grep -q "^e2e"
 
 echo "== stop"
 "$BIN" stop e2e
@@ -157,15 +157,15 @@ vm_port() { python3 -c "import json;print(json.load(open('$HOME/.local/state/mic
 vm_ssh() { ssh -i "$WORK/testkey" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=15 -o LogLevel=ERROR -p "$(vm_port "$1")" "guest@127.0.0.1" "$2"; }
 
 echo "== lifecycle (snapshot save/restore, reset, rm)"
-"$BIN" snapshot e2e save snap1 >/dev/null 2>&1 || { echo "FAIL: snapshot save"; exit 1; }
-"$BIN" snapshot e2e list 2>&1 | grep -q snap1 || { echo "FAIL: snapshot list"; exit 1; }
+"$BIN" snapshot create e2e snap1 >/dev/null 2>&1 || { echo "FAIL: snapshot save"; exit 1; }
+"$BIN" snapshot list e2e 2>&1 | grep -q snap1 || { echo "FAIL: snapshot list"; exit 1; }
 # dirty the guest, then restore the snapshot: the change must vanish
-"$BIN" start e2e >/dev/null 2>&1
+"$BIN" run -d --name e2e . >/dev/null 2>&1
 wait_ready e2e || { echo "FAIL: e2e boot after snapshot save"; exit 1; }
 vm_ssh e2e 'echo modified > /var/tmp/snaptest' 2>/dev/null
 "$BIN" stop e2e >/dev/null 2>&1
-"$BIN" snapshot e2e restore snap1 >/dev/null 2>&1 || { echo "FAIL: snapshot restore"; exit 1; }
-"$BIN" start e2e >/dev/null 2>&1
+"$BIN" snapshot restore e2e snap1 >/dev/null 2>&1 || { echo "FAIL: snapshot restore"; exit 1; }
+"$BIN" run -d --name e2e . >/dev/null 2>&1
 wait_ready e2e || { echo "FAIL: e2e boot after restore"; exit 1; }
 vm_ssh e2e 'test ! -e /var/tmp/snaptest && test -e /var/tmp/persist && echo RESTORE_OK' 2>/dev/null | grep -q RESTORE_OK \
   || { echo "FAIL: snapshot restore did not revert guest state"; exit 1; }
@@ -173,7 +173,7 @@ echo "OK: snapshot save/restore reverts guest state"
 "$BIN" stop e2e >/dev/null 2>&1
 # reset discards the overlay: the persistence marker from above must be gone
 "$BIN" reset e2e >/dev/null 2>&1 || { echo "FAIL: reset"; exit 1; }
-"$BIN" start e2e >/dev/null 2>&1
+"$BIN" run -d --name e2e . >/dev/null 2>&1
 wait_ready e2e || { echo "FAIL: e2e boot after reset"; exit 1; }
 vm_ssh e2e 'test ! -e /var/tmp/persist && echo RESET_OK' 2>/dev/null | grep -q RESET_OK \
   || { echo "FAIL: reset did not discard the overlay"; exit 1; }
@@ -197,12 +197,12 @@ grep -qE "(template|recipe) cache hit" "$WORK/recipe-rebuild.log" \
   || { echo "FAIL: recipe rebuild was not a Merkle cache hit"; exit 1; }
 echo "OK: recipe built (immutable $(basename "$RECIPE")) + cache hit"
 # two VMs run concurrently on the same recipe chain (shared read-only backing,
-# independent overlays). Started sequentially: concurrent `start` invocations
+# independent overlays). Started sequentially: concurrent `run -d` invocations
 # race on auto-assigned host ports (check-then-bind across processes) — a known
 # limitation; the invariant under test is concurrent *running*, not racing starts.
-"$BIN" start e2etmpl >/dev/null 2>&1 || { echo "FAIL: start e2etmpl"; exit 1; }
+"$BIN" run -d --name e2etmpl . >/dev/null 2>&1 || { echo "FAIL: start e2etmpl"; exit 1; }
 wait_ready e2etmpl || { echo "FAIL: e2etmpl did not boot"; exit 1; }
-"$BIN" start e2etmpl2 >/dev/null 2>&1 || { echo "FAIL: start e2etmpl2"; exit 1; }
+"$BIN" run -d --name e2etmpl2 . >/dev/null 2>&1 || { echo "FAIL: start e2etmpl2"; exit 1; }
 wait_ready e2etmpl2 || { echo "FAIL: e2etmpl2 did not boot"; exit 1; }
 echo "OK: 2 VMs running concurrently on the same recipe"
 # the recipe's `run:` marker is baked into the recipe image

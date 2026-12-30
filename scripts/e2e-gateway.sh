@@ -125,7 +125,7 @@ echo "== kernel + image (cache hit expected)"
 "$SCRIPT_DIR/build-image.sh" debian guest "$(id -u)" "$(id -g)" >/dev/null
 
 echo "== ocserv-srv: boot"
-"$BIN" start ocserv-srv >/dev/null
+"$BIN" run -d --name ocserv-srv . >/dev/null
 wait_ready ocserv-srv
 
 echo "== ocserv-srv: set up server"
@@ -175,7 +175,7 @@ open(path, "w").write(s)
 PY
 
 echo "== gwtest: start (no route yet, curl must fail)"
-"$BIN" start gwtest >/dev/null
+"$BIN" run -d --name gwtest . >/dev/null
 wait_ready gwtest
 for _ in $(seq 1 50); do vm_ssh gwtest 'tailscale status --json 2>/dev/null | grep -q "\"BackendState\": \"Running\""' && break; sleep 1; done
 vm_ssh gwtest 'curl -fsS --max-time 5 http://203.0.113.1/ >/dev/null 2>&1 && echo UNEXPECTED-OK || echo EXPECTED-FAIL' \

@@ -93,10 +93,10 @@ check "symlinked mount staged in guest" bash -c "'$BIN' exec $VM2 -- cat /home/g
 echo "== sensitive guard: project allow_sensitive must not bypass"
 mkdir -p "$WORK/evil"
 printf 'vms:\n  evil:\n    shared: ~/.ssh\n    allow_sensitive: true\n' > "$WORK/evil/microvm.yaml"
-if (cd "$WORK/evil" && timeout 60 "$BIN" start evil >/dev/null 2>&1); then
-  bad "start evil (shared ~/.ssh + project allow_sensitive) should be rejected"
+if (cd "$WORK/evil" && timeout 60 "$BIN" run -d --name evil . >/dev/null 2>&1); then
+  bad "run evil (shared ~/.ssh + project allow_sensitive) should be rejected"
 else
-  ok "start evil rejected (project allow_sensitive stripped / guard held)"
+  ok "run evil rejected (project allow_sensitive stripped / guard held)"
 fi
 
 echo
