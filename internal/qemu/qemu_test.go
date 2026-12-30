@@ -138,6 +138,40 @@ func TestBuildArgsUserNetCIDR(t *testing.T) {
 	}
 }
 
+func TestBuildArgsQGAPath(t *testing.T) {
+	base := Launch{Name: "microvm-x", Kernel: "/k/vmlinuz", Disk: "/d/a.qcow2", Machine: "q35", CPUs: 1, Mem: 1 << 30, MaxMem: 1 << 30}
+	withQGA := base
+	withQGA.QGAPath = "/state/vm/qga.sock"
+	args, err := BuildArgs(withQGA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(args, " ")
+	for _, want := range []string{
+		"id=qga0,path=/state/vm/qga.sock,server=on,wait=off",
+		"virtio-serial-pci",
+		"virtserialport,chardev=qga0,name=org.qemu.guest_agent.0",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("QGAPath set: expected %q in argv, got: %v", want, args)
+		}
+	}
+	// No QGAPath: no guest-agent chardev or port anywhere.
+	noQGA, err := BuildArgs(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if joined := strings.Join(noQGA, " "); strings.Contains(joined, "qga0") || strings.Contains(joined, "virtserialport") {
+		t.Fatalf("empty QGAPath must not add QGA devices: %v", noQGA)
+	}
+	// NUL/newline in QGAPath is rejected like the other paths.
+	bad := base
+	bad.QGAPath = "/bad\npath"
+	if _, err := BuildArgs(bad); err == nil {
+		t.Fatal("QGAPath with newline: expected error")
+	}
+}
+
 func TestBuildArgsRejectsControlCharsInPaths(t *testing.T) {
 	base := Launch{Name: "microvm-x", Kernel: "/k/vmlinuz", Disk: "/d/a.qcow2", Machine: "q35", CPUs: 1, Mem: 1 << 30, MaxMem: 1 << 30}
 	for field, mutate := range map[string]func(*Launch){

@@ -53,6 +53,7 @@ type Launch struct {
 	SerialLog    string    // log file for the serial console ("" = none)
 	SerialSock   string    // unix socket path for attaching ("" = none)
 	QMPPath      string
+	QGAPath      string // QEMU Guest Agent unix socket; non-empty adds the virtio-serial chardev + port
 	PidFile      string // qemu writes its pid here (-pidfile)
 	ConsoleStdio bool   // foreground mode: serial on stdio
 	NoReboot     bool
@@ -106,7 +107,7 @@ func BuildArgs(l Launch) ([]string, error) {
 	// word-split; reject instead of letting QEMU fail obscurely.
 	for _, p := range []struct{ field, v string }{
 		{"Kernel", l.Kernel}, {"Disk", l.Disk}, {"SerialLog", l.SerialLog},
-		{"SerialSock", l.SerialSock}, {"QMPPath", l.QMPPath}, {"PidFile", l.PidFile},
+		{"SerialSock", l.SerialSock}, {"QMPPath", l.QMPPath}, {"QGAPath", l.QGAPath}, {"PidFile", l.PidFile},
 	} {
 		if strings.ContainsAny(p.v, "\x00\n") {
 			return nil, fmt.Errorf("qemu %s contains NUL or newline", p.field)
@@ -315,6 +316,17 @@ func BuildArgs(l Launch) ([]string, error) {
 	if l.VsockCID > 0 {
 		args = append(args, "-device",
 			dev("vhost-vsock-device", "vhost-vsock-pci")+fmt.Sprintf(",guest-cid=%d", l.VsockCID))
+	}
+
+	// QEMU Guest Agent: a socket chardev plus its virtserialport, so the
+	// guest's qemu-ga can be reached over virtio-serial (server=on, wait=off:
+	// QEMU listens without blocking boot on a client). The port name is the
+	// fixed channel the guest agent's udev rules look for.
+	if l.QGAPath != "" {
+		args = append(args,
+			"-chardev", "socket,id=qga0,path="+qprop(l.QGAPath)+",server=on,wait=off",
+			"-device", dev("virtio-serial-device", "virtio-serial-pci"),
+			"-device", "virtserialport,chardev=qga0,name=org.qemu.guest_agent.0")
 	}
 
 	// serial console
