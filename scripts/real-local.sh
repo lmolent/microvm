@@ -28,6 +28,36 @@ s_L1() {
   return 0
 }
 
+# --- L2: opencode preset + big-pickle (short, free model) -------------------
+s_L2() {
+  local vm="rl2-$$" ws="$WORK/l2"
+  mkdir -p "$ws"; cd "$ws" || return 1
+  register_vm "$vm"
+  # --egress open: the opencode preset's balanced broker path
+  # intermittently ECONNRESETs Bun's fetch to opencode.ai (curl and
+  # python through the same broker are fine; direct egress works),
+  # so L2 isolates "opencode + big-pickle works in the guest" from
+  # broker flakiness. Balanced-egress coverage lives in the
+  # headscale suite. The free-model backend is also occasionally
+  # overloaded, so retry with backoff; a run that never prints
+  # PONG is still a failure.
+  "$BIN" run -d --name "$vm" --ssh-key "$WORK/testkey.pub" -t opencode \
+    --egress open . >/dev/null 2>&1 || return 1
+  wait_ready "$vm" || return 1
+  vm_exec "$vm" -- opencode --version >/dev/null || {
+    echo "L2: opencode --version failed" >&2; return 1; }
+  local attempt
+  for attempt in 1 2 3; do
+    if vm_exec "$vm" -- timeout 120 opencode run -m opencode/big-pickle \
+        'Reply with exactly: PONG' 2>/dev/null | grep -q PONG; then
+      return 0
+    fi
+    echo "L2: big-pickle attempt $attempt did not print PONG" >&2
+    sleep $((attempt * 10))
+  done
+  return 1
+}
+
 # --- L3: ubuntu base --------------------------------------------------------
 s_L3() {
   local vm="rl3-$$" ws="$WORK/l3"
@@ -102,6 +132,7 @@ EOF
 }
 
 run_scenario L1 "shell template + QGA status" s_L1
+run_scenario L2 "opencode preset + big-pickle" s_L2
 run_scenario L3 "ubuntu base" s_L3
 run_scenario L4 "alpine base" s_L4
 run_scenario L5 "machine: microvm (no QGA)" s_L5
