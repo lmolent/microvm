@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -12,6 +13,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 	"microvm/internal/config"
+	"microvm/internal/paths"
 	"microvm/internal/secrets"
 	"microvm/internal/vm"
 )
@@ -437,5 +439,158 @@ func TestFilterEgressLog(t *testing.T) {
 	}
 	if got := filterEgressLog(nil, false, 20); got != nil {
 		t.Fatalf("nil entries = %v, want nil", got)
+	}
+}
+
+func writeStatusTestConfig(t *testing.T, content string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func captureStdout(t *testing.T, fn func() error) (string, error) {
+	t.Helper()
+	old := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout = w
+	done := make(chan string, 1)
+	go func() {
+		b, _ := io.ReadAll(r)
+		done <- string(b)
+	}()
+	runErr := fn()
+	_ = w.Close()
+	os.Stdout = old
+	return <-done, runErr
+}
+
+func TestStatusUnknownVM(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("MICROVM_CONFIG", writeStatusTestConfig(t, "vms: {}\n"))
+	root := newRootCmd()
+	root.SetOut(io.Discard)
+	root.SetErr(io.Discard)
+	root.SetArgs([]string{"status", "definitely-not-a-vm-xyz"})
+	if err := root.Execute(); err == nil {
+		t.Fatal("status of unknown VM: expected error")
+	}
+}
+
+func TestStatusRegistered(t *testing.T) {
+	var out bytes.Buffer
+	root := newRootCmd()
+	root.SetOut(&out)
+	root.SetErr(&out)
+	root.SetArgs([]string{"--help"})
+	if err := root.Execute(); err != nil {
+		t.Fatalf("--help: %v", err)
+	}
+	if !strings.Contains(out.String(), "status") {
+		t.Fatalf("help output missing status command: %q", out.String())
+	}
+}
+
+func TestStatusStoppedDefinedVM(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("MICROVM_CONFIG", writeStatusTestConfig(t, "vms:\n  stoppedvm:\n    use: []\n    vpn: tailscale\n"))
+	out, err := captureStdout(t, func() error {
+		root := newRootCmd()
+		root.SetOut(io.Discard)
+		root.SetErr(io.Discard)
+		root.SetArgs([]string{"status", "stoppedvm", "--json"})
+		return root.Execute()
+	})
+	if err != nil {
+		t.Fatalf("status stoppedvm: %v", err)
+	}
+	var report struct {
+		Name    string `json:"name"`
+		Running bool   `json:"running"`
+		VPN     []struct {
+			Kind     string `json:"kind"`
+			State    string `json:"state"`
+			Activity string `json:"activity"`
+		} `json:"vpn"`
+	}
+	if err := json.Unmarshal([]byte(out), &report); err != nil {
+		t.Fatalf("status JSON: %v\noutput: %s", err, out)
+	}
+	if report.Name != "stoppedvm" || report.Running {
+		t.Fatalf("report = %+v, want stoppedvm running:false", report)
+	}
+	if len(report.VPN) != 1 || report.VPN[0].Kind != "tailscale" || report.VPN[0].State != "down" || report.VPN[0].Activity != "unknown" {
+		t.Fatalf("report.vpn = %+v, want one tailscale down/unknown", report.VPN)
+	}
+}
+
+func TestStatusStoppedText(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("MICROVM_CONFIG", writeStatusTestConfig(t, "vms:\n  stoppedvm:\n    use: []\n    vpn: tailscale\n"))
+	out, err := captureStdout(t, func() error {
+		root := newRootCmd()
+		root.SetOut(io.Discard)
+		root.SetErr(io.Discard)
+		root.SetArgs([]string{"status", "stoppedvm"})
+		return root.Execute()
+	})
+	if err != nil {
+		t.Fatalf("status stoppedvm: %v", err)
+	}
+	if !strings.Contains(out, "stoppedvm  stopped") || !strings.Contains(out, "tailscale") || !strings.Contains(out, "down") {
+		t.Fatalf("stopped text = %q, want name/stopped, tailscale, down", out)
+	}
+}
+
+func TestStatusStoppedDiskOnly(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("MICROVM_CONFIG", writeStatusTestConfig(t, "vms: {}\n"))
+	dir := paths.VMStateDir("stateonly")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "disk.qcow2"), []byte{}, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := captureStdout(t, func() error {
+		root := newRootCmd()
+		root.SetOut(io.Discard)
+		root.SetErr(io.Discard)
+		root.SetArgs([]string{"status", "stateonly", "--json"})
+		return root.Execute()
+	})
+	if err != nil {
+		t.Fatalf("status stateonly: %v", err)
+	}
+	var report struct {
+		Name    string          `json:"name"`
+		Running bool            `json:"running"`
+		VPN     json.RawMessage `json:"vpn"`
+	}
+	if err := json.Unmarshal([]byte(out), &report); err != nil {
+		t.Fatalf("status JSON: %v\noutput: %s", err, out)
+	}
+	if report.Name != "stateonly" || report.Running {
+		t.Fatalf("report = %+v, want stateonly running:false", report)
+	}
+	if string(report.VPN) != "[]" && string(report.VPN) != "null" {
+		t.Fatalf("report.vpn = %s, want empty", report.VPN)
+	}
+}
+
+func TestStatusInvalidName(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("MICROVM_CONFIG", writeStatusTestConfig(t, "vms: {}\n"))
+	root := newRootCmd()
+	root.SetOut(io.Discard)
+	root.SetErr(io.Discard)
+	root.SetArgs([]string{"status", "bad/name"})
+	if err := root.Execute(); err == nil {
+		t.Fatal("status bad/name: expected error")
 	}
 }

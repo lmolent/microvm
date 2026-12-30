@@ -152,6 +152,7 @@ Exit codes: 0 success/help, 1 error, 2 usage/flag error, 125 exec infra failure.
 	root.AddCommand(newRmCmd())
 	root.AddCommand(newSnapshotCmd())
 	root.AddCommand(newListCmd())
+	root.AddCommand(newStatusCmd())
 	root.AddCommand(newLogsCmd())
 	// balloon folded into `mem` (see newMemCmd)
 	root.AddCommand(newMemCmd())
