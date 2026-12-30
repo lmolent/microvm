@@ -152,6 +152,7 @@ Exit codes: 0 success/help, 1 error, 2 usage/flag error, 125 exec infra failure.
 	root.AddCommand(newConfigCmd())
 	root.AddCommand(newTemplateCmd())
 	root.AddCommand(newCheckCmd())
+	root.AddCommand(newEgressCmd())
 	root.AddCommand(newKernelCmd())
 	root.AddCommand(newImageCmd())
 	root.AddCommand(newStartCmd())
@@ -894,6 +895,62 @@ func runCheck(jsonFlag bool, outFmt string, diffFlag bool) error {
 		return fmt.Errorf("check: %d of %d VM(s) failed to load", failed, len(names))
 	}
 	return nil
+}
+
+func newEgressCmd() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "egress",
+		Short: "Host-side egress policy (model + validation in P0; broker lands in P1)",
+	}
+	cmd.AddCommand(newEgressCheckCmd())
+	return cmd
+}
+
+func newEgressCheckCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "check <vm>",
+		Short: "Statically validate a VM's egress policy, VPN conflict and secret bindings",
+		Long: "Merge the VM and validate its egress configuration (mode, rules,\n" +
+			"egress_secrets bindings against the effective policy). Merge\n" +
+			"validation is the same gate Engine.Start uses. Prints the\n" +
+			"effective policy (preset baseline folded in, deny wins) —\n" +
+			"secret values are never printed.",
+		Example: `  microvm egress check devbox`,
+		Args:    cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			e, err := newEngine()
+			if err != nil {
+				return err
+			}
+			v, err := e.Loaded.Merge(args[0])
+			if err != nil {
+				return err
+			}
+			fmt.Printf("VM %s: egress=%s guest_sudo=%v egress_udp=%v\n", v.Name, v.Egress, v.GuestSudo, v.EgressUDP)
+			fmt.Println("  effective allow (preset + egress_allow):")
+			for _, r := range v.EgressEffectiveAllow() {
+				fmt.Printf("    allow %s\n", r)
+			}
+			for _, r := range v.EgressDeny {
+				fmt.Printf("    deny  %s\n", r)
+			}
+			for _, r := range v.EgressUDPAllow {
+				fmt.Printf("    udp   %s\n", r)
+			}
+			secretNames := make([]string, 0, len(v.EgressSecrets))
+			for name := range v.EgressSecrets {
+				secretNames = append(secretNames, name)
+			}
+			sort.Strings(secretNames)
+			for _, name := range secretNames {
+				fmt.Printf("    secret %s -> %s\n", name, strings.Join(v.EgressSecrets[name].Hosts, ", "))
+			}
+			if v.Egress != "open" {
+				fmt.Println("  note: egress broker is not yet implemented (P1) — Engine.Start will refuse non-open egress")
+			}
+			return nil
+		},
+	}
 }
 
 // printCheckDiff reports drift between config-defined VMs and the
@@ -2604,11 +2661,13 @@ func classifyRunPositional(posArgs []string, findTemplate func(string) (config.S
 // already running is left running (you joined it). -d never stops it.
 type runFlags struct {
 	name, group, tmpl, base, from, vpn, wgConf, initMode, memS, maxMemS, sshKey, sshUser, shared, workdir string
+	egress                                                                                                string
 	cpus                                                                                                  int
 	detach, wait, create, clone, autostart, rm, allowSensitive, console, timeFlag                         bool
 	fwdFlags                                                                                              forwardList
 	envFlags, envFiles                                                                                    envList
 	mountFlags                                                                                            mountList
+	allowFlags, denyFlags                                                                                 []string
 }
 
 func newRunCmd() *cobra.Command {
@@ -2666,6 +2725,9 @@ that was already running is left running (you joined it). -d never stops it.`,
 	cmd.Flags().VarP(&rf.envFlags, "env", "e", "environment variable KEY=VALUE (or bare KEY: value from host env) for the session (repeatable)")
 	cmd.Flags().Var(&rf.envFiles, "env-file", "env file with KEY=VALUE lines for the session (repeatable)")
 	cmd.Flags().Var(&rf.mountFlags, "mount", "extra workspace HOST[:TARGET][:ro] (repeatable)")
+	cmd.Flags().StringVar(&rf.egress, "egress", "", "host egress policy: open|balanced|deny (default open; broker lands in P1)")
+	cmd.Flags().StringArrayVar(&rf.allowFlags, "allow", nil, "egress allow rule host[:port] or CIDR[:port] (repeatable)")
+	cmd.Flags().StringArrayVar(&rf.denyFlags, "deny", nil, "egress deny rule host[:port] or CIDR[:port] (repeatable, wins over --allow)")
 	return cmd
 }
 
@@ -2906,6 +2968,15 @@ func runRun(args []string, rf *runFlags, flagSet map[string]bool) error {
 		if rf.allowSensitive {
 			spec.AllowSensitive = boolPtr(true)
 		}
+		if flagSet["egress"] {
+			spec.Egress = strPtr(rf.egress)
+		}
+		if len(rf.allowFlags) > 0 {
+			spec.EgressAllow = rf.allowFlags
+		}
+		if len(rf.denyFlags) > 0 {
+			spec.EgressDeny = rf.denyFlags
+		}
 		// Validate the merged spec before persisting anything: an
 		// invalid spec must not lock the name (a later `run` would see
 		// `exists` and ignore the flags).
@@ -3023,6 +3094,9 @@ func runRun(args []string, rf *runFlags, flagSet map[string]bool) error {
 	sessionEnv = withTemplateEnv(v, sessionEnv)
 	if envErr != nil {
 		return envErr
+	}
+	if serr := checkEgressSecretLiterals(v, sessionEnv); serr != nil {
+		return serr
 	}
 	exitCode, aerr := runSession(e, vmName, sessionOpts{
 		workspace: guestWorkspace(v), workdir: rf.workdir, command: command,
@@ -3689,6 +3763,24 @@ func withTemplateEnv(v *config.VM, sessionEnv []string) []string {
 	return sessionEnv
 }
 
+// checkEgressSecretLiterals rejects any egress_secrets key present in
+// the final session env: with no broker yet (P0), a real secret value
+// must never reach the guest via -e, --env-file, or template env.
+// P2 replaces this with placeholder injection.
+func checkEgressSecretLiterals(v *config.VM, sessionEnv []string) error {
+	if v == nil || len(v.EgressSecrets) == 0 {
+		return nil
+	}
+	for _, kv := range sessionEnv {
+		if k, _, _ := strings.Cut(kv, "="); k != "" {
+			if _, ok := v.EgressSecrets[k]; ok {
+				return fmt.Errorf("egress_secrets %s must not be supplied as a literal env value (-e/--env-file/template env); broker injection lands in P2", k)
+			}
+		}
+	}
+	return nil
+}
+
 // envList collects repeatable -e/--env KEY=VALUE flags.
 type envList []string
 
@@ -3899,6 +3991,9 @@ func runAttach(name string, workdir string, envFlags, envFiles envList, shellFla
 		if envErr != nil {
 			return envErr
 		}
+		if serr := checkEgressSecretLiterals(v, sessionEnv); serr != nil {
+			return serr
+		}
 		_, aerr := runSession(e, name, sessionOpts{
 			workspace: guestWorkspace(v), workdir: workdir, command: command,
 			tty: term.IsTerminal(int(os.Stdin.Fd())), env: sessionEnv,
@@ -3985,6 +4080,9 @@ func runExec(name string, cmdArgs []string, tty bool, workdir string, envFlags, 
 		sessionEnv = withTemplateEnv(v, sessionEnv)
 		if envErr != nil {
 			return envErr
+		}
+		if serr := checkEgressSecretLiterals(v, sessionEnv); serr != nil {
+			return serr
 		}
 		code, serr := runSession(e, name, sessionOpts{
 			workspace: guestWorkspace(v), workdir: workdir,

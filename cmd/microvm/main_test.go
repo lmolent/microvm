@@ -196,6 +196,21 @@ func TestMergeSessionEnvCLIFilesAllowBareKey(t *testing.T) {
 	}
 }
 
+func TestCheckEgressSecretLiterals(t *testing.T) {
+	v := &config.VM{EgressSecrets: map[string]config.EgressSecret{
+		"OPENAI_API_KEY": {Hosts: []string{"api.openai.com"}},
+	}}
+	if err := checkEgressSecretLiterals(v, []string{"OPENAI_API_KEY=sk-real", "OTHER=1"}); err == nil {
+		t.Fatal("literal egress secret in session env: expected error")
+	}
+	if err := checkEgressSecretLiterals(v, []string{"OTHER=1"}); err != nil {
+		t.Fatalf("unrelated env rejected: %v", err)
+	}
+	if err := checkEgressSecretLiterals(&config.VM{}, []string{"OPENAI_API_KEY=sk-real"}); err != nil {
+		t.Fatalf("no egress_secrets: should not reject: %v", err)
+	}
+}
+
 func TestParseKeyringUsername(t *testing.T) {
 	cases := []struct {
 		in   string
