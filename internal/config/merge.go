@@ -526,6 +526,7 @@ func (l *Loaded) Merge(name string) (*VM, error) {
 	vm.EgressAllow = spec.EgressAllow
 	vm.EgressDeny = spec.EgressDeny
 	vm.EgressUDPAllow = spec.EgressUDPAllow
+	vm.HostServices = spec.HostServices
 	vm.EgressSecrets = spec.EgressSecrets
 	if spec.EgressUDP != nil {
 		vm.EgressUDP = *spec.EgressUDP
@@ -727,6 +728,9 @@ func mergeSpec(dst *Spec, src Spec) {
 	}
 	if len(src.EgressUDPAllow) > 0 {
 		dst.EgressUDPAllow = append(dst.EgressUDPAllow, src.EgressUDPAllow...)
+	}
+	if len(src.HostServices) > 0 {
+		dst.HostServices = append(dst.HostServices, src.HostServices...)
 	}
 	if len(src.EgressSecrets) > 0 {
 		if dst.EgressSecrets == nil {

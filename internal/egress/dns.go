@@ -1,6 +1,7 @@
 package egress
 
 import (
+	"net"
 	"strings"
 
 	"github.com/miekg/dns"
@@ -29,6 +30,24 @@ func (h *DNSHandler) Answer(r *dns.Msg) *dns.Msg {
 		host := strings.TrimSuffix(strings.ToLower(q.Name), ".")
 		switch q.Qtype {
 		case dns.TypeA:
+			// host_services names resolve to the broker's host-service
+			// address; learn mode answers Fake-IP for everything.
+			if _, ok := h.Policy.HostServicePort(host, 443); ok {
+				m.Answer = append(m.Answer, &dns.A{
+					Hdr: dns.RR_Header{Name: q.Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
+					A:   net.ParseIP("10.0.2.100").To4(),
+				})
+				break
+			}
+			if h.Policy.Learn() {
+				if ip, err := h.FakeIP.Allocate(host); err == nil {
+					m.Answer = append(m.Answer, &dns.A{
+						Hdr: dns.RR_Header{Name: q.Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
+						A:   ip,
+					})
+				}
+				break
+			}
 			if !h.Policy.Allowed(host, 443) {
 				m.Rcode = dns.RcodeRefused
 				if h.Audit != nil {

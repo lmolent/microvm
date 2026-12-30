@@ -94,6 +94,7 @@ type Spec struct {
 	EgressDeny     []string                `yaml:"egress_deny"`      // append-merge; always wins over allow
 	EgressUDP      *bool                   `yaml:"egress_udp"`       // permit UDP only to egress_udp_allow entries
 	EgressUDPAllow []string                `yaml:"egress_udp_allow"` // host:port entries; requires egress_udp: true
+	HostServices   []string                `yaml:"host_services"`    // host:port services reachable as 10.0.2.100:<port> (explicit opt-in)
 	EgressSecrets  map[string]EgressSecret `yaml:"egress_secrets"`   // declarative secret->host bindings (values stay host-side)
 	GuestSudo      *bool                   `yaml:"guest_sudo"`       // default true; false drops /etc/sudoers.d/90-microvm at boot
 	Ephemeral      *bool                   `yaml:"ephemeral"`        // true = run on a snapshot of the base image; disk changes are discarded on stop
@@ -704,6 +705,7 @@ type VM struct {
 	EgressDeny     []string
 	EgressUDP      bool
 	EgressUDPAllow []string
+	HostServices   []string
 	EgressSecrets  map[string]EgressSecret
 	GuestSudo      bool   // default true
 	Source         string // human provenance of the merged fields

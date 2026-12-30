@@ -201,9 +201,15 @@ func egressModeOf(s *Spec) string {
 func validateEgress(name string, s *Spec) error {
 	mode := egressModeOf(s)
 	switch mode {
-	case "open", "balanced", "deny":
+	case "open", "balanced", "deny", "learn":
 	default:
-		return fmt.Errorf("VM %q: egress must be open|balanced|deny", name)
+		return fmt.Errorf("VM %q: egress must be open|balanced|deny|learn", name)
+	}
+	for _, raw := range s.HostServices {
+		r, err := parseEgressRule(raw)
+		if err != nil || !r.hasPort {
+			return fmt.Errorf("VM %q: host_services %q must be host:port", name, raw)
+		}
 	}
 	if len(s.EgressAllow) > 0 || len(s.EgressDeny) > 0 {
 		for _, raw := range append(append([]string{}, s.EgressAllow...), s.EgressDeny...) {
@@ -253,7 +259,8 @@ func validateEgress(name string, s *Spec) error {
 				return fmt.Errorf("VM %q: egress_secrets %s: on_mismatch must be block|passthrough", name, key)
 			}
 			for _, host := range sec.Hosts {
-				if egressRuleMatches(s.EgressDeny, host, 443) || !egressRuleMatches(allow, host, 443) {
+				// learn mode allows everything for observation.
+				if mode != "learn" && (egressRuleMatches(s.EgressDeny, host, 443) || !egressRuleMatches(allow, host, 443)) {
 					return fmt.Errorf("VM %q: egress_secrets %s: host %s is not allowed by the effective egress policy", name, key, host)
 				}
 			}

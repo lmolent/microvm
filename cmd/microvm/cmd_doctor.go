@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 
 	"github.com/spf13/cobra"
 
@@ -22,6 +23,17 @@ func newDoctorCmd() *cobra.Command {
 	}
 }
 
+// parseQEMUVersion extracts "X.Y" from `qemu-system-x86_64 --version`.
+func parseQEMUVersion(out string) (major, minor int, ok bool) {
+	for _, f := range strings.Fields(out) {
+		var maj, min int
+		if n, err := fmt.Sscanf(f, "%d.%d", &maj, &min); err == nil && n == 2 {
+			return maj, min, true
+		}
+	}
+	return 0, 0, false
+}
+
 func runDoctor() error {
 	okAll := true
 	check := func(name, hint string, ok bool) {
@@ -37,6 +49,15 @@ func runDoctor() error {
 	for _, b := range []string{"qemu-system-x86_64", "qemu-img", "ssh", "scp"} {
 		_, err := exec.LookPath(b)
 		check(b, "install QEMU/OpenSSH", err == nil)
+	}
+	if out, err := exec.Command("qemu-system-x86_64", "--version").Output(); err == nil {
+		// -netdev stream (egress broker) requires QEMU >= 7.2.
+		if major, minor, ok := parseQEMUVersion(string(out)); ok && (major > 7 || major == 7 && minor >= 2) {
+			fmt.Printf("  %-16s ok %s\n", "qemu version", fmt.Sprintf("%d.%d", major, minor))
+		} else {
+			fmt.Printf("  %-16s needs >= 7.2 for egress broker (got %s)\n", "qemu version", strings.Fields(string(out))[2])
+			okAll = false
+		}
 	}
 	if p, err := exec.LookPath("virtiofsd"); err == nil {
 		fmt.Printf("  %-16s ok %s\n", "virtiofsd", p)

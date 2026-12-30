@@ -87,13 +87,27 @@ func rulesMatch(rules []Rule, host string, port int) bool {
 
 // Policy is the resolved, broker-ready egress policy for one VM.
 type Policy struct {
-	VM       string
-	Mode     string // open | balanced | deny
-	Allow    []Rule
-	Deny     []Rule
-	UDP      bool
-	UDPAllow []Rule
-	Forwards []Forward
+	VM           string
+	Mode         string // open | balanced | deny | learn
+	Allow        []Rule
+	Deny         []Rule
+	UDP          bool
+	UDPAllow     []Rule
+	HostServices []Rule
+	Forwards     []Forward
+}
+
+func (p *Policy) Learn() bool { return p.Mode == "learn" }
+
+// HostServicePort returns the host port for a guest destination
+// (host name or 10.0.2.100) when a host_services entry matches.
+func (p *Policy) HostServicePort(host string, port int) (int, bool) {
+	for _, r := range p.HostServices {
+		if r.Matches(host, port) {
+			return port, true
+		}
+	}
+	return 0, false
 }
 
 // Forward is a host->guest TCP ingress mapping (hostfwd replacement).
@@ -130,13 +144,17 @@ func FromVM(vm *config.VM) (Policy, error) {
 	if err != nil {
 		return Policy{}, err
 	}
+	hostServices, err := parseRules(vm.HostServices)
+	if err != nil {
+		return Policy{}, err
+	}
 	forwards := make([]Forward, 0, len(vm.Forwards))
 	for _, f := range vm.Forwards {
 		forwards = append(forwards, Forward{Host: f.Host, Guest: f.Guest, Proto: f.Proto})
 	}
 	return Policy{
 		VM: vm.Name, Mode: vm.Egress, Allow: allow, Deny: deny,
-		UDP: vm.EgressUDP, UDPAllow: udpAllow, Forwards: forwards,
+		UDP: vm.EgressUDP, UDPAllow: udpAllow, HostServices: hostServices, Forwards: forwards,
 	}, nil
 }
 

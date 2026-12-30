@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -48,6 +49,55 @@ func newEgressLogCmd() *cobra.Command {
 	cmd.Flags().BoolVarP(&follow, "follow", "f", false, "keep following new entries")
 	cmd.Flags().StringVarP(&outFmt, "output", "o", "text", "output format: text|json")
 	return cmd
+}
+
+func newEgressSuggestCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:     "suggest <vm>",
+		Short:   "Suggest egress_allow additions from the broker audit log (denied hosts)",
+		Example: `  microvm egress suggest balvm`,
+		Args:    cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			entries, err := readEgressLog(egressLogPath(args[0]))
+			if err != nil {
+				return err
+			}
+			for _, s := range suggestAllow(entries) {
+				fmt.Println(s)
+			}
+			return nil
+		},
+	}
+}
+
+// suggestAllow groups denied DNS/TCP hosts by frequency and renders
+// them as egress_allow lines (host only; :443 is the default).
+func suggestAllow(entries []egressLogEntry) []string {
+	counts := map[string]int{}
+	for _, e := range entries {
+		if (e.Action == "deny" || e.Action == "secret_leak_blocked") && e.Host != "" && e.Host != "10.0.2.2" {
+			counts[e.Host]++
+		}
+	}
+	type kv struct {
+		host string
+		n    int
+	}
+	var list []kv
+	for h, n := range counts {
+		list = append(list, kv{h, n})
+	}
+	sort.Slice(list, func(i, j int) bool {
+		if list[i].n != list[j].n {
+			return list[i].n > list[j].n
+		}
+		return list[i].host < list[j].host
+	})
+	var out []string
+	for _, e := range list {
+		out = append(out, fmt.Sprintf("  - %s  # denied %dx", e.host, e.n))
+	}
+	return out
 }
 
 func newEgressStatusCmd() *cobra.Command {

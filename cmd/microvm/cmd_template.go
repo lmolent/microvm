@@ -630,7 +630,7 @@ func newEgressCmd() *cobra.Command {
 		Use:   "egress",
 		Short: "Host-side egress policy (model + validation in P0; broker lands in P1)",
 	}
-	cmd.AddCommand(newEgressCheckCmd(), newEgressLogCmd(), newEgressStatusCmd())
+	cmd.AddCommand(newEgressCheckCmd(), newEgressLogCmd(), newEgressStatusCmd(), newEgressSuggestCmd())
 	return cmd
 }
 

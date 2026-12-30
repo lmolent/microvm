@@ -421,7 +421,7 @@ func TestParseClientHelloSNI(t *testing.T) {
 	_ = binary.Write(&ext, binary.BigEndian, uint16(len(name)))
 	ext.Write(name)
 	list := ext.Bytes()
-	list[0] = byte(len(list) - 2 >> 8)
+	list[0] = byte(len(list) - 2>>8)
 	list[1] = byte(len(list) - 2)
 	var exts bytes.Buffer
 	binary.Write(&exts, binary.BigEndian, uint16(0))
@@ -438,8 +438,8 @@ func TestParseClientHelloSNI(t *testing.T) {
 	_ = binary.Write(&hb, binary.BigEndian, uint16(exts.Len()))
 	hb.Write(exts.Bytes())
 	hello := hb.Bytes()
-	hello[1] = byte(len(hello) - 4 >> 16)
-	hello[2] = byte(len(hello) - 4 >> 8)
+	hello[1] = byte(len(hello) - 4>>16)
+	hello[2] = byte(len(hello) - 4>>8)
 	hello[3] = byte(len(hello) - 4)
 	sni, hasECH, ok := parseClientHelloSNI(hello)
 	if !ok || sni != "api.example.com" || hasECH {

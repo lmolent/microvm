@@ -9,13 +9,14 @@ import (
 // PolicyFile is the JSON-serializable policy handed from Engine.Start to
 // the broker child process. It never contains secret values.
 type PolicyFile struct {
-	VM       string    `json:"vm"`
-	Mode     string    `json:"mode"`
-	Allow    []string  `json:"allow"`
-	Deny     []string  `json:"deny"`
-	UDP      bool      `json:"udp"`
-	UDPAllow []string  `json:"udp_allow"`
-	Forwards []Forward `json:"forwards"`
+	VM           string    `json:"vm"`
+	Mode         string    `json:"mode"`
+	Allow        []string  `json:"allow"`
+	Deny         []string  `json:"deny"`
+	UDP          bool      `json:"udp"`
+	UDPAllow     []string  `json:"udp_allow"`
+	HostServices []string  `json:"host_services"`
+	Forwards     []Forward `json:"forwards"`
 }
 
 // WritePolicyFile writes <dir>/policy.json (0600) for the broker.
@@ -32,6 +33,9 @@ func WritePolicyFile(dir string, p Policy) error {
 	}
 	for _, r := range p.UDPAllow {
 		pf.UDPAllow = append(pf.UDPAllow, r.Raw)
+	}
+	for _, r := range p.HostServices {
+		pf.HostServices = append(pf.HostServices, r.Raw)
 	}
 	data, err := json.MarshalIndent(pf, "", "  ")
 	if err != nil {
@@ -62,8 +66,12 @@ func LoadPolicyFile(dir string) (Policy, error) {
 	if err != nil {
 		return Policy{}, err
 	}
+	hostServices, err := parseRules(pf.HostServices)
+	if err != nil {
+		return Policy{}, err
+	}
 	return Policy{
 		VM: pf.VM, Mode: pf.Mode, Allow: allow, Deny: deny,
-		UDP: pf.UDP, UDPAllow: udpAllow, Forwards: pf.Forwards,
+		UDP: pf.UDP, UDPAllow: udpAllow, HostServices: hostServices, Forwards: pf.Forwards,
 	}, nil
 }

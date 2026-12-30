@@ -51,6 +51,7 @@ type guestConn struct {
 	host        string
 	destIP      net.IP // guest-side destination (Fake-IP or real IP)
 	ingress     bool
+	hostService bool
 	hostConn    net.Conn
 	upstream    net.Conn
 	mitmIn      chan []byte
@@ -438,13 +439,16 @@ func (b *Broker) onSYN(key connKey, p ipv4Packet, seg tcpSegment) {
 	if !isFake {
 		host = p.Dst.String()
 	}
-	if !b.policy.Allowed(host, int(seg.DstPort)) {
+	// host_services: 10.0.2.100:<port> dials the host loopback service
+	// (explicit opt-in, so the fail-closed IP check does not apply).
+	_, isHostService := b.policy.HostServicePort(host, int(seg.DstPort))
+	if !isHostService && !b.policy.Learn() && !b.policy.Allowed(host, int(seg.DstPort)) {
 		b.sendTCP(p.Dst, p.Src, seg.DstPort, seg.SrcPort, 0, seg.Seq+1, tcpFlagRST|tcpFlagACK, nil)
 		b.audit.Log("deny", "tcp", host, int(seg.DstPort), "", "destination not in egress policy")
 		return
 	}
 	c := &guestConn{
-		key: key, host: host, destIP: p.Dst,
+		key: key, host: host, destIP: p.Dst, hostService: isHostService,
 		isn: uint32(time.Now().UnixNano()&0xffffffff) | 1,
 	}
 	c.guestNext.Store(seg.Seq + 1)
@@ -497,7 +501,11 @@ func (b *Broker) onData(key connKey, c *guestConn, p ipv4Packet, seg tcpSegment)
 			return
 		}
 		// verified: dial upstream and flush pending bytes.
-		up, err := b.dialUpstream(c.host, int(c.key.destPort))
+		dialHost := c.host
+		if c.hostService {
+			dialHost = "127.0.0.1"
+		}
+		up, err := b.dialUpstreamChecked(dialHost, int(c.key.destPort), !c.hostService)
 		if err != nil {
 			b.audit.Log("deny", "tcp", c.host, int(c.key.destPort), "", err.Error())
 			b.sendTCP(p.Dst, p.Src, seg.DstPort, seg.SrcPort, c.serverSeq.Load(), c.guestNext.Load(), tcpFlagRST|tcpFlagACK, nil)
@@ -710,6 +718,10 @@ func (b *Broker) closeConn(key connKey, c *guestConn) {
 // tunnel to that proxy (corporate egress, P3); the destination IP
 // check then applies to the proxy address.
 func (b *Broker) dialUpstream(host string, port int) (net.Conn, error) {
+	return b.dialUpstreamChecked(host, port, true)
+}
+
+func (b *Broker) dialUpstreamChecked(host string, port int, checkIP bool) (net.Conn, error) {
 	d := &net.Dialer{
 		Timeout: 15 * time.Second,
 		ControlContext: func(_ context.Context, _, address string, _ syscall.RawConn) error {
@@ -721,7 +733,10 @@ func (b *Broker) dialUpstream(host string, port int) (net.Conn, error) {
 			if ip == nil {
 				return fmt.Errorf("upstream dial resolved to non-IP %s", address)
 			}
-			return b.checkIP(ip)
+			if checkIP {
+				return b.checkIP(ip)
+			}
+			return nil
 		},
 	}
 	target := net.JoinHostPort(host, strconv.Itoa(port))
