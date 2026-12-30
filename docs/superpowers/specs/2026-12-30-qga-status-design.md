@@ -61,9 +61,16 @@ poskytujú len hint o aktivite, nie dôkaz funkčnosti.
   (`validate.go:93`, `gateway.go:28-51`); holé `vpn: openconnect`
   je tools-only.
 - Očakávané mená: tailscale → `tailscale0` (fixne, klient),
-  wg → `wg0` (engine vždy stage-uje `wg0.conf`,
-  `engine_start.go:405`), openconnect → `Gateway.Iface` alebo `-i`
-  v `gatewayConnectScript` (`engine_start.go:1114`).
+  wg → `wg0` **len keď `VpnConf != ""`** (vtedy engine stage-uje
+  `wg0.conf`, `engine_start.go:393,405`); bez `vpn_conf` bringuje
+  `microvm-net-start.sh` akékoľvek `wg*.conf` zo `$WS` a interface
+  sa volá podľa basename confu. Openconnect → `Gateway.Iface`
+  alebo `-i` v `gatewayConnectScript` (`engine_start.go:1114`).
+- `stopVM` vždy volá `cleanup()` (`engine.go:283-291`), ktorý
+  maže `state.json`; adhoc VM sa na stop odstráni kompletne
+  (`engine.go:182-192`). `LoadState == nil` teda znamená
+  „zastavená“ aj „nikdy neštartovaná“ — `stopped` sa musí
+  riešiť cez definíciu (ako `ls`), nie cez `state.json`.
 - `provision.sh` inštaluje balíčky podľa PM a pri systemd povolí
   unitky (`provision.sh:327-332`); `init-busybox.sh` štartuje
   služby na pozadí pred `MICROVM_READY`. Obaja sú súčasťou
@@ -121,6 +128,12 @@ poskytujú len hint o aktivite, nie dôkaz funkčnosti.
   `State.QGAPath`, po boote `chmod 0600`.
 - `vm.State.QGAPath string json:"qga_path,omitempty"`; `cleanup()`
   ho odstraňuje (ako `QMPPath`).
+- **Snapshot konfigu pri boote** (nie live `Merge` pri `status`):
+  `State.VPN []string`, `State.WgConf bool`, `State.OpenConnectIface string`
+  sa zapíšu z merged VM v `launchAndWaitQMP`. Bežiaca VM sa
+  hodnotí podľa toho, čo dostala pri štarte — editovanie konfigu
+  počas behu nesmie zmeniť očakávané rozhrania. Staré
+  `state.json` bez týchto polí → fallback na live `Merge`.
 
 ### Guest: balíček a štart
 
@@ -135,37 +148,60 @@ poskytujú len hint o aktivite, nie dôkaz funkčnosti.
 
 ### Status derivácia (`internal/vm/status.go`, nový)
 
-- Vstup: `*config.VM` (merged), interfaces/routes z QGA, `State`.
-- `expectedIface(vm, kind) (name, source)`:
+- Vstup: očakávania z boot snapshotu v `State` (inak live
+  `*config.VM` z `Merge`), interfaces/routes z QGA.
+- `expectedIface(kind) (name, source, candidates)`:
   - `tailscale` → `tailscale0`, `configured`.
-  - `wg` → `wg0`, `configured`.
-  - `openconnect` → `Gateway.Iface` ak nastavené (`configured`);
-    inak prvé `tun*` s IP (`fallback`); inak akékoľvek rozhranie
-    s IP mimo `{lo, eth0, tailscale0, wg0}` (`fallback`, viaceré →
-    všetky kandidáti, stav z najprv nájdeného s IP).
+  - `wg` s `WgConf` → `wg0`, `configured`; bez `WgConf` → všetky
+    `wg*` s IP, zoradené podľa mena (`fallback`).
+  - `openconnect` → `OpenConnectIface` ak nastavené (`configured`);
+    inak všetky `tun*` s IP (`fallback`); inak akékoľvek rozhranie
+    s IP mimo dynamicky vypočítaného množstva už nájdených
+    VPN rozhraní a `{lo, eth0}` (`fallback`).
+  - Kandidáti sa vždy triedia podľa mena (QGA poradie nie je
+    deterministické); stav a aktivita sa počítajú z prvého
+    kandidáta s IP, JSON nesie aj celý zoznam `candidates`.
   - `ocserv` (server) — nedefinuje sa VPN stav, len interfaces.
-- Stav: `down` = rozhranie chýba alebo nemá IP; `up` = rozhranie
-  + IP. `route: bool` = ak je route príkaz dostupný, existuje cesta
-  s `iface == rozhranie` (akákoľvek, nie len default).
+- Stav: `down` = žiadny kandidát / rozhranie chýba alebo nemá IP;
+  `up` = rozhranie + IP. `route: bool` = ak je route príkaz
+  dostupný, existuje cesta s `iface == rozhranie` (akákoľvek,
+  nie len default).
+- Kanonická IP rozhrania: prvá IPv4 z `ip-addresses`, inak prvá
+  adresa (zobrazená IP aj kľúč baseline; flapping poradia
+  adries nesmie resetovať delta).
 - Aktivita z baseline `<stateDir>/qga-baseline.json` (0600,
-  tmp+rename): `{started_at, iface, ip, rx_bytes, tx_bytes, at}`.
-  Delta len keď `Δt ≥ 5 s`, rovnaké `started_at`, rovnaká IP a
-  počítadlá nerástli smerom nadol (ináč `unknown` + rebaseline).
-  `rx+tx > 0` → `active`, `0` → `idle`. Prvý run → `unknown`.
-  Každý úspešný status obnoví baseline.
+  tmp+rename) — **mapa per rozhranie**:
+  `{started_at, ifaces: {<name>: {ip, rx_bytes, tx_bytes, at}}}`.
+  Delta len keď `Δt ≥ 5 s`, rovnaké `started_at`, rovnaká
+  kanonická IP a počítadlá nerástli smerom nadol (ináč
+  `unknown` + rebaseline). `rx+tx > 0` → `active`, `0` → `idle`.
+  Prvý run / nové meno fallback rozhrania → `unknown`.
+  Každý úspešný status obnoví baseline všetkých viditeľných
+  rozhraní.
 - `StatusReport`: `name`, `running`, `hostname` (ak dostupné),
   `load` (len ak podporované), `interfaces []`, `vpn []`
-  v poradí `config.VPN`, `qga` (error text, ak agent nedosiahnuteľný
-  — status potom failuje, zastavená VM nie).
+  v poradí snapshotu/`config.VPN`. Zastavená VM: `running: false`,
+  prázdne `interfaces`, `vpn` z konfigu (len `kind`, `iface`
+  ak je známe, `state: down`, `activity: unknown`).
 
 ### CLI (`cmd/microvm/cmd_status.go`, nový; registrácia v `main.go`)
 
 - `microvm status <vm> [-o text|json|yaml]` (`addOutputFlags`,
   `outputFormat`, `printStructured` ako `ls`).
-- Validácia mena; `LoadState == nil` → chyba „no such VM“
-  (ako `Engine.Status`); `!Running()` → výstup `stopped`, exit 0,
-  bez QGA dialu; `QGAPath == ""` (machine `microvm` alebo starý
-  obraz) → jasná chyba, že VM nemá QGA zariadenie.
+- Validácia mena. Zastavená VM sa rieši cez definíciu, nie
+  `state.json` (ten `cleanup()` maže): známa je VM, ak platí
+  aspoň jedno — `vmDefined`/`Merge` uspeje, `LoadState != nil`,
+  alebo state dir obsahuje `disk.qcow2` (state-only, ako
+  `ls -a`). Známa, ale nebežiaca → výstup `stopped`, exit 0,
+  bez QGA dialu; `Merge` chyba → chyba (zlomená definícia sa
+  netvára na zastavenú). Neznáma → chyba „no such VM“.
+  `QGAPath == ""` (machine `microvm` alebo starý obraz) →
+  jasná chyba, že VM nemá QGA zariadenie. Dial timeout
+  (socket existuje, agent neodpovedá) → chyba s pokynom
+  rebuild obrazu (`make image`) — prebuilt artefakty dostanú
+  agenta až s ďalším artifacts release (`.github/workflows/artifacts.yml`
+  buduje tie isté skripty); custom `init:` bez busybox/systemd
+  hookov QGA neštartuje a je mimo rozsahu.
 - Textový výstup: riadok VM (hostname, load), potom interfaces,
   potom VPN riadky `kind  iface  ip  up/down  rx/tx  activity`.
 
@@ -180,10 +216,13 @@ poskytujú len hint o aktivite, nie dôkaz funkčnosti.
 - Testy: `BuildArgs` (q35 s `QGAPath` obsahuje chardev/virtserialport;
   `QGAPath == ""` nič nepridáva; mmio budget test nezmenený),
   QGA klient proti falošnému unix-socket serveru (JSON riadky,
-  sync echo, error response), derivácia tabuľkou (expected iface,
-  fallback poradie, down/up, route flag, aktivita: prvý run,
-  active, idle, reset počítadiel, zmena IP, zmena `started_at`,
-  `Δt < 5 s`). Živé KVM E2E len keď je dostupné (skript podobný
+  sync echo, error response), derivácia tabuľkou (expected iface
+  vrátane `wg` bez `vpn_conf`, fallback poradie a triedenie,
+  down/up, route flag, aktivita: prvý run, active, idle, reset
+  počítadiel, zmena IP, zmena `started_at`, `Δt < 5 s`, viacero
+  VPN naraz, kanonická IPv4), CLI: zastavená config VM → stopped
+  bez dialu, neznáma → chyba, staré `state.json` bez snapshotu
+  → live `Merge`. Živé KVM E2E len keď je dostupné (skript podobný
   `scripts/e2e.sh`, nie blokujúce pre unit testy).
 
 ## Bezpečnosť
