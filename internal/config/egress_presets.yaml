@@ -1,0 +1,64 @@
+# Balanced egress baseline (egress: balanced). Data, not Go hardcode:
+# a VM with egress: balanced may reach exactly these hosts (on port 443
+# unless a :port is given) plus its own egress_allow, minus egress_deny.
+# Keep the list tight: secret-bound hosts belong in egress_secrets, not
+# here. Pinned by TestBalancedPresetPinnedHosts.
+balanced:
+  allow:
+    # AI providers
+    - api.anthropic.com
+    - "*.anthropic.com"
+    - api.openai.com
+    - "*.openai.com"
+    - chatgpt.com
+    - openrouter.ai
+    - "*.openrouter.ai"
+    - generativelanguage.googleapis.com
+    - aiplatform.googleapis.com
+    - oauth2.googleapis.com
+    - "*.googleapis.com"
+    # Git hosts (443 HTTPS + 22 git-over-SSH)
+    - github.com
+    - github.com:22
+    - api.github.com
+    - "*.github.com"
+    - objects.githubusercontent.com
+    - release-assets.githubusercontent.com
+    - codeload.github.com
+    - raw.githubusercontent.com
+    - "*.githubusercontent.com"
+    - gitlab.com
+    - gitlab.com:22
+    - api.gitlab.com
+    - "*.gitlab.com"
+    # Package registries
+    - registry.npmjs.org
+    - "*.npmjs.org"
+    - pypi.org
+    - "*.pypi.org"
+    - files.pythonhosted.org
+    - proxy.golang.org
+    - sum.golang.org
+    - crates.io
+    - index.crates.io
+    - static.crates.io
+    - mise.jdx.dev
+    # Distro archives
+    - deb.debian.org
+    - ftp.debian.org
+    - security.debian.org
+    - "*.debian.org"
+    - archive.ubuntu.com
+    - security.ubuntu.com
+    - "*.ubuntu.com"
+    - dl-cdn.alpinelinux.org
+    - "*.alpinelinux.org"
+    # OCI registries
+    - registry-1.docker.io
+    - auth.docker.io
+    - docker.io
+    - ghcr.io
+    - "*.ghcr.io"
+    - quay.io
+    - "*.quay.io"
+    - registry.k8s.io

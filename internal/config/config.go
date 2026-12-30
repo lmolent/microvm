@@ -23,8 +23,8 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"microvm/internal/recipe"
 	"microvm/internal/paths"
+	"microvm/internal/recipe"
 )
 
 // Defaults applied when neither source sets a value.
@@ -83,21 +83,28 @@ type Spec struct {
 	TsAuthkey    *string           `yaml:"ts_authkey"` // tailscale: auth key for boot-time `tailscale up`
 	// Command is the default session command (from a template or the VM);
 	// empty means an interactive shell.
-	Command        *string     `yaml:"command"`
-	Init           *string     `yaml:"init"`
-	Apps           []AppSpec   `yaml:"apps"` // gui: launcher apps auto-tagged on the host
-	Kernel         *KernelSpec `yaml:"kernel"`
-	Machine        *string     `yaml:"machine"`
-	MemMode        *string     `yaml:"memory_mode"`     // balloon | virtio-mem
-	Disk           *Size       `yaml:"disk"`            // per-VM virtual disk ceiling (qcow2); default = base image size (20G)
-	EnvFiles       []string    `yaml:"env_file"`        // env files for sessions (defaults + VM; CLI --env-file/-e override)
-	Group          *string     `yaml:"group"`           // VM group: group-scoped secrets apply to all VMs in it (defaults + VM)
-	AllowSensitive *bool       `yaml:"allow_sensitive"` // permit a workspace overlapping host state/config/credential dirs
-	Ephemeral      *bool       `yaml:"ephemeral"`       // true = run on a snapshot of the base image; disk changes are discarded on stop
-	GUI            *bool       `yaml:"gui"`             // gui profile: virtio-gpu + sound + GUI kernel
-	WindowColor    *string     `yaml:"window_color"`    // gui: per-VM headerbar tint (palette name or #hex)
-	GroupApps      *bool       `yaml:"group_apps"`      // gui: group this VM's launchers in an app-grid folder (default true)
-	AudioCapture   *bool       `yaml:"audio_capture"`   // gui: microphone capture (hda-duplex); default false = playback only (hda-output, no host mic indicator)
+	Command        *string                 `yaml:"command"`
+	Init           *string                 `yaml:"init"`
+	Apps           []AppSpec               `yaml:"apps"` // gui: launcher apps auto-tagged on the host
+	Kernel         *KernelSpec             `yaml:"kernel"`
+	Machine        *string                 `yaml:"machine"`
+	MemMode        *string                 `yaml:"memory_mode"`      // balloon | virtio-mem
+	Disk           *Size                   `yaml:"disk"`             // per-VM virtual disk ceiling (qcow2); default = base image size (20G)
+	EnvFiles       []string                `yaml:"env_file"`         // env files for sessions (defaults + VM; CLI --env-file/-e override)
+	Group          *string                 `yaml:"group"`            // VM group: group-scoped secrets apply to all VMs in it (defaults + VM)
+	AllowSensitive *bool                   `yaml:"allow_sensitive"`  // permit a workspace overlapping host state/config/credential dirs
+	Egress         *string                 `yaml:"egress"`           // open | balanced | deny (default open)
+	EgressAllow    []string                `yaml:"egress_allow"`     // append-merge; bare host = port 443 only
+	EgressDeny     []string                `yaml:"egress_deny"`      // append-merge; always wins over allow
+	EgressUDP      *bool                   `yaml:"egress_udp"`       // permit UDP only to egress_udp_allow entries
+	EgressUDPAllow []string                `yaml:"egress_udp_allow"` // host:port entries; requires egress_udp: true
+	EgressSecrets  map[string]EgressSecret `yaml:"egress_secrets"`   // declarative secret->host bindings (values stay host-side)
+	GuestSudo      *bool                   `yaml:"guest_sudo"`       // default true; false drops /etc/sudoers.d/90-microvm at boot
+	Ephemeral      *bool                   `yaml:"ephemeral"`        // true = run on a snapshot of the base image; disk changes are discarded on stop
+	GUI            *bool                   `yaml:"gui"`              // gui profile: virtio-gpu + sound + GUI kernel
+	WindowColor    *string                 `yaml:"window_color"`     // gui: per-VM headerbar tint (palette name or #hex)
+	GroupApps      *bool                   `yaml:"group_apps"`       // gui: group this VM's launchers in an app-grid folder (default true)
+	AudioCapture   *bool                   `yaml:"audio_capture"`    // gui: microphone capture (hda-duplex); default false = playback only (hda-output, no host mic indicator)
 	// resolved template preset (not from YAML): set by Merge expansion.
 	recipe     *Spec
 	presetName string
@@ -663,7 +670,14 @@ type VM struct {
 	EnvFiles       []string  // env files for sessions (defaults + VM)
 	Group          string    // VM group name ("" = none); group-scoped secrets apply
 	AllowSensitive bool      // workspace may overlap host state/config/credential dirs
-	Source         string    // human provenance of the merged fields
+	Egress         string    // open | balanced | deny (default open)
+	EgressAllow    []string  // VM's own allow rules (preset folded in by EgressEffectiveAllow)
+	EgressDeny     []string
+	EgressUDP      bool
+	EgressUDPAllow []string
+	EgressSecrets  map[string]EgressSecret
+	GuestSudo      bool   // default true
+	Source         string // human provenance of the merged fields
 }
 
 // projectCandidates returns candidate project config files for dir.
@@ -1089,6 +1103,7 @@ func unknownKeys(data []byte) []string {
 	specKnown := specKeys()
 	sshKnown := map[string]bool{"user": true, "port": true, "keys": true}
 	kernKnown := map[string]bool{"version": true, "config": true, "url": true, "source": true}
+	egressSecretKnown := map[string]bool{"hosts": true, "prefix": true, "substitute": true, "on_mismatch": true}
 	fwdKnown := map[string]bool{"host": true, "guest": true, "proto": true}
 
 	check := func(n *yaml.Node, known map[string]bool, prefix string) {
@@ -1130,6 +1145,13 @@ func unknownKeys(data []byte) []string {
 		if k := value(body, "kernel"); k != nil {
 			check(k, kernKnown, prefix+"kernel.")
 		}
+		if es := value(body, "egress_secrets"); es != nil && es.Kind == yaml.MappingNode {
+			for i := 0; i+1 < len(es.Content); i += 2 {
+				if es.Content[i+1].Kind == yaml.MappingNode {
+					check(es.Content[i+1], egressSecretKnown, prefix+"egress_secrets."+es.Content[i].Value+".")
+				}
+			}
+		}
 		checkMounts(body, prefix)
 		if fw := value(body, "forwards"); fw != nil && fw.Kind == yaml.SequenceNode {
 			for _, item := range fw.Content {
@@ -1166,6 +1188,7 @@ func specKeys() map[string]bool {
 		"kernel": true, "machine": true, "memory_mode": true, "disk": true, "ephemeral": true,
 		"env_file": true, "group": true, "allow_sensitive": true,
 		"gui": true, "window_color": true, "apps": true, "group_apps": true, "audio_capture": true,
+		"egress": true, "egress_allow": true, "egress_deny": true, "egress_udp": true, "egress_udp_allow": true, "egress_secrets": true, "guest_sudo": true,
 	}
 }
 
@@ -1520,6 +1543,9 @@ func (l *Loaded) Merge(name string) (*VM, error) {
 		VPN:       strPtr(DefaultVPN),
 		Init:      strPtr(DefaultInit),
 		GroupApps: boolPtr(true),
+		Egress:    strPtr("open"),
+		EgressUDP: boolPtr(false),
+		GuestSudo: boolPtr(true),
 	}
 	// Determine the effective `from:` before expanding: highest-priority source wins.
 	var effectiveFrom string
@@ -1792,6 +1818,19 @@ func (l *Loaded) Merge(name string) (*VM, error) {
 	if spec.AudioCapture != nil {
 		vm.AudioCapture = *spec.AudioCapture
 	}
+	vm.Egress = egressModeOf(&spec)
+	vm.EgressAllow = spec.EgressAllow
+	vm.EgressDeny = spec.EgressDeny
+	vm.EgressUDPAllow = spec.EgressUDPAllow
+	vm.EgressSecrets = spec.EgressSecrets
+	if spec.EgressUDP != nil {
+		vm.EgressUDP = *spec.EgressUDP
+	}
+	if spec.GuestSudo != nil {
+		vm.GuestSudo = *spec.GuestSudo
+	} else {
+		vm.GuestSudo = true
+	}
 	vm.Apps = spec.Apps
 	for i := range vm.SSH.Keys {
 		p, err := ExpandPath(vm.SSH.Keys[i])
@@ -1969,6 +2008,32 @@ func mergeSpec(dst *Spec, src Spec) {
 	if src.AudioCapture != nil {
 		dst.AudioCapture = src.AudioCapture
 	}
+	if src.Egress != nil {
+		dst.Egress = src.Egress
+	}
+	if len(src.EgressAllow) > 0 {
+		dst.EgressAllow = append(dst.EgressAllow, src.EgressAllow...)
+	}
+	if len(src.EgressDeny) > 0 {
+		dst.EgressDeny = append(dst.EgressDeny, src.EgressDeny...)
+	}
+	if src.EgressUDP != nil {
+		dst.EgressUDP = src.EgressUDP
+	}
+	if len(src.EgressUDPAllow) > 0 {
+		dst.EgressUDPAllow = append(dst.EgressUDPAllow, src.EgressUDPAllow...)
+	}
+	if len(src.EgressSecrets) > 0 {
+		if dst.EgressSecrets == nil {
+			dst.EgressSecrets = map[string]EgressSecret{}
+		}
+		for k, v := range src.EgressSecrets {
+			dst.EgressSecrets[k] = v
+		}
+	}
+	if src.GuestSudo != nil {
+		dst.GuestSudo = src.GuestSudo
+	}
 }
 
 func validate(name string, s *Spec) error {
@@ -2050,7 +2115,7 @@ func validate(name string, s *Spec) error {
 			return fmt.Errorf("VM %q: source must be auto|local|download", name)
 		}
 	}
-	return nil
+	return validateEgress(name, s)
 }
 
 // ExpandPath resolves ~ and relative paths against the current working dir.
