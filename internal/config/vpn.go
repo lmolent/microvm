@@ -7,52 +7,152 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// VPNList is a `vpn:` value: a single name (`vpn: tailscale`) or a list
-// (`vpn: [tailscale, openconnect]`). "none" is the default / no-VPN
-// marker and is filtered out by Active().
-type VPNList []string
+// WGSpec configures the WireGuard recipe.
+type WGSpec struct {
+	VpnConf *string `yaml:"vpn_conf"` // host path to a wg*.conf, delivered read-only into the guest
+}
 
-func (v *VPNList) UnmarshalYAML(n *yaml.Node) error {
+// OCServSpec is a presence-only marker: the ocserv server is set up
+// externally (see scripts/e2e-gateway.sh), it takes no client config.
+type OCServSpec struct{}
+
+// VPNConfig is a `vpn:` value: a mapping keyed by VPN kind, each with
+// its own parameters. Scalar shorthands still work: `vpn: none` means
+// no VPN, `vpn: tailscale` means just that kind with an empty spec.
+type VPNConfig struct {
+	OpenConnect *GatewaySpec   `yaml:"openconnect"`
+	WG          *WGSpec        `yaml:"wg"`
+	Tailscale   *TailscaleSpec `yaml:"tailscale"`
+	OCServ      *OCServSpec    `yaml:"ocserv"`
+}
+
+// vpnKindOrder is the canonical stacking/boot order for recipes.
+var vpnKindOrder = []string{"openconnect", "wg", "tailscale", "ocserv"}
+
+func (v *VPNConfig) UnmarshalYAML(n *yaml.Node) error {
 	switch n.Kind {
 	case yaml.ScalarNode:
 		if n.Tag != "!!str" {
-			return fmt.Errorf("vpn: want a name or a list of names")
+			return fmt.Errorf("vpn: want a mapping or a kind name")
 		}
-		*v = VPNList{n.Value}
+		if n.Value == "none" {
+			*v = VPNConfig{}
+			return nil
+		}
+		cfg := VPNConfigForKind(n.Value)
+		if cfg == nil {
+			return fmt.Errorf("vpn: unknown kind %q (openconnect|wg|tailscale|ocserv)", n.Value)
+		}
+		*v = *cfg
 		return nil
-	case yaml.SequenceNode:
-		var list []string
-		if err := n.Decode(&list); err != nil {
+	case yaml.MappingNode:
+		var raw map[string]yaml.Node
+		if err := n.Decode(&raw); err != nil {
 			return err
 		}
-		*v = VPNList(list)
+		*v = VPNConfig{}
+		for key, node := range raw {
+			switch key {
+			case "openconnect":
+				var s GatewaySpec
+				if err := node.Decode(&s); err != nil {
+					return err
+				}
+				v.OpenConnect = &s
+			case "wg":
+				var s WGSpec
+				if err := node.Decode(&s); err != nil {
+					return err
+				}
+				v.WG = &s
+			case "tailscale":
+				var s TailscaleSpec
+				if err := node.Decode(&s); err != nil {
+					return err
+				}
+				v.Tailscale = &s
+			case "ocserv":
+				var s OCServSpec
+				if err := node.Decode(&s); err != nil {
+					return err
+				}
+				v.OCServ = &s
+			default:
+				return fmt.Errorf("vpn: unknown kind %q (openconnect|wg|tailscale|ocserv)", key)
+			}
+		}
 		return nil
 	default:
-		return fmt.Errorf("vpn: want a name or a list of names")
+		return fmt.Errorf("vpn: want a mapping or a kind name")
 	}
 }
 
-// Active returns the VPN kinds to actually bring up (drops "none"/"").
-func (v VPNList) Active() []string {
+// MarshalYAML emits a mapping of present kinds in canonical order
+// ("none" when empty), so spec.yaml round-trips.
+func (v VPNConfig) MarshalYAML() (any, error) {
+	if v.Empty() {
+		return "none", nil
+	}
+	out := map[string]any{}
+	if v.OpenConnect != nil {
+		out["openconnect"] = v.OpenConnect
+	}
+	if v.WG != nil {
+		out["wg"] = v.WG
+	}
+	if v.Tailscale != nil {
+		out["tailscale"] = v.Tailscale
+	}
+	if v.OCServ != nil {
+		out["ocserv"] = v.OCServ
+	}
+	return out, nil
+}
+
+// Kinds returns the present kinds in canonical stacking order.
+func (v VPNConfig) Kinds() []string {
 	var out []string
-	for _, name := range v {
-		if name != "" && name != "none" {
-			out = append(out, name)
+	for _, kind := range vpnKindOrder {
+		if v.Has(kind) {
+			out = append(out, kind)
 		}
 	}
 	return out
 }
 
-func (v VPNList) Has(name string) bool {
-	for _, n := range v.Active() {
-		if n == name {
-			return true
-		}
+func (v VPNConfig) Has(name string) bool {
+	switch name {
+	case "openconnect":
+		return v.OpenConnect != nil
+	case "wg":
+		return v.WG != nil
+	case "tailscale":
+		return v.Tailscale != nil
+	case "ocserv":
+		return v.OCServ != nil
 	}
 	return false
 }
 
-func (v VPNList) String() string { return strings.Join(v, ",") }
+func (v VPNConfig) Empty() bool { return len(v.Kinds()) == 0 }
+
+func (v VPNConfig) String() string { return strings.Join(v.Kinds(), ",") }
+
+// VPNConfigForKind returns a VPNConfig with only the named kind
+// present (empty spec), or nil for an unknown kind.
+func VPNConfigForKind(kind string) *VPNConfig {
+	switch kind {
+	case "openconnect":
+		return &VPNConfig{OpenConnect: &GatewaySpec{}}
+	case "wg":
+		return &VPNConfig{WG: &WGSpec{}}
+	case "tailscale":
+		return &VPNConfig{Tailscale: &TailscaleSpec{}}
+	case "ocserv":
+		return &VPNConfig{OCServ: &OCServSpec{}}
+	}
+	return nil
+}
 
 // TailscaleSpec configures the tailscale recipe (Headscale included).
 type TailscaleSpec struct {

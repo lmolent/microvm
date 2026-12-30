@@ -225,6 +225,13 @@ func (l *Loaded) applyRecipe(dst *Spec, src Spec, step *recipe.Spec, done, stack
 
 // Merge resolves one VM to its effective definition.
 
+func vpnKindsOrEmpty(v *VPNConfig) []string {
+	if v == nil {
+		return nil
+	}
+	return v.Kinds()
+}
+
 func (l *Loaded) Merge(name string) (*VM, error) {
 	// base defaults
 	spec := Spec{
@@ -233,7 +240,7 @@ func (l *Loaded) Merge(name string) (*VM, error) {
 		Mem:       sizePtr(DefaultMem),
 		MaxMem:    sizePtr(DefaultMaxMem),
 		SSH:       &SSHSpec{User: DefaultUser},
-		VPN:       &VPNList{DefaultVPN},
+		VPN:       VPNConfigForKind(DefaultVPN),
 		Init:      strPtr(DefaultInit),
 		GroupApps: boolPtr(true),
 		Egress:    strPtr("open"),
@@ -433,7 +440,7 @@ func (l *Loaded) Merge(name string) (*VM, error) {
 		MaxMem:     int64(*spec.MaxMem),
 		Forwards:   spec.Forwards,
 		SSH:        *spec.SSH,
-		VPN:        spec.VPN.Active(),
+		VPN:        vpnKindsOrEmpty(spec.VPN),
 		Init:       *spec.Init,
 		Kernel:     KernelSpec{},
 		Machine:    DefaultMachine,
@@ -473,8 +480,8 @@ func (l *Loaded) Merge(name string) (*VM, error) {
 	if spec.Autostart != nil {
 		vm.Autostart = *spec.Autostart
 	}
-	if spec.VpnConf != nil {
-		vm.VpnConf = *spec.VpnConf
+	if spec.VPN != nil && spec.VPN.WG != nil && spec.VPN.WG.VpnConf != nil {
+		vm.VpnConf = *spec.VPN.WG.VpnConf
 	}
 	if spec.TsAuthkey != nil {
 		vm.TsAuthkey = *spec.TsAuthkey
@@ -540,8 +547,10 @@ func (l *Loaded) Merge(name string) (*VM, error) {
 	if spec.IdleTimeout != nil {
 		vm.IdleTimeout = *spec.IdleTimeout
 	}
-	vm.Gateway = spec.Gateway
-	vm.Tailscale = spec.Tailscale
+	if spec.VPN != nil {
+		vm.Gateway = spec.VPN.OpenConnect
+		vm.Tailscale = spec.VPN.Tailscale
+	}
 	if spec.SlirpSubnet != nil {
 		vm.SlirpSubnet = *spec.SlirpSubnet
 	}
@@ -681,14 +690,8 @@ func mergeSpec(dst *Spec, src Spec) {
 	if src.VPN != nil {
 		dst.VPN = src.VPN
 	}
-	if src.Tailscale != nil {
-		dst.Tailscale = src.Tailscale
-	}
 	if src.SlirpSubnet != nil {
 		dst.SlirpSubnet = src.SlirpSubnet
-	}
-	if src.VpnConf != nil {
-		dst.VpnConf = src.VpnConf
 	}
 	if src.TsAuthkey != nil {
 		dst.TsAuthkey = src.TsAuthkey
@@ -766,9 +769,6 @@ func mergeSpec(dst *Spec, src Spec) {
 	}
 	if src.IdleTimeout != nil {
 		dst.IdleTimeout = src.IdleTimeout
-	}
-	if src.Gateway != nil {
-		dst.Gateway = src.Gateway
 	}
 	if len(src.CaCerts) > 0 {
 		dst.CaCerts = append(dst.CaCerts, src.CaCerts...)

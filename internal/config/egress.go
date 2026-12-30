@@ -266,7 +266,7 @@ func validateEgress(name string, s *Spec) error {
 			}
 		}
 	}
-	if s.VPN != nil && len(s.VPN.Active()) > 0 && mode != "open" {
+	if s.VPN != nil && len(s.VPN.Kinds()) > 0 && mode != "open" {
 		return fmt.Errorf("VM %q: egress: %s conflicts with vpn: %s (VPN and egress are mutually exclusive trust domains)", name, mode, s.VPN.String())
 	}
 	return nil

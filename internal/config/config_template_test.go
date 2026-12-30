@@ -2,6 +2,7 @@ package config
 
 import (
 	"os"
+	"slices"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -394,7 +395,7 @@ vms:
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !vm.VPN.Has("openconnect") {
+	if !slices.Contains(vm.VPN, "openconnect") {
 		t.Fatalf("VPN = %v, want openconnect", vm.VPN)
 	}
 	if len(vm.Forwards) != 1 || vm.Forwards[0].Host != 51820 {
@@ -592,8 +593,8 @@ vms:
 	if tmpl.AllowSensitive != nil || tmpl.ImageURL != "" || tmpl.Kernel == nil || tmpl.Kernel.URL != "" {
 		t.Errorf("template host-authority fields leaked: %+v", tmpl)
 	}
-	if tmpl.VpnConf != nil || tmpl.TsAuthkey != nil || tmpl.Autostart != nil || len(tmpl.Apps) != 0 {
-		t.Errorf("template host-facing fields leaked: vpn_conf=%v ts=%v autostart=%v apps=%v", tmpl.VpnConf, tmpl.TsAuthkey, tmpl.Autostart, tmpl.Apps)
+	if (tmpl.VPN != nil && (tmpl.VPN.WG != nil || tmpl.VPN.OpenConnect != nil)) || tmpl.TsAuthkey != nil || tmpl.Autostart != nil || len(tmpl.Apps) != 0 {
+		t.Errorf("template host-facing fields leaked: vpn=%+v ts=%v autostart=%v apps=%v", tmpl.VPN, tmpl.TsAuthkey, tmpl.Autostart, tmpl.Apps)
 	}
 	if len(tmpl.EnvFiles) != 0 {
 		t.Errorf("template env_file = %v, want all dropped (~/.env outside project)", tmpl.EnvFiles)
@@ -612,7 +613,7 @@ vms:
 		t.Errorf("defaults mounts = %+v, want only ./data kept", def.Mounts)
 	}
 	vm := loaded.Project.VMs["devbox"]
-	if vm.VpnConf != nil || vm.TsAuthkey != nil || vm.Autostart != nil || len(vm.Apps) != 0 {
+	if (vm.VPN != nil && (vm.VPN.WG != nil || vm.VPN.OpenConnect != nil)) || vm.TsAuthkey != nil || vm.Autostart != nil || len(vm.Apps) != 0 {
 		t.Errorf("vm host-facing fields leaked: %+v", vm)
 	}
 	if len(vm.EnvFiles) != 1 || vm.EnvFiles[0] != "./local.env" || len(vm.Mounts) != 1 {

@@ -75,10 +75,8 @@ type Spec struct {
 	Forwards     []Forward         `yaml:"forwards"`
 	SSH          *SSHSpec          `yaml:"ssh"`
 	SSHAgentKeys []string          `yaml:"ssh_agent_keys"` // pubkey files exposed via filtered SSH agent proxy
-	VPN          *VPNList          `yaml:"vpn"`            // none | wg | tailscale | openconnect, or a list of them
-	Tailscale    *TailscaleSpec    `yaml:"tailscale"`      // Headscale/tailscale options (login_server, routes, tags, ...)
-	VpnConf      *string           `yaml:"vpn_conf"`       // wg: host path to a wg*.conf, delivered read-only into the guest
-	TsAuthkey    *string           `yaml:"ts_authkey"`     // tailscale: auth key for boot-time `tailscale up`
+	VPN          *VPNConfig        `yaml:"vpn"`            // per-kind config: openconnect | wg | tailscale | ocserv
+	TsAuthkey    *string           `yaml:"ts_authkey"`     // tailscale: auth key for boot-time `tailscale up` (deprecated; use secret store)
 	// Command is the default session command (from a template or the VM);
 	// empty means an interactive shell.
 	Command        *string                 `yaml:"command"`
@@ -100,7 +98,6 @@ type Spec struct {
 	EgressSecrets  map[string]EgressSecret `yaml:"egress_secrets"`   // declarative secret->host bindings (values stay host-side)
 	GuestSudo      *bool                   `yaml:"guest_sudo"`       // default true; false drops /etc/sudoers.d/90-microvm at boot
 	IdleTimeout    *string                 `yaml:"idle_timeout"`     // e.g. "15m": power off after this long with no SSH session
-	Gateway        *GatewaySpec            `yaml:"gateway"`          // customer VPN gateway VM declaration
 	SlirpSubnet    *string                 `yaml:"slirp_subnet"`     // user-net /24 (e.g. 172.20.5.0/24); default = hash-derived 172.16/12
 	CaCerts        []string                `yaml:"ca_certs"`         // host PEM files trusted upstream + delivered to guest
 	OAuth          map[string]OAuthSpec    `yaml:"oauth"`            // host-side OAuth refresh bindings (refresh token stays host-side)
@@ -692,7 +689,7 @@ type VM struct {
 	Forwards       []Forward
 	SSH            SSHSpec
 	SSHAgentKeys   []string
-	VPN            VPNList // active VPN kinds (none filtered out)
+	VPN            []string // active VPN kinds in canonical order
 	Tailscale      *TailscaleSpec
 	VpnConf        string // wg: host path to the WireGuard config ("" = none)
 	TsAuthkey      string // tailscale: auth key for boot-time `tailscale up` ("" = none)

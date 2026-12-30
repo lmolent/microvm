@@ -90,8 +90,38 @@ func validate(name string, s *Spec) error {
 			return fmt.Errorf("VM %q: idle_timeout %q must be a positive duration (e.g. 15m)", name, *s.IdleTimeout)
 		}
 	}
-	if err := s.Gateway.Validate(name); err != nil {
-		return err
+	if s.VPN != nil && s.VPN.OpenConnect != nil && !s.VPN.OpenConnect.empty() {
+		if err := s.VPN.OpenConnect.Validate(name); err != nil {
+			return err
+		}
+	}
+	if s.VPN != nil && s.VPN.Tailscale != nil {
+		for _, adv := range s.VPN.Tailscale.AdvertiseRoutes {
+			_, advNet, err := net.ParseCIDR(adv)
+			if err != nil {
+				return fmt.Errorf("VM %q: tailscale.advertise_routes %q is not a CIDR", name, adv)
+			}
+			if s.VPN.OpenConnect == nil {
+				return fmt.Errorf("VM %q: tailscale.advertise_routes %s requires openconnect.routes (a subnet router must not announce prefixes the tunnel cannot reach)", name, adv)
+			}
+			contained := false
+			for _, route := range s.VPN.OpenConnect.Routes {
+				_, routeNet, err := net.ParseCIDR(route)
+				if err != nil {
+					return fmt.Errorf("VM %q: openconnect.routes %q is not a CIDR", name, route)
+				}
+				if routeNet.Contains(advNet.IP) {
+					ones, _ := advNet.Mask.Size()
+					routeOnes, _ := routeNet.Mask.Size()
+					if ones >= routeOnes {
+						contained = true
+					}
+				}
+			}
+			if !contained {
+				return fmt.Errorf("VM %q: tailscale.advertise_routes %s is not contained in openconnect.routes", name, adv)
+			}
+		}
 	}
 	if s.SlirpSubnet != nil {
 		_, ipnet, err := net.ParseCIDR(*s.SlirpSubnet)

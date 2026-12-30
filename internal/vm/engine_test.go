@@ -84,23 +84,23 @@ func TestSlirpCIDROverride(t *testing.T) {
 	}
 }
 
-func TestGatewayTailscaleSpecDerivesRoutes(t *testing.T) {
-	vm := &config.VM{
-		Gateway:   &config.GatewaySpec{Routes: []string{"10.0.0.0/8", "85.237.225.0/24"}},
-		Tailscale: &config.TailscaleSpec{LoginServer: "http://192.168.2.155:8080"},
+func TestGatewayTailscaleFlagsExplicit(t *testing.T) {
+	spec := &config.TailscaleSpec{
+		LoginServer:     "http://192.168.2.155:8080",
+		AdvertiseRoutes: []string{"203.0.113.0/24"},
 	}
-	got := gatewayTailscaleSpec(vm)
-	if len(got.AdvertiseRoutes) != 2 || got.AdvertiseRoutes[0] != "10.0.0.0/8" {
-		t.Fatalf("AdvertiseRoutes = %v, want gateway.routes", got.AdvertiseRoutes)
+	flags := spec.TailscaleFlags()
+	found := false
+	for _, f := range flags {
+		if f == "--advertise-routes=203.0.113.0/24" {
+			found = true
+		}
 	}
-	// Explicit advertise_routes wins.
-	vm.Tailscale.AdvertiseRoutes = []string{"192.168.0.0/24"}
-	if got := gatewayTailscaleSpec(vm); len(got.AdvertiseRoutes) != 1 {
-		t.Fatalf("explicit routes overwritten: %v", got.AdvertiseRoutes)
+	if !found {
+		t.Fatalf("flags %v missing explicit --advertise-routes", flags)
 	}
-	// No tailscale block: nil.
-	if gatewayTailscaleSpec(&config.VM{Gateway: &config.GatewaySpec{Routes: []string{"10.0.0.0/8"}}}) != nil {
-		t.Fatal("want nil without tailscale: block")
+	if got := (&config.TailscaleSpec{LoginServer: "x"}).TailscaleFlags(); len(got) != 1 {
+		t.Fatalf("spec without advertise_routes must not emit it: %v", got)
 	}
 }
 

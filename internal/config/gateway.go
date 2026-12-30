@@ -23,6 +23,17 @@ type GatewaySpec struct {
 	PasswordStdin    bool     `yaml:"password_stdin"` // read password from stdin (--passwd-on-stdin) instead of prompting
 }
 
+// empty reports whether the block carries no gateway configuration
+// (e.g. the `vpn: openconnect` scalar shorthand): no validation then.
+func (g *GatewaySpec) empty() bool {
+	return g == nil || (g.Protocol == "" && g.Iface == "" && g.Server == "" &&
+		g.User == "" && g.AuthGroup == "" && g.OS == "" && g.TokenMode == "" &&
+		g.Stokenrc == "" && g.CSDWrapper == "" && g.Auth == "" &&
+		len(g.ServerCerts) == 0 && len(g.ServerCertPins) == 0 &&
+		len(g.Routes) == 0 && g.ReconnectTimeout == 0 && g.ForceDPD == nil &&
+		!g.PasswordStdin)
+}
+
 // Validate checks the gateway block shape.
 func (g *GatewaySpec) Validate(name string) error {
 	if g == nil {

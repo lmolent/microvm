@@ -182,6 +182,9 @@ func loadFile(path string) (*File, error) {
 	if hasKey(data, "layers") {
 		return nil, fmt.Errorf("`layers:` is no longer supported — rename the block to `templates:`")
 	}
+	if err := checkRemovedVPNKeys(data); err != nil {
+		return nil, err
+	}
 	// Only schema version 1 exists; a future version must be rejected
 	// loudly instead of being silently misread. Absent (0) is the default.
 	if f.Version < 0 || f.Version > 1 {
@@ -224,6 +227,54 @@ func loadFile(path string) (*File, error) {
 	}
 	f.collectWarnings()
 	return f, nil
+}
+
+// checkRemovedVPNKeys rejects the pre-nesting top-level VPN blocks:
+// their parameters now live under the `vpn:` mapping, keyed by kind.
+func checkRemovedVPNKeys(data []byte) error {
+	var root yaml.Node
+	if err := yaml.Unmarshal(data, &root); err != nil || root.Kind != yaml.DocumentNode || len(root.Content) == 0 {
+		return nil
+	}
+	top := root.Content[0]
+	if top.Kind != yaml.MappingNode {
+		return nil
+	}
+	for i := 0; i+1 < len(top.Content); i += 2 {
+		key, val := top.Content[i].Value, top.Content[i+1]
+		if key != "defaults" && key != "templates" && key != "vms" {
+			continue
+		}
+		if val.Kind != yaml.MappingNode {
+			continue
+		}
+		// defaults is a single Spec; templates/vms map names to Specs.
+		checkSpec := func(specNode *yaml.Node, where string) error {
+			if specNode == nil || specNode.Kind != yaml.MappingNode {
+				return nil
+			}
+			for j := 0; j+1 < len(specNode.Content); j += 2 {
+				switch specNode.Content[j].Value {
+				case "gateway":
+					return fmt.Errorf("%s: `gateway:` was removed — use `vpn.openconnect:`", where)
+				case "tailscale":
+					return fmt.Errorf("%s: `tailscale:` was removed — use `vpn.tailscale:`", where)
+				case "vpn_conf":
+					return fmt.Errorf("%s: `vpn_conf:` was removed — use `vpn.wg.vpn_conf:`", where)
+				}
+			}
+			return nil
+		}
+		if key == "defaults" {
+			return checkSpec(val, "defaults")
+		}
+		for k := 0; k+1 < len(val.Content); k += 2 {
+			if err := checkSpec(val.Content[k+1], key+":"+val.Content[k].Value); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func hasKey(data []byte, key string) bool {
@@ -387,23 +438,13 @@ func specKeys() map[string]bool {
 		"kernel": true, "machine": true, "memory_mode": true, "disk": true, "ephemeral": true,
 		"env_file": true, "group": true, "allow_sensitive": true,
 		"gui": true, "window_color": true, "apps": true, "group_apps": true, "audio_capture": true,
-		"egress": true, "egress_allow": true, "egress_deny": true, "egress_udp": true, "egress_udp_allow": true, "egress_secrets": true, "guest_sudo": true, "host_services": true, "idle_timeout": true, "gateway": true, "slirp_subnet": true, "ca_certs": true, "oauth": true, "via": true, "egress_routes": true,
+		"egress": true, "egress_allow": true, "egress_deny": true, "egress_udp": true, "egress_udp_allow": true, "egress_secrets": true, "guest_sudo": true, "host_services": true, "idle_timeout": true, "slirp_subnet": true, "ca_certs": true, "oauth": true, "via": true, "egress_routes": true,
 	}
 }
 
 func (f *File) collectWarnings() {
 	for _, name := range f.sortedVMNames() {
 		vm := f.VMs[name]
-		if vm.VPN != nil {
-			for _, v := range *vm.VPN {
-				switch v {
-				case "none", "wg", "tailscale", "openconnect", "ocserv":
-				default:
-					f.Warnings = append(f.Warnings,
-						fmt.Sprintf("VM %q: unknown vpn %q (none|wg|tailscale|openconnect|ocserv)", name, v))
-				}
-			}
-		}
 		if vm.Init != nil {
 			i := *vm.Init
 			if i != "auto" && i != "busybox" && i != "systemd" && !strings.HasPrefix(i, "/") {
@@ -441,15 +482,6 @@ func (f *File) collectWarnings() {
 	if f.Defaults.TsAuthkey != nil {
 		f.Warnings = append(f.Warnings,
 			"deprecated: defaults.ts_authkey: — store it with `microvm secret set TS_AUTHKEY` (stdin → keyring) instead")
-	}
-	if f.Defaults.VPN != nil {
-		for _, v := range *f.Defaults.VPN {
-			switch v {
-			case "none", "wg", "tailscale", "openconnect", "ocserv":
-			default:
-				f.Warnings = append(f.Warnings, fmt.Sprintf("defaults: unknown vpn %q", v))
-			}
-		}
 	}
 }
 

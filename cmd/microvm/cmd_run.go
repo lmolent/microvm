@@ -106,7 +106,7 @@ that was already running is left running (you joined it). -d never stops it.`,
 	cmd.Flags().StringVar(&rf.tmpl, "use", "", "alias for --template (compose presets via use:)")
 	cmd.Flags().StringVar(&rf.base, "base", config.DefaultBase, "rootfs template (debian|ubuntu|alpine)")
 	cmd.Flags().StringVarP(&rf.from, "from", "f", "", "template to build on")
-	cmd.Flags().StringVarP(&rf.vpn, "vpn", "v", "none", "none|wg|tailscale|openconnect (built-in VPN recipe)")
+	cmd.Flags().StringVarP(&rf.vpn, "vpn", "v", "none", "none|wg|tailscale|openconnect|ocserv (built-in VPN recipe)")
 	cmd.Flags().StringVar(&rf.wgConf, "wg-conf", "", "wg: host path to a WireGuard .conf delivered read-only into the guest")
 	// NOTE: tailscale auth keys deliberately have no CLI flag (argv leaks
 	// into history/ps). Store one with `microvm secret set TS_AUTHKEY`
@@ -349,7 +349,11 @@ func runRun(posArgs, cmdArgs []string, rf *runFlags, flagSet map[string]bool) er
 			spec.MaxMem = m2s(int(maxMem))
 		}
 		if flagSet["vpn"] || flagSet["v"] {
-			spec.VPN = &config.VPNList{rf.vpn}
+			cfg := config.VPNConfigForKind(rf.vpn)
+			if cfg == nil {
+				return fmt.Errorf("--vpn %q: unknown kind (openconnect|wg|tailscale|ocserv|none)", rf.vpn)
+			}
+			spec.VPN = cfg
 		}
 		if flagSet["init"] {
 			spec.Init = strPtr(rf.initMode)
@@ -401,7 +405,10 @@ func runRun(posArgs, cmdArgs []string, rf *runFlags, flagSet map[string]bool) er
 			spec.SharedMode = strPtr("clone")
 		}
 		if rf.wgConf != "" {
-			spec.VpnConf = strPtr(rf.wgConf)
+			if spec.VPN == nil || spec.VPN.WG == nil {
+				return fmt.Errorf("--wg-conf requires --vpn wg")
+			}
+			spec.VPN.WG.VpnConf = strPtr(rf.wgConf)
 		}
 		if rf.rm {
 			spec.Ephemeral = boolPtr(true)

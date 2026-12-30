@@ -206,9 +206,6 @@ func templateView(t config.Spec) map[string]any {
 	if t.VPN != nil {
 		put("vpn", t.VPN.String())
 	}
-	if t.VpnConf != nil {
-		put("vpn_conf", *t.VpnConf)
-	}
 	if t.TsAuthkey != nil {
 		put("ts_authkey", *t.TsAuthkey)
 	}

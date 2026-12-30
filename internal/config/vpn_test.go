@@ -7,25 +7,196 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-func TestVPNListUnmarshal(t *testing.T) {
+func TestVPNConfigUnmarshal(t *testing.T) {
+	// Nested mapping: kinds in canonical order regardless of document order.
 	var spec Spec
-	if err := yaml.Unmarshal([]byte("vpn: tailscale\n"), &spec); err != nil {
+	if err := yaml.Unmarshal([]byte(`
+vpn:
+  tailscale:
+    login_server: http://192.168.2.155:8080
+    advertise_routes: [203.0.113.0/24]
+  openconnect:
+    server: vpn.test
+    routes: [203.0.113.0/24]
+`), &spec); err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(*spec.VPN, VPNList{"tailscale"}) {
-		t.Fatalf("scalar vpn = %v", *spec.VPN)
+	if got := spec.VPN.Kinds(); !reflect.DeepEqual(got, []string{"openconnect", "tailscale"}) {
+		t.Fatalf("Kinds() = %v, want canonical order", got)
 	}
-	if err := yaml.Unmarshal([]byte("vpn: [tailscale, openconnect]\n"), &spec); err != nil {
+	if spec.VPN.OpenConnect == nil || spec.VPN.OpenConnect.Server != "vpn.test" {
+		t.Fatalf("openconnect not decoded: %+v", spec.VPN.OpenConnect)
+	}
+	if spec.VPN.Tailscale == nil || spec.VPN.Tailscale.LoginServer != "http://192.168.2.155:8080" {
+		t.Fatalf("tailscale not decoded: %+v", spec.VPN.Tailscale)
+	}
+	if !spec.VPN.Has("tailscale") || spec.VPN.Has("wg") {
+		t.Fatal("Has() wrong")
+	}
+
+	// Scalar shorthands.
+	var none Spec
+	if err := yaml.Unmarshal([]byte("vpn: none\n"), &none); err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(*spec.VPN, VPNList{"tailscale", "openconnect"}) {
-		t.Fatalf("list vpn = %v", *spec.VPN)
+	if !none.VPN.Empty() || len(none.VPN.Kinds()) != 0 {
+		t.Fatalf("vpn: none = %+v, want empty", none.VPN)
 	}
-	if got := spec.VPN.Active(); !reflect.DeepEqual(got, []string{"tailscale", "openconnect"}) {
-		t.Fatalf("Active() = %v", got)
+	var single Spec
+	if err := yaml.Unmarshal([]byte("vpn: tailscale\n"), &single); err != nil {
+		t.Fatal(err)
 	}
-	if err := yaml.Unmarshal([]byte("vpn: 42\n"), &spec); err == nil {
+	if !reflect.DeepEqual(single.VPN.Kinds(), []string{"tailscale"}) || single.VPN.Tailscale == nil {
+		t.Fatalf("scalar vpn = %+v", single.VPN)
+	}
+
+	// wg and ocserv presence.
+	var wg Spec
+	if err := yaml.Unmarshal([]byte("vpn:\n  wg:\n    vpn_conf: ~/wg.conf\n  ocserv: {}\n"), &wg); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(wg.VPN.Kinds(), []string{"wg", "ocserv"}) {
+		t.Fatalf("wg/ocserv kinds = %v", wg.VPN.Kinds())
+	}
+	if wg.VPN.WG == nil || wg.VPN.WG.VpnConf == nil || *wg.VPN.WG.VpnConf != "~/wg.conf" {
+		t.Fatalf("wg.vpn_conf not decoded: %+v", wg.VPN.WG)
+	}
+
+	// Empty mapping means no VPN.
+	var empty Spec
+	if err := yaml.Unmarshal([]byte("vpn: {}\n"), &empty); err != nil {
+		t.Fatal(err)
+	}
+	if !empty.VPN.Empty() {
+		t.Fatalf("empty mapping = %+v, want empty", empty.VPN)
+	}
+
+	// Unknown kind and bad scalar error.
+	var bad Spec
+	if err := yaml.Unmarshal([]byte("vpn:\n  fortinet: {}\n"), &bad); err == nil {
+		t.Fatal("unknown kind accepted")
+	}
+	if err := yaml.Unmarshal([]byte("vpn: 42\n"), &bad); err == nil {
 		t.Fatal("numeric vpn accepted")
+	}
+}
+
+func TestVPNConfigMarshalRoundTrip(t *testing.T) {
+	var spec Spec
+	if err := yaml.Unmarshal([]byte(`
+vpn:
+  openconnect:
+    server: vpn.test
+    routes: [203.0.113.0/24]
+  tailscale:
+    login_server: http://192.168.2.155:8080
+`), &spec); err != nil {
+		t.Fatal(err)
+	}
+	out, err := yaml.Marshal(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var back Spec
+	if err := yaml.Unmarshal(out, &back); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(back.VPN.Kinds(), spec.VPN.Kinds()) {
+		t.Fatalf("round-trip kinds = %v, want %v", back.VPN.Kinds(), spec.VPN.Kinds())
+	}
+	if back.VPN.OpenConnect == nil || back.VPN.OpenConnect.Server != "vpn.test" {
+		t.Fatalf("round-trip openconnect lost: %+v", back.VPN.OpenConnect)
+	}
+}
+
+func TestMergeNestedVPN(t *testing.T) {
+	p := writeConfig(t, "config.yaml", `
+vms:
+  gw:
+    use: []
+    vpn:
+      openconnect:
+        protocol: anyconnect
+        iface: osk0
+        server: vpn.test
+        routes: [203.0.113.0/24]
+      tailscale:
+        login_server: http://192.168.2.155:8080
+        advertise_routes: [203.0.113.0/24]
+`)
+	vm, err := loadLoaded(t, p).Merge("gw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(vm.VPN, []string{"openconnect", "tailscale"}) {
+		t.Fatalf("VM.VPN = %v", vm.VPN)
+	}
+	if vm.Gateway == nil || vm.Gateway.Server != "vpn.test" {
+		t.Fatalf("VM.Gateway = %+v", vm.Gateway)
+	}
+	if vm.Tailscale == nil || vm.Tailscale.LoginServer != "http://192.168.2.155:8080" {
+		t.Fatalf("VM.Tailscale = %+v", vm.Tailscale)
+	}
+}
+
+func TestValidateAdvertiseSubset(t *testing.T) {
+	// Advertised prefix outside openconnect.routes must fail.
+	p := writeConfig(t, "config.yaml", `
+vms:
+  gw:
+    use: []
+    vpn:
+      openconnect:
+        protocol: anyconnect
+        iface: osk0
+        server: vpn.test
+        routes: [203.0.113.0/24]
+      tailscale:
+        advertise_routes: [10.0.0.0/8]
+`)
+	if _, err := loadLoaded(t, p).Merge("gw"); err == nil {
+		t.Fatal("advertise outside openconnect.routes accepted")
+	}
+	// Advertised with no openconnect block must fail.
+	p = writeConfig(t, "config.yaml", `
+vms:
+  gw:
+    vpn:
+      tailscale:
+        advertise_routes: [203.0.113.0/24]
+`)
+	if _, err := loadLoaded(t, p).Merge("gw"); err == nil {
+		t.Fatal("advertise without openconnect accepted")
+	}
+	// Subset (including equal) passes.
+	p = writeConfig(t, "config.yaml", `
+vms:
+  gw:
+    use: []
+    vpn:
+      openconnect:
+        protocol: anyconnect
+        iface: osk0
+        server: vpn.test
+        routes: [203.0.113.0/24]
+      tailscale:
+        advertise_routes: [203.0.113.0/25]
+`)
+	if _, err := loadLoaded(t, p).Merge("gw"); err != nil {
+		t.Fatalf("valid advertise subset rejected: %v", err)
+	}
+}
+
+func TestOldVPNKeysRejected(t *testing.T) {
+	for _, content := range []string{
+		"vms:\n  x:\n    gateway:\n      server: vpn.test\n",
+		"vms:\n  x:\n    tailscale:\n      login_server: http://x\n",
+		"vms:\n  x:\n    vpn_conf: ~/wg.conf\n",
+	} {
+		p := writeConfig(t, "config.yaml", content)
+		if _, err := loadFile(p); err == nil {
+			t.Errorf("old key accepted: %q", content)
+		}
 	}
 }
 

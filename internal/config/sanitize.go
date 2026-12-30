@@ -24,9 +24,15 @@ func sanitizeProjectFile(f *File) {
 			spec.Kernel.URL = ""
 			warn(name, "kernel.url")
 		}
-		if spec.VpnConf != nil {
-			spec.VpnConf = nil
-			warn(name, "vpn_conf")
+		if spec.VPN != nil {
+			if spec.VPN.WG != nil {
+				spec.VPN.WG = nil
+				warn(name, "vpn.wg")
+			}
+			if spec.VPN.OpenConnect != nil {
+				spec.VPN.OpenConnect = nil
+				warn(name, "vpn.openconnect")
+			}
 		}
 		if spec.TsAuthkey != nil {
 			spec.TsAuthkey = nil
@@ -39,10 +45,6 @@ func sanitizeProjectFile(f *File) {
 		if len(spec.CaCerts) > 0 {
 			spec.CaCerts = nil
 			warn(name, "ca_certs")
-		}
-		if spec.Gateway != nil {
-			spec.Gateway = nil
-			warn(name, "gateway")
 		}
 		if len(spec.SSHAgentKeys) > 0 {
 			spec.SSHAgentKeys = nil

@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -389,7 +390,7 @@ func (e *Engine) stageMounts(w *startWork) (err error) {
 	// Tailscale auth key, staged into the state dir and mounted at
 	// /run/microvm-vpn in the guest for boot-time connect (see init). Keys
 	// never touch the image or recipe artifacts.
-	if vm.VPN.Has("wg") && vm.VpnConf != "" {
+	if slices.Contains(vm.VPN, "wg") && vm.VpnConf != "" {
 		if fi, err := os.Stat(vm.VpnConf); err != nil || fi.IsDir() {
 			return fmt.Errorf("VM %q: vpn_conf %s is not a file", name, vm.VpnConf)
 		}
@@ -405,7 +406,7 @@ func (e *Engine) stageMounts(w *startWork) (err error) {
 			return err
 		}
 		shares = append(shares, qemu.Share{HostPath: vpnDir, Tag: "hostvpn"})
-	} else if vm.VPN.Has("tailscale") && (vm.TsAuthkey != "" || vm.Tailscale != nil) {
+	} else if slices.Contains(vm.VPN, "tailscale") && (vm.TsAuthkey != "" || vm.Tailscale != nil) {
 		vpnDir := filepath.Join(stateDir, "vpn")
 		if err := os.MkdirAll(vpnDir, 0o700); err != nil {
 			return err
@@ -415,7 +416,7 @@ func (e *Engine) stageMounts(w *startWork) (err error) {
 				return err
 			}
 		}
-		if ts := gatewayTailscaleSpec(vm); ts != nil {
+		if ts := vm.Tailscale; ts != nil {
 			if flags := ts.TailscaleFlags(); len(flags) > 0 {
 				if err := os.WriteFile(filepath.Join(vpnDir, "ts-flags"), []byte(strings.Join(flags, "\n")+"\n"), 0o600); err != nil {
 					return err
@@ -456,7 +457,7 @@ func (e *Engine) stageMounts(w *startWork) (err error) {
 		}
 	}
 	if vm.Gateway != nil {
-		if vm.VPN.Has("tailscale") {
+		if slices.Contains(vm.VPN, "tailscale") {
 			// Subnet router: forward tailnet traffic into the
 			// gateway tunnel (tailscaled installs the routes and
 			// firewall rules; only forwarding itself is needed).
@@ -1078,18 +1079,6 @@ func vmSlirpCIDR(name, override string) string {
 		return override
 	}
 	return slirpCIDR(name)
-}
-
-// gatewayTailscaleSpec returns the effective tailscale spec for a
-// gateway VM: gateway.routes become advertised subnet routes unless
-// the tailscale: block sets advertise_routes explicitly.
-func gatewayTailscaleSpec(vm *config.VM) *config.TailscaleSpec {
-	if vm.Tailscale == nil || len(vm.Tailscale.AdvertiseRoutes) > 0 || vm.Gateway == nil {
-		return vm.Tailscale
-	}
-	cp := *vm.Tailscale
-	cp.AdvertiseRoutes = append([]string(nil), vm.Gateway.Routes...)
-	return &cp
 }
 
 // gatewayConnectScript builds the interactive openconnect launcher for
