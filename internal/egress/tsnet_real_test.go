@@ -42,6 +42,13 @@ func TestTsnetDialAgainstLocalHeadscale(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer gwSrv.Close()
+	gwStatus, err := gwSrv.Up(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gwStatus.Self.TailscaleIPs) == 0 {
+		t.Fatal("gateway node has no Tailscale IP")
+	}
 	proxyLn, err := gwSrv.Listen("tcp", ":1080")
 	if err != nil {
 		t.Fatal(err)
@@ -63,7 +70,7 @@ func TestTsnetDialAgainstLocalHeadscale(t *testing.T) {
 
 	dc := &TsnetClient{
 		dial: client.Dial,
-		gw:   "gw-test:1080",
+		gw:   gwStatus.Self.TailscaleIPs[0].String() + ":1080",
 	}
 	// Echo server reachable only via the gateway's SOCKS5 proxy: the
 	// proxy dials it directly, so bind it on loopback.
