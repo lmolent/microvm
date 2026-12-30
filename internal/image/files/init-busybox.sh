@@ -390,6 +390,14 @@ else
   echo "[init] WARNING: /usr/sbin/sshd not found"
 fi
 
+# --- QEMU guest agent (host `microvm status`: guest IP/hostname/load via
+# QGA over virtio-serial). -r retries until the port appears, so the start
+# never blocks boot; MICROVM_READY must NOT wait on it. ---
+if command -v qemu-ga >/dev/null 2>&1; then
+  qemu-ga -r -m virtio-serial -p /dev/virtio-ports/org.qemu.guest_agent.0 >/dev/console 2>&1 &
+  echo "[init] qemu-ga started"
+fi
+
 # --- VPN autostart (synchronous: MICROVM_READY waits for the tailscale
 # backend to report Running, see microvm-net-start.sh) ---
 if [ -x /usr/local/sbin/microvm-net-start ]; then

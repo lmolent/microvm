@@ -86,6 +86,27 @@ func TestInitBusyboxHostnameFromCmdline(t *testing.T) {
 	}
 }
 
+func TestInitBusyboxStartsQemuGa(t *testing.T) {
+	script := readInitBusybox(t)
+	for _, want := range []string{
+		`qemu-ga`,
+		`-m virtio-serial`,
+		`/dev/virtio-ports/org.qemu.guest_agent.0`,
+		`command -v qemu-ga`,
+	} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("init-busybox.sh missing %q (qemu-ga start block)", want)
+		}
+	}
+	// The start must run before the MICROVM_READY echo, but must never
+	// gate it: the agent start is backgrounded and best-effort.
+	gaIdx := strings.Index(script, `qemu-ga -r`)
+	readyIdx := strings.Index(script, `echo "MICROVM_READY`)
+	if gaIdx < 0 || readyIdx < 0 || gaIdx > readyIdx {
+		t.Fatalf("qemu-ga start (idx %d) must precede the MICROVM_READY echo (idx %d)", gaIdx, readyIdx)
+	}
+}
+
 func TestInitBusyboxChownGuardedToGuestHome(t *testing.T) {
 	script := readInitBusybox(t)
 	// Extra-mount and staged-file parent chains may only be chown'd

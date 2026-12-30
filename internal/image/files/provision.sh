@@ -74,12 +74,16 @@ log "microvm-pkg helper installed"
 # curl + wget + python3: AI agents (opencode/agy) use them for web/API calls
 # from the bash tool, and they are the first thing anyone reaches for when
 # diagnosing guest network issues.
+# qemu-guest-agent ships the stock QEMU guest agent (`qemu-ga`): the host
+# `microvm status` command talks to it over the virtio-serial chardev at
+# /dev/virtio-ports/org.qemu.guest_agent.0. systemd guests get its unit
+# enabled below; busybox guests start it from init.
 case "$PM" in
-  apt) install_pkgs openssh-server busybox-static ca-certificates iproute2 sudo curl wget python3 bash ;;
-  apk) install_pkgs openssh ca-certificates iproute2 sudo curl wget python3 bash
+  apt) install_pkgs openssh-server busybox-static ca-certificates iproute2 sudo curl wget python3 bash qemu-guest-agent ;;
+  apk) install_pkgs openssh ca-certificates iproute2 sudo curl wget python3 bash qemu-guest-agent
        # busybox is preinstalled on alpine; ensure binary path we rely on
        [ -x /bin/busybox ] || fail "busybox missing at /bin/busybox" ;;
-  dnf) install_pkgs openssh-server busybox ca-certificates iproute sudo curl wget python3 bash ;;
+  dnf) install_pkgs openssh-server busybox ca-certificates iproute sudo curl wget python3 bash qemu-guest-agent ;;
 esac
 
 # acpid is only needed for busybox-init guests: systemd distros (which have
@@ -329,6 +333,7 @@ if [ -e /sbin/init ] && { [ -x /usr/lib/systemd/systemd ] || [ -x /lib/systemd/s
   if command -v systemctl >/dev/null 2>&1; then
     systemctl enable ssh 2>/dev/null || systemctl enable sshd 2>/dev/null || true
     systemctl enable serial-getty@ttyS0 2>/dev/null || true
+    systemctl enable qemu-guest-agent 2>/dev/null || true
   fi
 else
   INIT=busybox
