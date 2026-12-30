@@ -427,10 +427,59 @@ func (e *Engine) stageMounts(w *startWork) (err error) {
 		manifest = append(manifest, fmt.Sprintf("%s|%s|%04o", staged, expandGuestPath(guestPath, vm.SSH.User), mode.Perm()))
 		return nil
 	}
+	// stageSeed stages a file init installs only when the guest
+	// target does not exist yet (first-boot seed; guest edits survive).
+	stageSeed := func(guestPath string, data []byte, mode os.FileMode) error {
+		staged := fmt.Sprintf("file%d", len(manifest))
+		if err := stageFile(filesDir, staged, data, mode); err != nil {
+			return err
+		}
+		manifest = append(manifest, fmt.Sprintf("%s|%s|%04o|seed", staged, expandGuestPath(guestPath, vm.SSH.User), mode.Perm()))
+		return nil
+	}
 	type dirMount struct{ host, to, mode string }
 	var dirMounts []dirMount
 	for _, m := range vm.Mounts {
 		switch {
+		case m.Patch != "":
+			if m.PatchValue == nil {
+				return fmt.Errorf("VM %q: patch mount %q without json:", name, m.Patch)
+			}
+			patchBytes, err := json.Marshal(m.PatchValue)
+			if err != nil {
+				return fmt.Errorf("VM %q: patch mount %q: %w", name, m.Patch, err)
+			}
+			var base []byte
+			if staged := stagedFileFor(manifest, expandGuestPath(m.Patch, vm.SSH.User)); staged != "" {
+				base, err = os.ReadFile(filepath.Join(filesDir, staged))
+				if err != nil {
+					return fmt.Errorf("VM %q: patch mount %q: read staged base: %w", name, m.Patch, err)
+				}
+			} else if m.Host != "" {
+				hostPath := expandHostPath(m.Host, home)
+				if !filepath.IsAbs(hostPath) {
+					if p, xerr := config.ExpandPath(hostPath); xerr == nil {
+						hostPath = p
+					}
+				}
+				base, err = os.ReadFile(hostPath)
+				if err != nil {
+					return fmt.Errorf("VM %q: patch mount %q: read host base %s: %w", name, m.Patch, m.Host, err)
+				}
+			} else {
+				return fmt.Errorf("VM %q: patch mount %q has no staged target or host source", name, m.Patch)
+			}
+			merged, err := mergeJSONPatch(base, patchBytes)
+			if err != nil {
+				return fmt.Errorf("VM %q: patch mount %q: %w", name, m.Patch, err)
+			}
+			perm := os.FileMode(0o644)
+			if m.Mode == "ro" {
+				perm = 0o444
+			}
+			if err := stage(m.Patch, merged, perm); err != nil {
+				return err
+			}
 		case m.Inline != "":
 			if m.To == "" {
 				return fmt.Errorf("VM %q: inline mount without to:", name)
@@ -567,7 +616,11 @@ func (e *Engine) stageMounts(w *startWork) (err error) {
 				} else {
 					perm = fi.Mode().Perm() | 0o200
 				}
-				if err := stage(guestTarget, data, perm); err != nil {
+				if mode == "seed" {
+					if err := stageSeed(guestTarget, data, perm); err != nil {
+						return err
+					}
+				} else if err := stage(guestTarget, data, perm); err != nil {
 					return err
 				}
 			}
@@ -879,6 +932,18 @@ func (e *Engine) launchAndWaitQMP(w *startWork, appendCmd string, opt StartOptio
 	// state.json now records the port/CID; release the alloc reservations.
 	w.releaseAllocClaims()
 	return st, nil
+}
+
+// stagedFileFor returns the staged filename whose manifest entry
+// targets guestPath, or "" when nothing was staged there yet.
+func stagedFileFor(manifest []string, guestPath string) string {
+	for i := len(manifest) - 1; i >= 0; i-- {
+		parts := strings.Split(manifest[i], "|")
+		if len(parts) >= 2 && parts[1] == guestPath {
+			return parts[0]
+		}
+	}
+	return ""
 }
 
 // startEgressBroker writes the policy, pre-binds <stateDir>/egress/net.sock

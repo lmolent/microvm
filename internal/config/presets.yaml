@@ -43,8 +43,9 @@ templates:
     mise: [opencode]
     command: opencode
     mounts:
-      - ~/.config/opencode:ro?
-      - ~/.local/share/opencode/auth.json:copy?
+      - ~/.config/opencode/skills:ro?
+      - ~/.config/opencode/opencode.json:copy?
+      - ~/.local/share/opencode/auth.json:seed?
 
   agy:
     egress: balanced

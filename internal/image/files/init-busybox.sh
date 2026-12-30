@@ -258,8 +258,13 @@ busybox mount -t 9p -o trans=virtio,version=9p2000.L,ro hostvpn /run/microvm-vpn
 # effect on restart and guests can freely write to their copy.
 mkdir -p /run/microvm-files
 if busybox mount -t 9p -o trans=virtio,version=9p2000.L,ro hostfiles /run/microvm-files 2>/dev/null && [ -f /run/microvm-files/manifest ]; then
-  while IFS='|' read -r _src _dst _mode; do
+  while IFS='|' read -r _src _dst _mode _seed; do
     [ -n "$_dst" ] || continue
+    # mode: seed — install only on first boot; keep guest edits.
+    if [ "${_seed:-}" = "seed" ] && [ -e "$_dst" ]; then
+      echo "[init] seed $_dst exists; keeping"
+      continue
+    fi
     mkdir -p "$(dirname "$_dst")" 2>/dev/null
     # Always remove first: a previous 0444 copy cannot be overwritten by cp.
     rm -f "$_dst" 2>/dev/null || true

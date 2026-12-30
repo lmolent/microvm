@@ -55,6 +55,10 @@ func sanitizeProjectFile(f *File) {
 			kept := spec.Mounts[:0]
 			for _, m := range spec.Mounts {
 				switch {
+				case m.Patch != "":
+					// Project patches could rewrite staged guest
+					// config; only global config may patch.
+					warn(name, "patch mount "+m.Patch)
 				case m.Keyring != "":
 					warn(name, "keyring mount "+m.Keyring)
 				case m.Host != "" && !projectPathWithin(projectDir, m.Host):
