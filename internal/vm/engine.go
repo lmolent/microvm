@@ -75,6 +75,31 @@ func sensitiveOverlap(workspace string) string {
 	return ""
 }
 
+// sensitiveMountOverlap reports the first host mount (directory or
+// single file) whose host path overlaps a sensitive host directory,
+// or "" when none does. Inline and keyring mounts have no host path
+// and are skipped. This is the mounts: counterpart of the shared-dir
+// guard in Start: a project config may not smuggle ~/.ssh or the
+// secrets store into the guest as a mount either.
+func sensitiveMountOverlap(mounts []config.Mount) string {
+	home, _ := os.UserHomeDir()
+	for _, m := range mounts {
+		if m.Host == "" {
+			continue
+		}
+		hostPath := expandHostPath(m.Host, home)
+		if !filepath.IsAbs(hostPath) {
+			if p, err := config.ExpandPath(hostPath); err == nil {
+				hostPath = p
+			}
+		}
+		if bad := sensitiveOverlap(hostPath); bad != "" {
+			return fmt.Sprintf("mount %s overlaps host %s", m.Host, bad)
+		}
+	}
+	return ""
+}
+
 // State is the persisted runtime state of a running (or last run) VM.
 type State struct {
 	Name      string    `json:"name"`
@@ -172,6 +197,15 @@ func (e *Engine) Start(name string, opt StartOptions) (st *State, err error) {
 	if vm.Shared != "" && !vm.AllowSensitive {
 		if bad := sensitiveOverlap(vm.Shared); bad != "" {
 			return nil, fmt.Errorf("VM %q: workspace %s overlaps host %s — choose a narrower project directory, or set allow_sensitive: true", name, vm.Shared, bad)
+		}
+	}
+	// The same guard applies to mounts: (directory and single-file
+	// host mounts alike). Project configs already drop mounts outside
+	// the project dir at load time; this catches global/adhoc specs
+	// and any mount that resolves into a sensitive dir via symlink.
+	if !vm.AllowSensitive {
+		if bad := sensitiveMountOverlap(vm.Mounts); bad != "" {
+			return nil, fmt.Errorf("VM %q: %s — remove the mount, or set allow_sensitive: true", name, bad)
 		}
 	}
 	// The shared dir must already exist: silently creating it here hid

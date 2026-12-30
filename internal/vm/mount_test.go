@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"microvm/internal/config"
 )
 
 // Regression: `microvm run .` failed on machines where
@@ -209,6 +211,37 @@ func TestSensitiveOverlapSymlinkToSSH(t *testing.T) {
 	}
 	if got := sensitiveOverlap(plain); got != "" {
 		t.Fatalf("sensitiveOverlap(plain dir) = %q, want \"\"", got)
+	}
+}
+
+func TestSensitiveMountOverlap(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("XDG_STATE_HOME", filepath.Join(home, ".local", "state"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, ".cache"))
+	if err := os.MkdirAll(filepath.Join(home, ".ssh"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Directory and single-file host mounts into sensitive dirs are flagged.
+	for _, m := range []config.Mount{
+		{Host: "~/.ssh"},
+		{Host: filepath.Join(home, ".config", "microvm", "secrets", "token")},
+	} {
+		if got := sensitiveMountOverlap([]config.Mount{m}); got == "" {
+			t.Errorf("sensitiveMountOverlap(%q) = \"\", want overlap", m.Host)
+		}
+	}
+	// Inline and keyring mounts have no host path and are not flagged here
+	// (keyring mounts from project configs are stripped at load time).
+	for _, m := range []config.Mount{
+		{Inline: "hello", To: "/etc/test.conf"},
+		{Keyring: "gemini/antigravity-unified", To: "~/.gemini/token"},
+		{Host: filepath.Join(home, "proj", "data")},
+	} {
+		if got := sensitiveMountOverlap([]config.Mount{m}); got != "" {
+			t.Errorf("sensitiveMountOverlap(%+v) = %q, want \"\"", m, got)
+		}
 	}
 }
 
