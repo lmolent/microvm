@@ -104,7 +104,7 @@ func Generate(l *config.Loaded) (string, error) {
 			}
 		}
 	}
-	if err := os.WriteFile(out, []byte(b.String()), 0o644); err != nil {
+	if err := os.WriteFile(out, []byte(b.String()), 0o600); err != nil {
 		return "", err
 	}
 	return out, nil
@@ -139,7 +139,7 @@ func Install(l *config.Loaded) error {
 	if err := backupFile(sshPath); err != nil {
 		return err
 	}
-	if err := os.WriteFile(sshPath, []byte(content), 0o644); err != nil {
+	if err := os.WriteFile(sshPath, []byte(content), 0o600); err != nil {
 		return err
 	}
 	fmt.Printf("added Include block to %s\n", sshPath)
@@ -157,7 +157,7 @@ func backupFile(path string) error {
 		}
 		return err
 	}
-	return os.WriteFile(path+".bak", data, 0o644)
+	return os.WriteFile(path+".bak", data, 0o600)
 }
 
 // Uninstall removes the Include block from ~/.ssh/config and deletes the
@@ -188,7 +188,7 @@ func Uninstall() error {
 	if err := backupFile(sshPath); err != nil {
 		return err
 	}
-	if err := os.WriteFile(sshPath, []byte(newContent), 0o644); err != nil {
+	if err := os.WriteFile(sshPath, []byte(newContent), 0o600); err != nil {
 		return err
 	}
 	fmt.Printf("removed Include block from %s\n", sshPath)
