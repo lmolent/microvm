@@ -56,7 +56,7 @@ tested end to end without real credentials.
 
 ```
 host: headscale (127.0.0.1:8080, embedded DERP, region 999)
-  ocserv VM (vpn: [ocserv])        --hostfwd 8443->443
+  ocserv VM (vpn: [ocserv])        --hostfwd 8443->443 (tcp + udp)
     tun0: 203.0.113.1/24, python http.server on 203.0.113.1:80
   osk-gw (vpn: [openconnect, tailscale])
     gateway: anyconnect -> 172.<n>.0.2:8443, routes: [203.0.113.0/24]
@@ -78,9 +78,21 @@ a real network. The ocserv client pool is `10.99.0.0/24`.
 2. `GatewaySpec.PasswordStdin bool` (`yaml: password_stdin`):
    `gatewayConnectScript` adds `--passwd-on-stdin` when set. Default
    (interactive prompt) is unchanged.
-3. No new config for the server: `ocserv` is set up by the test script
+3. Duplicate forward check (`engine_start.go`, `usedPorts`) keys on
+   `proto`+host, not host alone — the ocserv VM needs tcp+udp on
+   8443. DTLS is mandatory: the test asserts the DTLS handshake
+   line, not just "tunnel up" (openconnect falls back to CSTP
+   silently).
+4. `gw login` calls `injectTsAuthkey` before `Start` (as `runStart`
+   does) — a `gw login`-started gateway must register on headscale
+   so its routes can be approved. A single `gw login` then suffices.
+5. No new config for the server: `ocserv` is set up by the test script
    over SSH (self-signed cert via `certtool`, `ocpasswd` user,
-   minimal `ocserv.conf`, daemon started with `nohup`).
+   minimal `ocserv.conf`, daemon started with `nohup`). The daemon
+   does **not** reliably address `tun0` with the target prefix, so
+   the script explicitly runs `ip addr add 203.0.113.1/24 dev tun0`
+   and starts `python3 -m http.server` bound to `203.0.113.1`,
+   probing readiness from inside the server VM.
 
 ### Test script: `scripts/e2e-gateway.sh`
 
@@ -90,12 +102,15 @@ cleanup, `MICROVM_READY` wait):
 1. Preflight: KVM, headscale up (start via `headscale-local.sh` if
    absent), fresh preauth keys stored with `microvm secret set`.
 2. Start the `ocserv` VM; SSH setup: cert, `ocpasswd`, config,
-   start daemon; wait for TCP 443.
+   start daemon; wait for `tun0` + TCP/UDP 443; add
+   `203.0.113.1/24` to `tun0`, start the HTTP server, probe it
+   from inside the server VM.
 3. Write the gateway config with the server's pubkey pin (computed
    from the cert the server actually serves) and `password_stdin`.
-4. Start `osk-gw`; `printf '<pw>\n' | microvm gw login osk-gw`;
-   assert `osk0` is up and `203.0.113.0/24 dev osk0` while the
-   default route stays on `eth0`.
+4. `printf '<pw>\n' | microvm gw login osk-gw` (starts the VM);
+   capture output and assert the DTLS handshake line, `osk0` up,
+   and `203.0.113.0/24 dev osk0` while the default route stays on
+   `eth0`.
 5. Approve `203.0.113.0/24` for the gateway node via
    `headscale nodes approve-routes`; start `gwtest`.
 6. From `gwtest`: `curl -fsS http://203.0.113.1/` returns 200.
