@@ -1,8 +1,11 @@
 package egress
 
 import (
+	"bufio"
 	"encoding/binary"
+	"io"
 	"net"
+	"net/http"
 	"strconv"
 	"testing"
 	"time"
@@ -223,6 +226,86 @@ func TestBrokerTCPToCIDRServer(t *testing.T) {
 	seg, _ = parseTCP(p.Src, p.Dst, p.Data)
 	if string(seg.Data) != "hello" {
 		t.Fatalf("echoed data = %q, want %q", seg.Data, "hello")
+	}
+}
+
+func TestDialViaProxyConnect(t *testing.T) {
+	// Echo server the proxy will tunnel to.
+	echo, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer echo.Close()
+	go func() {
+		for {
+			c, err := echo.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				buf := make([]byte, 1024)
+				for {
+					n, err := c.Read(buf)
+					if err != nil || n == 0 {
+						c.Close()
+						return
+					}
+					if _, err := c.Write(buf[:n]); err != nil {
+						c.Close()
+						return
+					}
+				}
+			}(c)
+		}
+	}()
+	// Minimal CONNECT proxy: accept, read CONNECT, dial target, reply 200, relay.
+	proxy, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxy.Close()
+	go func() {
+		for {
+			c, err := proxy.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				br := bufio.NewReader(c)
+				req, err := http.ReadRequest(br)
+				if err != nil || req.Method != "CONNECT" {
+					c.Close()
+					return
+				}
+				up, err := net.Dial("tcp", req.Host)
+				if err != nil {
+					c.Close()
+					return
+				}
+				_, _ = c.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
+				go func() { _, _ = io.Copy(up, br); up.Close() }()
+				_, _ = io.Copy(c, up)
+				c.Close()
+			}(c)
+		}
+	}()
+
+	b := &Broker{checkIP: func(net.IP) error { return nil }}
+	t.Setenv("HTTPS_PROXY", "http://"+proxy.Addr().String())
+	conn, err := b.dialUpstream("127.0.0.1", echo.Addr().(*net.TCPAddr).Port)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := conn.Write([]byte("ping")); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 4)
+	if _, err := io.ReadFull(conn, buf); err != nil {
+		t.Fatal(err)
+	}
+	if string(buf) != "ping" {
+		t.Fatalf("tunneled echo = %q", buf)
 	}
 }
 

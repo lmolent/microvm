@@ -1,13 +1,18 @@
 package egress
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
+	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -704,6 +709,11 @@ func (b *Broker) closeConn(key connKey, c *guestConn) {
 	}
 }
 
+// dialUpstream resolves host and dials it, re-checking the resolved IP
+// against the fail-closed table just before connect(2). When
+// HTTPS_PROXY is set on the host, the connection goes through a CONNECT
+// tunnel to that proxy (corporate egress, P3); the destination IP
+// check then applies to the proxy address.
 func (b *Broker) dialUpstream(host string, port int) (net.Conn, error) {
 	d := &net.Dialer{
 		Timeout: 15 * time.Second,
@@ -719,7 +729,63 @@ func (b *Broker) dialUpstream(host string, port int) (net.Conn, error) {
 			return b.checkIP(ip)
 		},
 	}
-	return d.DialContext(context.Background(), "tcp", net.JoinHostPort(host, strconv.Itoa(port)))
+	target := net.JoinHostPort(host, strconv.Itoa(port))
+	if proxyURL := os.Getenv("HTTPS_PROXY"); proxyURL != "" {
+		return dialViaProxy(d, proxyURL, target)
+	}
+	return d.DialContext(context.Background(), "tcp", target)
+}
+
+// dialViaProxy opens a CONNECT tunnel through an HTTP proxy.
+func dialViaProxy(d *net.Dialer, proxyURL, target string) (net.Conn, error) {
+	u, err := url.Parse(proxyURL)
+	if err != nil || u.Host == "" {
+		return nil, fmt.Errorf("invalid HTTPS_PROXY %q", proxyURL)
+	}
+	conn, err := d.DialContext(context.Background(), "tcp", u.Host)
+	if err != nil {
+		return nil, err
+	}
+	req := fmt.Sprintf("CONNECT %s HTTP/1.1\r\nHost: %s\r\n", target, target)
+	if u.User != nil {
+		if pw, ok := u.User.Password(); ok {
+			req += "Proxy-Authorization: Basic " + basicAuth(u.User.Username(), pw) + "\r\n"
+		}
+	}
+	req += "\r\n"
+	if _, err := conn.Write([]byte(req)); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil {
+		conn.Close()
+		return nil, fmt.Errorf("proxy CONNECT response: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		conn.Close()
+		return nil, fmt.Errorf("proxy CONNECT %s: %s", target, resp.Status)
+	}
+	if br.Buffered() > 0 {
+		return &bufferedConn{Conn: conn, buf: br}, nil
+	}
+	return conn, nil
+}
+
+type bufferedConn struct {
+	net.Conn
+	buf *bufio.Reader
+}
+
+func (c *bufferedConn) Read(p []byte) (int, error) { return c.buf.Read(p) }
+
+func basicAuth(user, pass string) string {
+	sum := make([]byte, 0, len(user)+len(pass)+1)
+	sum = append(sum, user...)
+	sum = append(sum, ':')
+	sum = append(sum, pass...)
+	return base64.StdEncoding.EncodeToString(sum)
 }
 
 func (b *Broker) serveIngress(f Forward) {
