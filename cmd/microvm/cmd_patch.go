@@ -44,7 +44,8 @@ func runPatch(name string, apply bool) error {
 	if v.SharedMode != "clone" {
 		return fmt.Errorf("patch needs shared_mode: clone (VM %q has %q)", name, v.SharedMode)
 	}
-	if st := vm.LoadState(name); st == nil || !st.Running() {
+	st := vm.LoadState(name)
+	if st == nil || !st.Running() {
 		return fmt.Errorf("VM %q is not running — start it first", name)
 	}
 	// git diff in the guest clone vs the host tree at /mnt/host.
