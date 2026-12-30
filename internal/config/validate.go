@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"net"
 	"time"
 )
 
@@ -91,6 +92,24 @@ func validate(name string, s *Spec) error {
 	}
 	if err := s.Gateway.Validate(name); err != nil {
 		return err
+	}
+	if s.SlirpSubnet != nil {
+		_, ipnet, err := net.ParseCIDR(*s.SlirpSubnet)
+		if err != nil || ipnet.IP.To4() == nil {
+			return fmt.Errorf("VM %q: slirp_subnet %q must be an IPv4 CIDR (e.g. 172.20.5.0/24)", name, *s.SlirpSubnet)
+		}
+		ones, _ := ipnet.Mask.Size()
+		if ones != 24 {
+			return fmt.Errorf("VM %q: slirp_subnet %q must be a /24", name, *s.SlirpSubnet)
+		}
+		// Inside 10.0.0.0/8 or the tailnet CGNAT range, accepted
+		// subnet routes hijack replies to the slirp gateway.
+		for _, bad := range []string{"10.0.0.0/8", "100.64.0.0/10"} {
+			_, badNet, _ := net.ParseCIDR(bad)
+			if badNet.Contains(ipnet.IP) {
+				return fmt.Errorf("VM %q: slirp_subnet %q overlaps %s (replies to the slirp gateway would leave via tailscale0)", name, *s.SlirpSubnet, bad)
+			}
+		}
 	}
 	return validateEgress(name, s)
 }

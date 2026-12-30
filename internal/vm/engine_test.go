@@ -59,6 +59,15 @@ func TestSlirpCIDR(t *testing.T) {
 	}
 }
 
+func TestSlirpCIDROverride(t *testing.T) {
+	if got := vmSlirpCIDR("gwtest", "172.20.5.0/24"); got != "172.20.5.0/24" {
+		t.Fatalf("override ignored: got %q", got)
+	}
+	if got := vmSlirpCIDR("gwtest", ""); got != slirpCIDR("gwtest") {
+		t.Fatalf("default mismatch: got %q want %q", got, slirpCIDR("gwtest"))
+	}
+}
+
 func TestGatewayTailscaleSpecDerivesRoutes(t *testing.T) {
 	vm := &config.VM{
 		Gateway:   &config.GatewaySpec{Routes: []string{"10.0.0.0/8", "85.237.225.0/24"}},

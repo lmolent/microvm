@@ -135,6 +135,30 @@ func TestValidateEgressErrors(t *testing.T) {
 	}
 }
 
+func TestValidateSlirpSubnet(t *testing.T) {
+	bad := []string{
+		"10.1.2.0/24",   // inside 10.0.0.0/8 (gateway prefixes)
+		"100.64.1.0/24", // inside tailnet CGNAT
+		"172.20.5.0/23", // not a /24
+		"fd00::/64",     // not IPv4
+		"not-a-cidr",
+	}
+	for _, cidr := range bad {
+		p := writeConfig(t, "config.yaml", "vms:\n  x:\n    slirp_subnet: "+cidr+"\n")
+		if _, err := loadLoaded(t, p).Merge("x"); err == nil {
+			t.Errorf("slirp_subnet %s: Merge succeeded, want error", cidr)
+		}
+	}
+	p := writeConfig(t, "config.yaml", "vms:\n  x:\n    slirp_subnet: 172.20.5.0/24\n")
+	vm, err := loadLoaded(t, p).Merge("x")
+	if err != nil {
+		t.Fatalf("valid slirp_subnet rejected: %v", err)
+	}
+	if vm.SlirpSubnet != "172.20.5.0/24" {
+		t.Errorf("SlirpSubnet = %q, want 172.20.5.0/24", vm.SlirpSubnet)
+	}
+}
+
 func TestEgressRuleMatching(t *testing.T) {
 	cases := []struct {
 		rules []string

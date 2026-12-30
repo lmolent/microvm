@@ -101,6 +101,7 @@ type Spec struct {
 	GuestSudo      *bool                   `yaml:"guest_sudo"`       // default true; false drops /etc/sudoers.d/90-microvm at boot
 	IdleTimeout    *string                 `yaml:"idle_timeout"`     // e.g. "15m": power off after this long with no SSH session
 	Gateway        *GatewaySpec            `yaml:"gateway"`          // customer VPN gateway VM declaration
+	SlirpSubnet    *string                 `yaml:"slirp_subnet"`     // user-net /24 (e.g. 172.20.5.0/24); default = hash-derived 172.16/12
 	CaCerts        []string                `yaml:"ca_certs"`         // host PEM files trusted upstream + delivered to guest
 	OAuth          map[string]OAuthSpec    `yaml:"oauth"`            // host-side OAuth refresh bindings (refresh token stays host-side)
 	Via            *string                 `yaml:"via"`              // headscale:<client> — route via a gateway VM
@@ -720,6 +721,7 @@ type VM struct {
 	GuestSudo      bool   // default true
 	IdleTimeout    string // e.g. "15m" ("" = never idle-poweroff)
 	Gateway        *GatewaySpec
+	SlirpSubnet    string // user-net /24 ("" = hash-derived default)
 	CaCerts        []string
 	OAuth          map[string]OAuthSpec
 	Via            string

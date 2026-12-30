@@ -542,6 +542,9 @@ func (l *Loaded) Merge(name string) (*VM, error) {
 	}
 	vm.Gateway = spec.Gateway
 	vm.Tailscale = spec.Tailscale
+	if spec.SlirpSubnet != nil {
+		vm.SlirpSubnet = *spec.SlirpSubnet
+	}
 	vm.CaCerts = spec.CaCerts
 	vm.OAuth = spec.OAuth
 	vm.EgressRoutes = spec.EgressRoutes
@@ -680,6 +683,9 @@ func mergeSpec(dst *Spec, src Spec) {
 	}
 	if src.Tailscale != nil {
 		dst.Tailscale = src.Tailscale
+	}
+	if src.SlirpSubnet != nil {
+		dst.SlirpSubnet = src.SlirpSubnet
 	}
 	if src.VpnConf != nil {
 		dst.VpnConf = src.VpnConf

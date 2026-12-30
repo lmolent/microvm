@@ -461,7 +461,7 @@ func (e *Engine) stageMounts(w *startWork) (err error) {
 				return err
 			}
 		}
-		if err := stage("/usr/local/sbin/microvm-vpnc-script", []byte(gatewayVPNCScript(vm.Gateway, slirpCIDR(name))), 0o755); err != nil {
+		if err := stage("/usr/local/sbin/microvm-vpnc-script", []byte(gatewayVPNCScript(vm.Gateway, vmSlirpCIDR(name, vm.SlirpSubnet))), 0o755); err != nil {
 			return err
 		}
 		if err := stage("/usr/local/sbin/microvm-gw-connect", []byte(gatewayConnectScript(vm.Gateway)), 0o755); err != nil {
@@ -882,7 +882,7 @@ func (e *Engine) launchAndWaitQMP(w *startWork, appendCmd string, opt StartOptio
 		}
 	}()
 	launch := qemu.Launch{
-		NetCIDR:      slirpCIDR(name),
+		NetCIDR:      vmSlirpCIDR(name, vm.SlirpSubnet),
 		Name:         qemuInstName(name),
 		Kernel:       kernelPath,
 		Append:       appendCmd,
@@ -1057,6 +1057,15 @@ func slirpCIDR(name string) string {
 	_, _ = h.Write([]byte(name))
 	v := h.Sum32()
 	return fmt.Sprintf("172.%d.%d.0/24", 16+int(v%16), int((v/16)%256))
+}
+
+// vmSlirpCIDR resolves the effective user-net subnet for a VM: the
+// explicit slirp_subnet: override, else the hash-derived default.
+func vmSlirpCIDR(name, override string) string {
+	if override != "" {
+		return override
+	}
+	return slirpCIDR(name)
 }
 
 // gatewayTailscaleSpec returns the effective tailscale spec for a
