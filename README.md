@@ -138,12 +138,20 @@ microvm exec my-sandbox -- make test    # run a command in the workspace
 microvm exec -t my-sandbox -- bash     # interactive shell (tty) in the workspace
 microvm exec -e K=V my-sandbox -- cmd   # with an env var; exit code propagates
 microvm ls -o json   # detailed VM list (pid, template, vpn, ...)
+microvm status devbox        # guest IP/hostname/load + VPN up/down (via qemu-ga)
+microvm status devbox -o json
 microvm cp ./f my-sandbox:/home/lm/proj/f   # copy files (one side <vm>:/path)
 microvm stop my-sandbox    # stop (config VMs keep files; ad-hoc VMs are removed)
 microvm rm my-sandbox      # remove the sandbox and all its state
 microvm prune              # remove all stopped sandboxes (--dry-run / -n to preview)
 microvm df                 # disk usage: base images, templates, kernels, overlays
 ```
+
+`microvm status` talks to the guest agent over virtio-serial: it needs a `q35`
+VM on an image built with `qemu-guest-agent` (rebuild with `make image`, or use
+the next artifacts release). It reports a VPN as `up` when the interface and IP
+are present (plus a route, when the guest reports one), and the rx/tx rates are
+a hint from repeated runs — never a handshake proof.
 
 A sandbox you **start** is stopped when its attached session ends; one that was
 **already running** is left running when you join it; `-d` never stops it.
