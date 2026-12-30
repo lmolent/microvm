@@ -235,9 +235,13 @@ func runRun(posArgs, cmdArgs []string, rf *runFlags, flagSet map[string]bool) er
 		}
 	}
 	explicitShell := mode == "shell"
-	// Remember whether a dir was given positionally: bare `run` / `run .`
-	// selects the project VM, any other explicit dir is adhoc.
+	// An explicit dir is either a positional path or --shared: bare
+	// `run` / `run .` selects the project VM, any other explicit dir
+	// is adhoc.
 	explicitDir := workspace
+	if explicitDir == "" && rf.shared != "" {
+		explicitDir = rf.shared
+	}
 	if workspace == "" {
 		if rf.shared != "" {
 			workspace = rf.shared
@@ -263,8 +267,13 @@ func runRun(posArgs, cmdArgs []string, rf *runFlags, flagSet map[string]bool) er
 	} else if !fi.IsDir() {
 		return fmt.Errorf("workspace %s is not a directory", ws)
 	}
+	if rf.keep && rf.rm {
+		return usageErr("--keep and --rm conflict: a throwaway VM cannot be kept")
+	}
 	if detach {
 		switch {
+		case rf.keep:
+			return usageErr("-d and --keep conflict: a detached VM is kept running anyway")
 		case rf.rm:
 			return usageErr("-d and --rm conflict: a detached VM is kept running, --rm removes it at session end")
 		case len(cmdArgs) > 0:
@@ -300,6 +309,14 @@ func runRun(posArgs, cmdArgs []string, rf *runFlags, flagSet map[string]bool) er
 	}
 	if verr := validateName(vmName); verr != nil {
 		return verr
+	}
+	// --name X with an explicit dir that differs from the VM's configured
+	// workspace: the dir is ignored for the session (the VM keeps its
+	// own), so say so instead of silently dropping it.
+	if rf.name != "" && explicitDir != "" && explicitDir != "." && explicitDir != "./" {
+		if v, merr := e.Loaded.Merge(vmName); merr == nil && v != nil && v.Shared != "" && ws != v.Shared {
+			fmt.Fprintf(os.Stderr, "warning: VM %q uses workspace %s, not the given directory %s (use `microvm run <dir>` for an adhoc VM)\n", vmName, v.Shared, ws)
+		}
 	}
 
 	st := vm.LoadState(vmName)
@@ -559,9 +576,6 @@ func runRun(posArgs, cmdArgs []string, rf *runFlags, flagSet map[string]bool) er
 	v, merr := e.Loaded.Merge(vmName)
 	if merr != nil {
 		return merr
-	}
-	if rf.name != "" && workspace != "" && v.Shared != "" && ws != v.Shared {
-		fmt.Fprintf(os.Stderr, "warning: VM %q uses workspace %s, not the given directory %s (use `microvm run <dir>` for an adhoc VM)\n", vmName, v.Shared, ws)
 	}
 	// Default to the template's command when none was given.
 	if !explicitShell && command == "" && v.Command != "" {

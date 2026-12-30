@@ -40,6 +40,11 @@ func checkVPNSubKeys(kind string, node yaml.Node) error {
 	if !ok {
 		return nil // unknown kinds are reported by the caller
 	}
+	if node.Kind == yaml.ScalarNode && node.Tag == "!!null" {
+		// Bare `vpn: {ocserv:}` / `vpn: {tailscale:}` means presence
+		// only — treat as an empty mapping.
+		return nil
+	}
 	if node.Kind != yaml.MappingNode {
 		return fmt.Errorf("vpn.%s: want a mapping", kind)
 	}
@@ -122,30 +127,39 @@ func (v VPNConfig) MarshalYAML() (any, error) {
 		return "none", nil
 	}
 	node := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
-	add := func(key string, val any) {
+	add := func(key string, val any) error {
 		kv, err := yaml.Marshal(val)
 		if err != nil {
-			return
+			return err
 		}
 		var vn yaml.Node
 		if err := yaml.Unmarshal(kv, &vn); err != nil {
-			return
+			return err
 		}
 		node.Content = append(node.Content,
 			&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key},
 			vn.Content[0])
+		return nil
 	}
 	if v.OpenConnect != nil {
-		add("openconnect", v.OpenConnect)
+		if err := add("openconnect", v.OpenConnect); err != nil {
+			return nil, err
+		}
 	}
 	if v.WG != nil {
-		add("wg", v.WG)
+		if err := add("wg", v.WG); err != nil {
+			return nil, err
+		}
 	}
 	if v.Tailscale != nil {
-		add("tailscale", v.Tailscale)
+		if err := add("tailscale", v.Tailscale); err != nil {
+			return nil, err
+		}
 	}
 	if v.OCServ != nil {
-		add("ocserv", v.OCServ)
+		if err := add("ocserv", v.OCServ); err != nil {
+			return nil, err
+		}
 	}
 	return node, nil
 }

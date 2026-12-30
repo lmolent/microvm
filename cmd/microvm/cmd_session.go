@@ -964,7 +964,7 @@ func runExec(name string, cmdArgs []string, tty, keep bool, workdir string, envF
 			return err
 		}
 		if !vmDefined(e, name) {
-			fmt.Fprintf(os.Stderr, "microvm: VM %q is not defined — see `microvm list`\n", name)
+			fmt.Fprintf(os.Stderr, "microvm: VM %q is not defined — see `microvm ls`\n", name)
 			os.Exit(125)
 		}
 		st := vm.LoadState(name)
@@ -985,7 +985,7 @@ func runExec(name string, cmdArgs []string, tty, keep bool, workdir string, envF
 		}
 		v, merr := e.Loaded.Merge(name)
 		if merr != nil {
-			if startedByUs {
+			if startedByUs && !keep {
 				_ = e.Stop(name)
 			}
 			return merr
@@ -995,13 +995,13 @@ func runExec(name string, cmdArgs []string, tty, keep bool, workdir string, envF
 		sessionEnv, envErr := mergeSessionEnv(v.EnvFiles, envFiles, resolveSessionSecrets(v, envFlags))
 		sessionEnv = withTemplateEnv(v, sessionEnv)
 		if envErr != nil {
-			if startedByUs {
+			if startedByUs && !keep {
 				_ = e.Stop(name)
 			}
 			return envErr
 		}
 		if serr := checkEgressSecretLiterals(v, sessionEnv); serr != nil {
-			if startedByUs {
+			if startedByUs && !keep {
 				_ = e.Stop(name)
 			}
 			return serr

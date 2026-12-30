@@ -71,6 +71,23 @@ vpn:
 		t.Fatalf("empty mapping = %+v, want empty", empty.VPN)
 	}
 
+	// Bare (null) sub-blocks mean presence only.
+	var bare Spec
+	if err := yaml.Unmarshal([]byte("vpn:\n  ocserv:\n  tailscale:\n"), &bare); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(bare.VPN.Kinds(), []string{"tailscale", "ocserv"}) {
+		t.Fatalf("bare sub-blocks kinds = %v", bare.VPN.Kinds())
+	}
+	if bare.VPN.OCServ == nil || bare.VPN.Tailscale == nil {
+		t.Fatalf("bare sub-blocks not decoded: %+v", bare.VPN)
+	}
+	// Unknown sub-key is rejected.
+	var badSub Spec
+	if err := yaml.Unmarshal([]byte("vpn:\n  openconnect:\n    bogus_field: 1\n"), &badSub); err == nil {
+		t.Fatal("unknown vpn sub-key accepted")
+	}
+
 	// Unknown kind and bad scalar error.
 	var bad Spec
 	if err := yaml.Unmarshal([]byte("vpn:\n  fortinet: {}\n"), &bad); err == nil {

@@ -17,7 +17,7 @@ func newSecretCmd() *cobra.Command {
 		Short: "Host-side secret store (values from stdin)",
 		Long:  "Host-side secret store (OS keyring, falling back to 0600 files). Values are read from stdin only.",
 		Example: `  printf '%s' "$TOKEN" | microvm secret set TOKEN
-  microvm secret list`,
+  microvm secret ls`,
 		Args: cobra.NoArgs,
 	}
 	var setVM, setGroup string
@@ -45,7 +45,7 @@ func newSecretCmd() *cobra.Command {
 
 		Short:   "List stored secret names (values are never printed)",
 		Long:    "List stored secret names (values are never printed).",
-		Example: `  microvm secret list -o json`,
+		Example: `  microvm secret ls -o json`,
 		Args:    cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			sc, err := secrets.ParseScope(listVM, listGroup)

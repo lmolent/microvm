@@ -436,9 +436,15 @@ func runList(jsonFlag bool, outFmt string, all bool) error {
 		if st != nil {
 			r.pid = st.PID
 		}
-		f, merr := e.Loaded.Merge(n)
 		r.workspace = "-"
-		if merr != nil {
+		if stateOnly[n] {
+			// No definition in the loaded configs: report only what
+			// the state knows (port from state.json), never
+			// synthesized Merge defaults.
+			if st != nil && st.SSHPort != 0 {
+				r.port = strconv.Itoa(st.SSHPort)
+			}
+		} else if f, merr := e.Loaded.Merge(n); merr != nil {
 			fmt.Fprintf(os.Stderr, "  %-16s ERROR: %v\n", n, merr)
 			failed++
 		} else if f != nil {
@@ -593,7 +599,7 @@ func followFile(path string, tailLines int, follow bool) error {
 	return nil
 }
 
-// cmdShell attaches to a VM's serial console.
+// cmdConsole attaches to a VM's serial console.
 //
 // With a VM name: attach if it is running, otherwise start it from the config
 // and attach. Without a name (project mode): use the project config — the
@@ -645,7 +651,12 @@ func runMem(args []string) error {
 		}
 		n, err := config.ParseSize(arg)
 		if err != nil {
-			return fmt.Errorf("invalid size %q", arg)
+			// maybe raw bytes
+			if v, e2 := strconv.ParseInt(arg, 10, 64); e2 == nil {
+				n = v
+			} else {
+				return fmt.Errorf("invalid size %q", arg)
+			}
 		}
 		if n <= 0 {
 			return usageErr("mem size must be positive, got %q", arg)
