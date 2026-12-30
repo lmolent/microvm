@@ -308,6 +308,19 @@ if [ -f /etc/microvm/egress-ca.crt ]; then
     busybox mount --bind /run/microvm-ca-bundle.crt "$_bundle" 2>/dev/null || true
   fi
 fi
+# Customer ca_certs (staged via hostfiles): merge into the bundle too.
+if [ -d /etc/microvm/ca-certs ] && ls /etc/microvm/ca-certs/*.crt >/dev/null 2>&1; then
+  for _c in /etc/microvm/ca-certs/*.crt; do
+    cat "$_c" >>/run/microvm-ca-bundle.crt 2>/dev/null
+  done
+  _bundle=""
+  for _b in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt; do
+    if [ -f "$_b" ]; then _bundle="$_b"; break; fi
+  done
+  if [ -n "$_bundle" ]; then
+    busybox mount --bind /run/microvm-ca-bundle.crt "$_bundle" 2>/dev/null || true
+  fi
+fi
 
 # --- runtime ssh key bootstrap (RO 9p, optional) ---
 mkdir -p /bootstrap

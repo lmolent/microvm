@@ -3,12 +3,34 @@ package egress
 import (
 	"bufio"
 	"crypto/tls"
+	"crypto/x509"
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"strconv"
 	"time"
 )
+
+// upstreamTLSConfig builds the upstream TLS config trusting the
+// system roots plus any ca_certs PEM files. Nil when no ca_certs.
+func upstreamTLSConfig(paths []string) *tls.Config {
+	if len(paths) == 0 {
+		return nil
+	}
+	pool, err := x509.SystemCertPool()
+	if err != nil {
+		pool = x509.NewCertPool()
+	}
+	for _, p := range paths {
+		data, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		pool.AppendCertsFromPEM(data)
+	}
+	return &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
+}
 
 // handleMITM terminates TLS for one guest connection to a secret-bound
 // host: it signs a leaf with the per-VM CA, substitutes placeholders

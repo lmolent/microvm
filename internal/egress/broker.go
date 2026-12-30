@@ -102,8 +102,9 @@ func RunBroker(conn net.Conn, p Policy, dir string, opts BrokerOpts) error {
 	b := &Broker{
 		policy: &p, fakeIP: NewFakeIPAllocator(), audit: audit, conn: conn,
 		checkIP: (&p).CheckIP, ca: opts.CA, secrets: opts.Secrets,
-		conns:  map[connKey]*guestConn{},
-		tcpSem: make(chan struct{}, 512), udpSem: make(chan struct{}, 256),
+		upstreamTLS: upstreamTLSConfig(p.CaCerts),
+		conns:       map[connKey]*guestConn{},
+		tcpSem:      make(chan struct{}, 512), udpSem: make(chan struct{}, 256),
 	}
 	for _, f := range p.Forwards {
 		if f.Proto == "tcp" || f.Proto == "" {

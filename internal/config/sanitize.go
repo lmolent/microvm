@@ -32,6 +32,10 @@ func sanitizeProjectFile(f *File) {
 			spec.TsAuthkey = nil
 			warn(name, "ts_authkey")
 		}
+		if len(spec.CaCerts) > 0 {
+			spec.CaCerts = nil
+			warn(name, "ca_certs")
+		}
 		if spec.Gateway != nil {
 			spec.Gateway = nil
 			warn(name, "gateway")

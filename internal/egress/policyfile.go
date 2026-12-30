@@ -16,6 +16,7 @@ type PolicyFile struct {
 	UDP          bool      `json:"udp"`
 	UDPAllow     []string  `json:"udp_allow"`
 	HostServices []string  `json:"host_services"`
+	CaCerts      []string  `json:"ca_certs"`
 	Forwards     []Forward `json:"forwards"`
 }
 
@@ -37,6 +38,7 @@ func WritePolicyFile(dir string, p Policy) error {
 	for _, r := range p.HostServices {
 		pf.HostServices = append(pf.HostServices, r.Raw)
 	}
+	pf.CaCerts = p.CaCerts
 	data, err := json.MarshalIndent(pf, "", "  ")
 	if err != nil {
 		return err
@@ -72,6 +74,6 @@ func LoadPolicyFile(dir string) (Policy, error) {
 	}
 	return Policy{
 		VM: pf.VM, Mode: pf.Mode, Allow: allow, Deny: deny,
-		UDP: pf.UDP, UDPAllow: udpAllow, HostServices: hostServices, Forwards: pf.Forwards,
+		UDP: pf.UDP, UDPAllow: udpAllow, HostServices: hostServices, CaCerts: pf.CaCerts, Forwards: pf.Forwards,
 	}, nil
 }

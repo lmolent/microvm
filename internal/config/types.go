@@ -101,6 +101,7 @@ type Spec struct {
 	GuestSudo      *bool                   `yaml:"guest_sudo"`       // default true; false drops /etc/sudoers.d/90-microvm at boot
 	IdleTimeout    *string                 `yaml:"idle_timeout"`     // e.g. "15m": power off after this long with no SSH session
 	Gateway        *GatewaySpec            `yaml:"gateway"`          // customer VPN gateway VM declaration
+	CaCerts        []string                `yaml:"ca_certs"`         // host PEM files trusted upstream + delivered to guest
 	Ephemeral      *bool                   `yaml:"ephemeral"`        // true = run on a snapshot of the base image; disk changes are discarded on stop
 	GUI            *bool                   `yaml:"gui"`              // gui profile: virtio-gpu + sound + GUI kernel
 	WindowColor    *string                 `yaml:"window_color"`     // gui: per-VM headerbar tint (palette name or #hex)
@@ -716,6 +717,7 @@ type VM struct {
 	GuestSudo      bool   // default true
 	IdleTimeout    string // e.g. "15m" ("" = never idle-poweroff)
 	Gateway        *GatewaySpec
+	CaCerts        []string
 	Source         string // human provenance of the merged fields
 }
 

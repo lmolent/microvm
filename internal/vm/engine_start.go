@@ -1050,6 +1050,17 @@ func startEgressBroker(w *startWork) error {
 			return fmt.Errorf("VM %q: write placeholders: %w", w.name, err)
 		}
 	}
+	// Customer ca_certs: staged into the guest via hostfiles and merged
+	// into the CA bundle by init; the broker trusts them upstream.
+	for _, certPath := range w.vm.CaCerts {
+		data, err := os.ReadFile(certPath)
+		if err != nil {
+			return fmt.Errorf("VM %q: read ca_certs %s: %w", w.name, certPath, err)
+		}
+		if err := stageCAFile(w, filepath.Base(certPath), data); err != nil {
+			return err
+		}
+	}
 	// Ephemeral MITM CA: public cert staged into the guest via hostfiles
 	// (init merges it into the CA bundle); key goes only over the pipe.
 	var ca *egress.VMCA
@@ -1142,6 +1153,26 @@ func startEgressBroker(w *startWork) error {
 	caR.Close()
 	w.egressSock = sockPath
 	return nil
+}
+
+// stageCAFile appends one PEM file under /etc/microvm/ca-certs/ to the
+// hostfiles manifest.
+func stageCAFile(w *startWork, base string, data []byte) error {
+	filesDir := filepath.Join(paths.VMStateDir(w.name), "files")
+	if err := os.MkdirAll(filesDir, 0o700); err != nil {
+		return err
+	}
+	staged := fmt.Sprintf("file%d", stagedCount(filesDir))
+	if err := stageFile(filesDir, staged, data, 0o644); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(filepath.Join(filesDir, "manifest"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, err = f.WriteString(fmt.Sprintf("%s|/etc/microvm/ca-certs/%s|0644\n", staged, base))
+	return err
 }
 
 // stageEgressCA appends the broker CA cert and a profile.d snippet to

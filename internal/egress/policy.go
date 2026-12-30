@@ -94,6 +94,7 @@ type Policy struct {
 	UDP          bool
 	UDPAllow     []Rule
 	HostServices []Rule
+	CaCerts      []string
 	Forwards     []Forward
 }
 
@@ -154,7 +155,7 @@ func FromVM(vm *config.VM) (Policy, error) {
 	}
 	return Policy{
 		VM: vm.Name, Mode: vm.Egress, Allow: allow, Deny: deny,
-		UDP: vm.EgressUDP, UDPAllow: udpAllow, HostServices: hostServices, Forwards: forwards,
+		UDP: vm.EgressUDP, UDPAllow: udpAllow, HostServices: hostServices, CaCerts: vm.CaCerts, Forwards: forwards,
 	}, nil
 }
 
