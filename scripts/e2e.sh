@@ -221,6 +221,6 @@ echo "OK: per-VM overlays independent on a shared recipe"
 "$BIN" rm e2etmpl >/dev/null 2>&1
 "$BIN" rm e2etmpl2 >/dev/null 2>&1
 
-"$BIN" list
+"$BIN" ls
 
 echo "== E2E PASS"
