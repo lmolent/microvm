@@ -59,6 +59,10 @@ type Launch struct {
 	Audio        bool // gui profile: Intel HDA sound card -> host audio
 	AudioCapture bool // gui profile: microphone capture (hda-duplex); false = playback only (hda-output)
 	VsockCID     int  // gui profile: vsock guest CID (0 = no vsock device)
+	// EgressSock, when set, replaces the user-mode netdev with a stream
+	// netdev to the host egress broker (egress: balanced|deny). Host
+	// forwards are then served by the broker, not QEMU.
+	EgressSock   string
 }
 
 // qprop escapes a value embedded in a comma-separated QEMU property
@@ -199,16 +203,23 @@ func BuildArgs(l Launch) ([]string, error) {
 		args = append(args, "-snapshot")
 	}
 
-	// network (user-mode NAT + host forwards)
-	nd := "user,id=net0"
-	for _, f := range l.Forwards {
-		proto := f.Proto
-		if proto == "" {
-			proto = "tcp"
+	// network: user-mode NAT + host forwards, or the egress broker
+	// stream netdev (egress: balanced|deny; forwards handled broker-side).
+	if l.EgressSock != "" {
+		args = append(args, "-netdev",
+			fmt.Sprintf("stream,id=net0,addr.type=unix,addr.path=%s", qprop(l.EgressSock)),
+			"-device", dev("virtio-net-device", "virtio-net-pci")+",netdev=net0")
+	} else {
+		nd := "user,id=net0"
+		for _, f := range l.Forwards {
+			proto := f.Proto
+			if proto == "" {
+				proto = "tcp"
+			}
+			nd += fmt.Sprintf(",hostfwd=%s:127.0.0.1:%d-:%d", proto, f.Host, f.Guest)
 		}
-		nd += fmt.Sprintf(",hostfwd=%s:127.0.0.1:%d-:%d", proto, f.Host, f.Guest)
+		args = append(args, "-netdev", nd, "-device", dev("virtio-net-device", "virtio-net-pci")+",netdev=net0")
 	}
-	args = append(args, "-netdev", nd, "-device", dev("virtio-net-device", "virtio-net-pci")+",netdev=net0")
 
 	// 9p shares
 	for i, s := range l.Shares {

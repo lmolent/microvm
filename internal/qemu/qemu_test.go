@@ -104,6 +104,25 @@ func TestBuildArgsMicrovmMMIOBudget(t *testing.T) {
 	}
 }
 
+func TestBuildArgsEgressStreamNetdev(t *testing.T) {
+	args, err := BuildArgs(Launch{
+		Name: "microvm-x", Kernel: "/k/vmlinuz", Disk: "/d/a.qcow2",
+		Machine: "q35", CPUs: 1, Mem: 1 << 30, MaxMem: 1 << 30,
+		Forwards:   []PortForward{{Proto: "tcp", Host: 2222, Guest: 22}},
+		EgressSock: "/state/devbox/egress/net.sock",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(args, " ")
+	if !strings.Contains(joined, "-netdev stream,id=net0,addr.type=unix,addr.path=/state/devbox/egress/net.sock") {
+		t.Fatalf("expected stream netdev to broker socket, got: %v", args)
+	}
+	if strings.Contains(joined, "hostfwd") {
+		t.Fatalf("stream netdev must not carry hostfwd (broker serves forwards): %v", args)
+	}
+}
+
 func TestBuildArgsRejectsControlCharsInPaths(t *testing.T) {
 	base := Launch{Name: "microvm-x", Kernel: "/k/vmlinuz", Disk: "/d/a.qcow2", Machine: "q35", CPUs: 1, Mem: 1 << 30, MaxMem: 1 << 30}
 	for field, mutate := range map[string]func(*Launch){
