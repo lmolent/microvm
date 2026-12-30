@@ -158,7 +158,7 @@ boot without login: `loginctl enable-linger $USER`).
 
 Templates are declarative YAML (`templates:` in the global or project
 config, or built-in presets in `internal/config/presets.yaml` — inspect
-with `microvm template list` / `microvm template show <name>`). A template
+with `microvm template` / `microvm template show <name>`). A template
 is one build recipe (`from:` / `use:` / `packages:` / `mise:` / `run:`)
 plus runtime fields (`command:`, `mounts:`, `env:`). The built-in
 `default` preset (opencode + agy + tmux) applies to `run .` when no
@@ -249,7 +249,7 @@ always wins, and a bare `-e VAR` resolves from the secret store
 
 ```bash
 printf '%s' "$TOKEN" | microvm secret set TOKEN --group dev
-microvm secret list --vm balvm   # shows global + group + vm secrets that apply
+microvm secret ls --vm balvm   # shows global + group + vm secrets that apply
 microvm secret rm TOKEN [--vm|--group <name>]
 
 microvm exec balvm -- env | grep TOKEN   # injected automatically
@@ -325,14 +325,19 @@ Legacy aliases are still read (`base:` for `from:`, `template:` for a
 preset name or an OS base) but `from:`/`use:`/`templates:` are canonical. Base images live in
 `templates/Containerfile.<name>` (embedded in the binary) and can be
 overridden per-user at `~/.local/share/microvm/templates/` or system-wide
-at `/usr/share/microvm/templates/`. List them with `microvm template list`,
+at `/usr/share/microvm/templates/`. List them with `microvm template`,
 inspect one with `microvm template show <name>`.
 
 Commands: `microvm config check` (validate + show merged VMs, exit 1 on failure),
-`list`/`ls`, `status`, `start`, `stop`, `logs`, `shell`/`console`,
-`balloon`, `ssh`, `run`, `attach`, `exec`, `cp`, `kernel`, `image`,
+`ls`, `stop`, `logs`, `mem`, `ssh`, `run`, `exec`, `cp`, `kernel`, `image`,
 `config`, `template`, `secret`, `df`, `doctor`, `completion`. Listing
 commands accept `-o text|json|yaml` / `--json`.
+
+Hidden (advanced) commands: `microvm ssh key` (stage pubkeys for injection
+on next start), `microvm ssh config-install` / `config-uninstall` /
+`refresh` (manage the generated `~/.ssh/config` include), and
+`microvm patch <vm> [--apply]` (diff a clone-mode guest workspace against
+the host repo).
 
 ## Kernel
 
@@ -343,7 +348,7 @@ pinned in `kernel.version` and kept current by Renovate.
 
 The binary never builds the kernel. At `start` it finds the kernel in
 `~/.cache/microvm/kernel-<version>-<hash>/` or downloads a prebuilt one from
-`kernel.url`; `microvm kernel status` shows what is cached and the newest LTS
+`kernel.url`; `microvm kernel` shows what is cached and the newest LTS
 available. To build your own from a source checkout, run `make kernel` — it
 needs `gcc make flex bison bc xz` + `libssl-dev` + `libelf-dev` headers, and
 anything missing is reported with an `apt install` hint.
@@ -431,7 +436,7 @@ vms:
     from: opencode               # the VM boots on the opencode recipe
 ```
 
-`microvm template list` shows recipes (built-ins marked `(builtin)`),
+`microvm template` shows recipes (built-ins marked `(builtin)`),
 `template build <name>` builds a chain, and
 `template export <name> <out.qcow2>` flattens a chain into one
 self-contained image.
@@ -550,7 +555,7 @@ Per-VM disk config:
   virtio-balloon device with free-page reporting returns idle pages to the
   host automatically, so the guest sees the full `mem` (no OOM cap) while
   host RSS stays low when idle. QMP can also steer pressure manually
-  (`microvm balloon <vm> <bytes>`; bigger value = guest gives up that much).
+  (`microvm mem <vm> <bytes>`; bigger value = guest gives up that much).
   `max_mem` is unused in this mode.
 - `memory_mode: virtio-mem`: the guest boots with a small base and a
   virtio-mem device; it sees ~`mem` at boot. `requested-size` is a host-side

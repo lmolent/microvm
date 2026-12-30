@@ -49,7 +49,7 @@ mkdir -p "$WORK/proj"
 printf 'defaults:\n  cpus: 2\n  mem: 2G\nvms:\n  cfgvm: {}\n' > "$WORK/proj/microvm.yaml"
 check "microvm check (valid config)" bash -c "cd '$WORK/proj' && '$BIN' config check"
 check "microvm check -o json" bash -c "cd '$WORK/proj' && '$BIN' config check -o json | grep -q cfgvm"
-check "microvm template list" bash -c "'$BIN' template list | grep -q debian"
+check "microvm template" bash -c "'$BIN' template | grep -q debian"
 check "microvm config example" bash -c "'$BIN' config example | grep -q 'version: 1'"
 check "microvm df" bash -c "'$BIN' df | grep -q 'disk usage'"
 

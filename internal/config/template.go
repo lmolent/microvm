@@ -107,7 +107,7 @@ defaults:
   max_mem: 4G                    # max memory (virtio-mem ceiling)
   machine: q35                    # q35 (default) | microvm (minimal)
   init: auto                     # auto: systemd when the base has it, else busybox
-  vpn: none                      # none | wg | tailscale | openconnect
+  vpn: none                      # mapping by kind: openconnect | wg | tailscale | ocserv (see vms: example below)
   shared: ~/work                 # host dir mounted RW into guest (same path)
   memory_mode: balloon           # balloon (default) | virtio-mem
   # disk: 20G                    # per-VM virtual disk ceiling (default = base size)
@@ -117,7 +117,7 @@ defaults:
     port: auto                   # auto = assigned from pool 2200+ at start
     # keys: []                   # pubkey paths (auto-detected from ~/.ssh/*.pub if empty)
 
-# Named VMs. Reference them by name: microvm start|stop|status|logs|shell|ssh <name>
+# Named VMs. Reference them by name: microvm run|stop|logs|ssh <name>
 vms:
   devbox:
     # inherits everything from defaults; override per field as needed:
@@ -132,4 +132,20 @@ vms:
     #   url: https://example/bzImage  # optional: fetch a prebuilt kernel instead of building
     forwards:
       - 8080:80                  # host 8080 -> guest 80 (tcp)
+    # Per-VPN config, keyed by kind (each parameter belongs to one VPN):
+    # vpn:
+    #   openconnect:              # gateway VM (anyconnect/fortinet/gp/nc)
+    #     protocol: anyconnect
+    #     iface: osk0
+    #     server: vpn.example.sk
+    #     user: user1
+    #     routes: [10.0.0.0/8]    # split-include: traffic into the tunnel
+    #   tailscale:                # subnet router / client
+    #     login_server: https://headscale.example
+    #     accept_routes: true
+    #     advertise_routes: [10.0.0.0/8]  # announced to the tailnet
+    #   wg:                       # WireGuard
+    #     vpn_conf: ~/wg0.conf
+    # Hidden commands: 'microvm ssh key', 'microvm ssh config-install',
+    # 'microvm patch <vm> [--apply]' (clone-mode workspace diff).
 `
