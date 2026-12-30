@@ -137,7 +137,7 @@ func runStop(args []string) error {
 		if adhoc {
 			disableAutostart(name) // Stop removed the adhoc VM entirely
 		}
-		fmt.Printf("VM %q stopped\n", name)
+		statusf("VM %q stopped", name)
 	}
 	refreshSSHConfig(e) // drop the now-stale port from ssh_config
 	if failed > 0 {
@@ -203,7 +203,7 @@ func runReset(name string, dryRun, force bool) error {
 	if err := e.Reset(name, force); err != nil {
 		return err
 	}
-	fmt.Printf("VM %q reset\n", name)
+	statusf("VM %q reset", name)
 	return nil
 }
 
@@ -263,7 +263,7 @@ func runRm(pos []string, all, force, dryRun bool) error {
 			continue
 		}
 		disableAutostart(name)
-		fmt.Printf("VM %q removed\n", name)
+		statusf("VM %q removed", name)
 	}
 	refreshSSHConfig(e)
 	if failed > 0 {

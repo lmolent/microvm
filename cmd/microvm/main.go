@@ -313,6 +313,16 @@ func reportConfigWarnings(w io.Writer, loaded *config.Loaded) {
 	}
 }
 
+// statusf prints a lifecycle status message to stderr (never stdout,
+// so `OUT=$(microvm run . -- cmd)` captures only guest output).
+// Suppressed by --quiet.
+func statusf(format string, args ...any) {
+	if globalQuiet {
+		return
+	}
+	fmt.Fprintf(os.Stderr, format+"\n", args...)
+}
+
 // refreshSSHConfig regenerates the generated ssh_config after a VM state
 // change (start/stop/rm) so assigned ports appear and stale ones drop
 // without a manual `microvm ssh install`. Best-effort: a generation

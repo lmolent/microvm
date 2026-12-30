@@ -93,7 +93,8 @@ that was already running is left running (you joined it). -d never stops it.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			flagSet := map[string]bool{}
 			cmd.Flags().Visit(func(f *pflag.Flag) { flagSet[f.Name] = true })
-			return runRun(args, &rf, flagSet)
+			before, after := splitRunArgs(args, cmd.ArgsLenAtDash())
+			return runRun(before, after, &rf, flagSet)
 		},
 	}
 	// every flag has a long and a short form; both write the same variable.
@@ -147,12 +148,23 @@ func newCreateCmd() *cobra.Command {
 	return cmd
 }
 
-func runRun(args []string, rf *runFlags, flagSet map[string]bool) error {
-	// Cobra has already parsed flags (interspersed); args are positionals
-	// only, with `--` consumed. Guest command tokens are therefore
-	// positionals after the workspace, handled by classifyRunPositional.
-	posArgs := args
-	cmdArgs := []string{}
+// splitRunArgs separates positionals before/after `--` (dashAt < 0 means
+// no `--` was given). Everything after `--` is a guest command and must
+// never go through classifyRunPositional (it would treat URLs/paths as
+// mounts or templates).
+func splitRunArgs(args []string, dashAt int) (before, after []string) {
+	if dashAt < 0 {
+		return args, nil
+	}
+	if dashAt > len(args) {
+		dashAt = len(args)
+	}
+	return args[:dashAt], args[dashAt:]
+}
+
+func runRun(posArgs, cmdArgs []string, rf *runFlags, flagSet map[string]bool) error {
+	// Cobra has already parsed flags (interspersed); posArgs are the
+	// positionals before `--`, cmdArgs everything after it.
 	detach := rf.detach
 
 	e, err := newEngine()
@@ -439,9 +451,9 @@ func runRun(args []string, rf *runFlags, flagSet map[string]bool) error {
 				fmt.Fprintf(os.Stderr, "stop: %v\n", serr)
 			} else if isAdhocVM(e, vmName) {
 				disableAutostart(vmName)
-				fmt.Printf("VM %q stopped and removed\n", vmName)
+				statusf("VM %q stopped and removed", vmName)
 			} else {
-				fmt.Printf("VM %q stopped\n", vmName)
+				statusf("VM %q stopped", vmName)
 			}
 			refreshSSHConfig(e)
 		}()
@@ -464,7 +476,7 @@ func runRun(args []string, rf *runFlags, flagSet map[string]bool) error {
 		if rf.wait && !waitGuestReady(vmName, 25*time.Second) {
 			return guestNotReadyErr(vmName)
 		}
-		fmt.Printf("VM %q running (ssh: microvm ssh %s, port %d)\n", vmName, vmName, st.SSHPort)
+		statusf("VM %q running (ssh: microvm ssh %s, port %d)", vmName, vmName, st.SSHPort)
 		return nil
 	}
 
@@ -473,7 +485,7 @@ func runRun(args []string, rf *runFlags, flagSet map[string]bool) error {
 		return guestNotReadyErr(vmName)
 	}
 	if !detach {
-		fmt.Printf("VM %q running (ssh: microvm ssh %s, port %d)\n", vmName, vmName, st.SSHPort)
+		statusf("VM %q running (ssh: microvm ssh %s, port %d)", vmName, vmName, st.SSHPort)
 	}
 
 	// attach an interactive session in the VM's workspace, then clean up.
@@ -496,7 +508,7 @@ func runRun(args []string, rf *runFlags, flagSet map[string]bool) error {
 	}
 	// env_file: from config (defaults + VM) first; CLI
 	// --env-file then -e override it. Template env entries sit below both.
-	sessionEnv, envErr := mergeSessionEnv(v.EnvFiles, rf.envFiles, resolveBareSecrets(v, rf.envFlags))
+	sessionEnv, envErr := mergeSessionEnv(v.EnvFiles, rf.envFiles, resolveSessionSecrets(v, rf.envFlags))
 	sessionEnv = withTemplateEnv(v, sessionEnv)
 	if envErr != nil {
 		return envErr
@@ -523,7 +535,7 @@ func runRun(args []string, rf *runFlags, flagSet map[string]bool) error {
 		if rf.autostart {
 			disableAutostart(vmName)
 		}
-		fmt.Printf("VM %q removed (throwaway session)\n", vmName)
+		statusf("VM %q removed (throwaway session)", vmName)
 	} else if !wasRunning {
 		// we started it → stop it when the session ends (transient default).
 		// Ad-hoc VMs are removed entirely by Stop; config VMs keep state.
@@ -531,9 +543,9 @@ func runRun(args []string, rf *runFlags, flagSet map[string]bool) error {
 			fmt.Fprintf(os.Stderr, "stop: %v\n", serr)
 		} else if isAdhocVM(e, vmName) {
 			disableAutostart(vmName)
-			fmt.Printf("VM %q stopped and removed\n", vmName)
+			statusf("VM %q stopped and removed", vmName)
 		} else {
-			fmt.Printf("VM %q stopped\n", vmName)
+			statusf("VM %q stopped", vmName)
 		}
 	}
 	refreshSSHConfig(e)

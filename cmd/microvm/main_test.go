@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 	"microvm/internal/config"
+	"microvm/internal/secrets"
 )
 
 func TestRootHelpAndUnknownCommand(t *testing.T) {
@@ -193,6 +195,66 @@ func TestMergeSessionEnvCLIFilesAllowBareKey(t *testing.T) {
 	}
 	if !reflect.DeepEqual(out, []string{"MICROVM_TEST_CLI_BARE=from-host"}) {
 		t.Fatalf("out = %v", out)
+	}
+}
+
+func TestSplitRunArgs(t *testing.T) {
+	cases := []struct {
+		args   []string
+		dashAt int
+		before []string
+		after  []string
+	}{
+		{[]string{".", "curl", "https://a:b"}, -1, []string{".", "curl", "https://a:b"}, nil},
+		{[]string{".", "curl", "https://a:b"}, 1, []string{"."}, []string{"curl", "https://a:b"}},
+		{[]string{"."}, 1, []string{"."}, nil},
+		{[]string{"curl", "x"}, 0, nil, []string{"curl", "x"}},
+	}
+	for _, c := range cases {
+		before, after := splitRunArgs(c.args, c.dashAt)
+		if fmt.Sprint(before) != fmt.Sprint(c.before) || fmt.Sprint(after) != fmt.Sprint(c.after) {
+			t.Errorf("splitRunArgs(%v, %d) = (%v, %v), want (%v, %v)", c.args, c.dashAt, before, after, c.before, c.after)
+		}
+	}
+}
+
+func TestResolveSessionSecretsAutoInject(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent/microvm-test-bus")
+	if err := secrets.Set(secrets.Scope{}, "AUTO_KEY", "global-val"); err != nil {
+		t.Fatal(err)
+	}
+	if err := secrets.Set(secrets.Scope{Kind: "vm", Name: "dev"}, "AUTO_KEY", "vm-val"); err != nil {
+		t.Fatal(err)
+	}
+	if err := secrets.Set(secrets.Scope{Kind: "vm", Name: "other"}, "OTHER_KEY", "other-val"); err != nil {
+		t.Fatal(err)
+	}
+	// Auto-inject: applicable secrets appear without -e.
+	out := resolveSessionSecrets(&config.VM{Name: "dev"}, nil)
+	if len(out) != 1 || out[0] != "AUTO_KEY=vm-val" {
+		t.Fatalf("auto-inject = %v, want [AUTO_KEY=vm-val] (vm scope wins)", out)
+	}
+	// Explicit -e KEY=VALUE wins over the stored secret.
+	out = resolveSessionSecrets(&config.VM{Name: "dev"}, envList{"AUTO_KEY=override"})
+	if len(out) != 1 || out[0] != "AUTO_KEY=override" {
+		t.Fatalf("explicit override = %v", out)
+	}
+	// Bare -e KEY resolves from the store; other VMs' secrets stay out.
+	out = resolveSessionSecrets(&config.VM{Name: "dev"}, envList{"AUTO_KEY"})
+	if len(out) != 1 || out[0] != "AUTO_KEY=vm-val" {
+		t.Fatalf("bare -e = %v", out)
+	}
+	out = resolveSessionSecrets(&config.VM{Name: "fresh"}, nil)
+	if len(out) != 1 || out[0] != "AUTO_KEY=global-val" {
+		t.Fatalf("global auto-inject = %v", out)
+	}
+	// egress_secrets keys are broker-injected, never plain env.
+	v := &config.VM{Name: "dev", EgressSecrets: map[string]config.EgressSecret{"AUTO_KEY": {Hosts: []string{"api.example.com"}}}}
+	if out := resolveSessionSecrets(v, nil); len(out) != 0 {
+		t.Fatalf("egress_secrets key auto-injected as plain env: %v", out)
 	}
 }
 

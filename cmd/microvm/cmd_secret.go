@@ -110,10 +110,33 @@ func runSecretList(sc secrets.Scope, jsonFlag bool, outFmt string) error {
 			Scope string `json:"scope" yaml:"scope"`
 			Name  string `json:"name" yaml:"name"`
 		}
+		// --vm shows every secret that would apply to the VM (global +
+		// its group + its own scope), so stored-vs-injected confusion
+		// is visible; --group shows group + global.
+		applyPrefixes := []string{}
+		if sc.Kind == "vm" && sc.Name != "" {
+			applyPrefixes = append(applyPrefixes, "global", "vm:"+sc.Name)
+			if e, err := newEngine(); err == nil {
+				if v, merr := e.Loaded.Merge(sc.Name); merr == nil && v.Group != "" {
+					applyPrefixes = append(applyPrefixes, "group:"+v.Group)
+				}
+			}
+		} else if sc.Kind == "group" {
+			applyPrefixes = []string{"global", sc.Label()}
+		}
 		var rows []secretRow
 		for _, n := range names {
-			if sc.Kind != "" && !strings.HasPrefix(n, sc.Label()+" ") {
-				continue
+			if len(applyPrefixes) > 0 {
+				matched := false
+				for _, pfx := range applyPrefixes {
+					if strings.HasPrefix(n, pfx+" ") {
+						matched = true
+						break
+					}
+				}
+				if !matched {
+					continue
+				}
 			}
 			if i := strings.Index(n, " "); i > 0 {
 				rows = append(rows, secretRow{Scope: n[:i], Name: n[i+1:]})
@@ -146,7 +169,3 @@ func runSecretRm(sc secrets.Scope, name string) error {
 		return nil
 	}
 }
-
-// resolveBareSecrets turns bare `-e VAR` entries into KEY=VALUE using the
-// secret store (VM scope, then group, then global) before falling back to
-// the host environment in mergeSessionEnv.

@@ -239,24 +239,26 @@ and `-e` override.
 
 `microvm secret` stores host-side values (read from stdin) in the OS
 keyring when a session bus is available, falling back to 0600 files in
-`~/.config/microvm/secrets/` on headless systems. Values enter the guest
-as plain session env vars (like `-e`) when passed with `-e VAR` (bare
-name reads from the secret store / host env via `mergeSessionEnv`).
-Secrets can be scoped: global by default, `--vm <name>` for one VM, or
-`--group <name>` for every VM with `group: <name>` in its config (or
-`--group` on `run`). Lookup precedence is VM > group > global > host env:
+`~/.config/microvm/secrets/` on headless systems. Applicable secrets
+(VM > group > global) are auto-injected into every session
+(`run`/`attach`/`exec`) as plain env vars; an explicit `-e KEY=VALUE`
+always wins, and a bare `-e VAR` resolves from the secret store
+(then the host env). Secrets can be scoped: global by default,
+`--vm <name>` for one VM, or `--group <name>` for every VM with
+`group: <name>` in its config (or `--group` on `run`):
 
 ```bash
 printf '%s' "$TOKEN" | microvm secret set TOKEN --group dev
-microvm secret list [--vm|--group <name>]
+microvm secret list --vm balvm   # shows global + group + vm secrets that apply
 microvm secret rm TOKEN [--vm|--group <name>]
+
+microvm exec balvm -- env | grep TOKEN   # injected automatically
 ```
 
-Full MITM egress
-injection (iron-proxy: default-deny DNS + TLS termination, placeholder
-tokens swapped at the boundary) is the next step if you want credentials to
-never enter the guest at all; it needs the iron-proxy binary and privileged
-`:53/:80/:443` binding (or setcap) on the host.
+For host-side injection that keeps credentials out of the guest
+entirely, use `egress_secrets:` with `egress: balanced|deny` — the
+guest gets a random placeholder and the host broker substitutes the
+real value for bound hosts only (see `microvm-egress-spec.md`).
 
 `--from <template>` builds the sandbox on a template recipe (e.g. a VPN recipe):
 

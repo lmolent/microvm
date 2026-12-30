@@ -754,7 +754,13 @@ func mergeSessionEnv(configFiles, cliFiles []string, explicit envList) ([]string
 // Lookup tries vm, then group, then global. --vm and --group are mutually
 // exclusive on set/rm/list.
 
-func resolveBareSecrets(v *config.VM, flags envList) envList {
+// resolveSessionSecrets turns bare `-e VAR` entries into KEY=VALUE using
+// the secret store (VM scope, then group, then global) before falling back
+// to the host environment in mergeSessionEnv, and auto-injects every
+// stored secret applicable to the VM (same precedence) when the caller
+// did not mention the key at all. Explicit `-e KEY=VALUE` always wins;
+// egress_secrets keys are broker-injected (placeholders), never plain env.
+func resolveSessionSecrets(v *config.VM, flags envList) envList {
 	if v == nil {
 		return flags
 	}
@@ -766,18 +772,52 @@ func resolveBareSecrets(v *config.VM, flags envList) envList {
 		scopes = append(scopes, secrets.Scope{Kind: "group", Name: v.Group})
 	}
 	scopes = append(scopes, secrets.Scope{})
+	present := map[string]bool{}
 	out := make(envList, 0, len(flags))
 	for _, f := range flags {
 		if strings.Contains(f, "=") || f == "" {
+			if k, _, _ := strings.Cut(f, "="); k != "" {
+				present[k] = true
+			}
 			out = append(out, f)
 			continue
 		}
+		present[f] = true
 		if val, _, ok := secrets.Lookup(f, scopes); ok {
 			out = append(out, f+"="+val)
 		} else {
 			out = append(out, f)
 		}
 	}
+	// Auto-inject: resolve each stored name applicable to this VM.
+	for _, name := range autoInjectNames() {
+		if present[name] {
+			continue
+		}
+		if _, isEgress := v.EgressSecrets[name]; isEgress {
+			continue
+		}
+		if val, _, ok := secrets.Lookup(name, scopes); ok {
+			out = append(out, name+"="+val)
+		}
+	}
+	return out
+}
+
+// autoInjectNames returns stored secret names (any scope), deduped and
+// sorted, for auto-injection consideration.
+func autoInjectNames() []string {
+	names, _ := secrets.List()
+	seen := map[string]bool{}
+	var out []string
+	for _, entry := range names {
+		_, name, _ := strings.Cut(entry, " ")
+		if name != "" && !seen[name] {
+			seen[name] = true
+			out = append(out, name)
+		}
+	}
+	sort.Strings(out)
 	return out
 }
 
@@ -1003,7 +1043,7 @@ func runAttach(name string, workdir string, envFlags, envFiles envList, shellFla
 		}
 		// env_file: from config (defaults + VM) first; CLI
 		// --env-file then -e override it. Template env entries sit below both.
-		sessionEnv, envErr := mergeSessionEnv(v.EnvFiles, envFiles, resolveBareSecrets(v, envFlags))
+		sessionEnv, envErr := mergeSessionEnv(v.EnvFiles, envFiles, resolveSessionSecrets(v, envFlags))
 		sessionEnv = withTemplateEnv(v, sessionEnv)
 		if envErr != nil {
 			return envErr
@@ -1096,7 +1136,7 @@ func runExec(name string, cmdArgs []string, tty bool, workdir string, envFlags, 
 		}
 		// env_file: from config (defaults + VM) first; CLI
 		// --env-file then -e override it. Template env entries sit below both.
-		sessionEnv, envErr := mergeSessionEnv(v.EnvFiles, envFiles, resolveBareSecrets(v, envFlags))
+		sessionEnv, envErr := mergeSessionEnv(v.EnvFiles, envFiles, resolveSessionSecrets(v, envFlags))
 		sessionEnv = withTemplateEnv(v, sessionEnv)
 		if envErr != nil {
 			return envErr
