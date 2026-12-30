@@ -1045,17 +1045,18 @@ func gatewayVPNCScript(g *config.GatewaySpec, guestSubnet string) string {
 	return b.String()
 }
 
-// slirpCIDR gives each VM its own QEMU user-net subnet
-// (192.168.<n>.0.0/24), derived deterministically from the VM name.
-// QEMU's default 10.0.2.0/24 for every instance collides when several
-// VMs run concurrently, and a 10.x subnet is inside the gateway
-// prefixes (10.0.0.0/8) that tailscale accepts — replies to the
-// slirp gateway then leave via tailscale0 and hostfwd hangs.
-// 192.168.<n>.0.0/24 avoids both.
+// slirpCIDR gives each VM its own QEMU user-net subnet inside
+// 172.16.0.0/12 (172.<16..31>.<n>.0/24), derived deterministically
+// from the VM name. QEMU's default 10.0.2.0/24 for every instance
+// collides when several VMs run concurrently, and a 10.x subnet is
+// inside the gateway prefixes (10.0.0.0/8) that tailscale accepts —
+// replies to the slirp gateway then leave via tailscale0 and hostfwd
+// hangs. 172.16/12 avoids both.
 func slirpCIDR(name string) string {
 	h := fnv.New32a()
 	_, _ = h.Write([]byte(name))
-	return fmt.Sprintf("192.168.%d.0/24", 1+int(h.Sum32()%254))
+	v := h.Sum32()
+	return fmt.Sprintf("172.%d.%d.0/24", 16+int(v%16), int((v/16)%256))
 }
 
 // gatewayTailscaleSpec returns the effective tailscale spec for a

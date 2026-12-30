@@ -3,6 +3,7 @@ package vm
 import (
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -50,8 +51,10 @@ func TestSlirpCIDR(t *testing.T) {
 	}
 	for _, name := range []string{"a", "balvm", "devbox", "microvm-egress-test", "x"} {
 		cidr := slirpCIDR(name)
-		if !strings.HasPrefix(cidr, "192.168.") || !strings.HasSuffix(cidr, ".0/24") {
-			t.Errorf("slirpCIDR(%q) = %q, want 192.168.<n>.0/24", name, cidr)
+		parts := strings.Split(cidr, ".")
+		second, _ := strconv.Atoi(parts[1])
+		if parts[0] != "172" || second < 16 || second > 31 || !strings.HasSuffix(cidr, ".0/24") {
+			t.Errorf("slirpCIDR(%q) = %q, want 172.16-31.<n>.0/24", name, cidr)
 		}
 	}
 }
