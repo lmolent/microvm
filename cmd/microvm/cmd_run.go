@@ -1,0 +1,559 @@
+package main
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
+	"golang.org/x/term"
+
+	"microvm/internal/config"
+	"microvm/internal/vm"
+)
+
+func classifyRunPositional(posArgs []string, findTemplate func(string) (config.Spec, bool)) (workspace string, extraMounts []config.Mount, cmdTokens []string, posTemplate string, err error) {
+	for _, a := range posArgs {
+		switch {
+		case strings.Contains(a, ":"):
+			m, merr := config.ParseMountString(a)
+			if merr != nil {
+				return "", nil, nil, "", fmt.Errorf("invalid mount %q: %w", a, merr)
+			}
+			extraMounts = append(extraMounts, m)
+		case looksLikePath(a):
+			if workspace == "" {
+				workspace = a
+			} else {
+				m, merr := config.ParseMountString(a)
+				if merr != nil {
+					return "", nil, nil, "", fmt.Errorf("invalid mount %q: %w", a, merr)
+				}
+				extraMounts = append(extraMounts, m)
+			}
+		default:
+			if posTemplate == "" && len(cmdTokens) == 0 {
+				if _, ok := findTemplate(a); ok {
+					posTemplate = a
+					continue
+				}
+			}
+			cmdTokens = append(cmdTokens, a)
+		}
+	}
+	return workspace, extraMounts, cmdTokens, posTemplate, nil
+}
+
+// cmdRun is the workflow entry point: `microvm run [--name X] [workspace]`
+// creates (or reconnects to) a named sandbox with the workspace mounted at
+// the same absolute path inside the guest, then attaches an interactive shell.
+//
+//	microvm run --name my-sandbox .        # create/reconnect, mount cwd, attach shell
+//	microvm run --name my-sandbox ~/proj   # mount another dir
+//	microvm run -d --name srv .            # start in the background, return
+//	microvm run --rm --name tmp .          # throwaway: removed when the session ends
+//	microvm run --name x -- make build     # command after -- runs in the guest
+//
+// The VM persists across terminals (spec.yaml in its state dir). By default the
+// VM is stopped when the attached session ends (you started it); a VM that was
+// already running is left running (you joined it). -d never stops it.
+
+type runFlags struct {
+	name, group, tmpl, base, from, vpn, wgConf, initMode, memS, maxMemS, sshKey, sshUser, shared, workdir string
+	egress                                                                                                string
+	cpus                                                                                                  int
+	detach, wait, create, clone, autostart, rm, allowSensitive, console, timeFlag                         bool
+	fwdFlags                                                                                              forwardList
+	envFlags, envFiles                                                                                    envList
+	mountFlags                                                                                            mountList
+	allowFlags, denyFlags                                                                                 []string
+}
+
+func newRunCmd() *cobra.Command {
+	var rf runFlags
+	cmd := &cobra.Command{
+		Use:   "run [flags] [dir] [-- command...]",
+		Short: "Create/reconnect a named sandbox (workspace mounted at the same path in the guest), then attach a shell",
+		Long: `Create (or reconnect to) a named sandbox with the workspace mounted at
+the same absolute path inside the guest, then attach an interactive shell.
+
+The VM persists across terminals (spec.yaml in its state dir). By default
+the VM is stopped when the attached session ends (you started it); a VM
+that was already running is left running (you joined it). -d never stops it.`,
+		Example: `  microvm run --name my-sandbox .
+  microvm run -d --name srv .
+  microvm run --rm --name tmp .
+  microvm run --name x -- make build`,
+		Args: cobra.ArbitraryArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			flagSet := map[string]bool{}
+			cmd.Flags().Visit(func(f *pflag.Flag) { flagSet[f.Name] = true })
+			return runRun(args, &rf, flagSet)
+		},
+	}
+	// every flag has a long and a short form; both write the same variable.
+	cmd.Flags().StringVarP(&rf.name, "name", "n", "", "sandbox name (default: workspace dir basename)")
+	cmd.Flags().StringVar(&rf.group, "group", "", "VM group (group-scoped secrets apply to all VMs in the group)")
+	cmd.Flags().StringVarP(&rf.tmpl, "template", "t", "", "config template preset (templates: in microvm.yaml), comma-separated list allowed")
+	cmd.Flags().StringVar(&rf.tmpl, "use", "", "alias for --template (compose presets via use:)")
+	cmd.Flags().StringVar(&rf.base, "base", config.DefaultBase, "rootfs template (debian|ubuntu|alpine)")
+	cmd.Flags().StringVarP(&rf.from, "from", "f", "", "template to build on")
+	cmd.Flags().StringVarP(&rf.vpn, "vpn", "v", "none", "none|wg|tailscale|openconnect (built-in VPN recipe)")
+	cmd.Flags().StringVar(&rf.wgConf, "wg-conf", "", "wg: host path to a WireGuard .conf delivered read-only into the guest")
+	// NOTE: tailscale auth keys deliberately have no CLI flag (argv leaks
+	// into history/ps). Store one with `microvm secret set TS_AUTHKEY`
+	// (stdin → keyring); injectTsAuthkey picks it up at start.
+	cmd.Flags().StringVar(&rf.initMode, "init", "auto", "auto|busybox|systemd|/path")
+	cmd.Flags().IntVarP(&rf.cpus, "cpus", "c", 2, "vCPUs")
+	cmd.Flags().StringVarP(&rf.memS, "mem", "m", "2G", "start memory")
+	cmd.Flags().StringVarP(&rf.maxMemS, "max-mem", "M", "4G", "max memory")
+	cmd.Flags().BoolVarP(&rf.detach, "detach", "d", false, "start in the background and return without attaching (VM keeps running)")
+	cmd.Flags().BoolVar(&rf.wait, "wait", false, "with -d: wait for the guest ready marker before returning (exit 1 on timeout)")
+	cmd.Flags().BoolVar(&rf.create, "create", false, "create the workspace directory if it does not exist")
+	cmd.Flags().BoolVarP(&rf.clone, "clone", "l", false, "clone the workspace git repo into the guest (host tree stays read-only)")
+	cmd.Flags().BoolVarP(&rf.autostart, "autostart", "a", false, "start this VM automatically at boot (systemd user service)")
+	cmd.Flags().StringVarP(&rf.sshKey, "ssh-key", "i", "", "pubkey file for ssh access (default: auto-detect ~/.ssh/*.pub)")
+	cmd.Flags().StringVarP(&rf.sshUser, "ssh-user", "u", "guest", "guest user")
+	cmd.Flags().VarP(&rf.fwdFlags, "forward", "p", "host:guest[/proto] port forward (repeatable)")
+	cmd.Flags().BoolVarP(&rf.rm, "rm", "r", false, "throwaway: ephemeral snapshot + remove all state when the session ends")
+	cmd.Flags().BoolVar(&rf.allowSensitive, "allow-sensitive", false, "allow a workspace overlapping host state/config/credential dirs (~/.ssh, ~/.config/microvm, state)")
+	cmd.Flags().BoolVarP(&rf.console, "console", "s", false, "attach the serial console instead of ssh")
+	cmd.Flags().BoolVar(&rf.timeFlag, "time", false, "print boot timing")
+	cmd.Flags().StringVar(&rf.shared, "shared", "", "workspace dir (default: current dir; a positional path also works)")
+	cmd.Flags().StringVarP(&rf.workdir, "workdir", "w", "", "directory to start the session in (relative to the workspace)")
+	cmd.Flags().VarP(&rf.envFlags, "env", "e", "environment variable KEY=VALUE (or bare KEY: value from host env) for the session (repeatable)")
+	cmd.Flags().Var(&rf.envFiles, "env-file", "env file with KEY=VALUE lines for the session (repeatable)")
+	cmd.Flags().Var(&rf.mountFlags, "mount", "extra workspace HOST[:TARGET][:ro] (repeatable)")
+	cmd.Flags().StringVar(&rf.egress, "egress", "", "host egress policy: open|balanced|deny (default open; broker lands in P1)")
+	cmd.Flags().StringArrayVar(&rf.allowFlags, "allow", nil, "egress allow rule host[:port] or CIDR[:port] (repeatable)")
+	cmd.Flags().StringArrayVar(&rf.denyFlags, "deny", nil, "egress deny rule host[:port] or CIDR[:port] (repeatable, wins over --allow)")
+	return cmd
+}
+
+func newCreateCmd() *cobra.Command {
+	cmd := newRunCmd()
+	cmd.Use = "create"
+	cmd.Hidden = true
+	cmd.Short = "Alias for `run -d`"
+	cmd.PreRun = func(cmd *cobra.Command, args []string) {
+		// Equivalent to `run -d`: force detach unless explicitly set.
+		_ = cmd.Flags().Set("detach", "true")
+	}
+	return cmd
+}
+
+func runRun(args []string, rf *runFlags, flagSet map[string]bool) error {
+	// Cobra has already parsed flags (interspersed); args are positionals
+	// only, with `--` consumed. Guest command tokens are therefore
+	// positionals after the workspace, handled by classifyRunPositional.
+	posArgs := args
+	cmdArgs := []string{}
+	detach := rf.detach
+
+	e, err := newEngine()
+	if err != nil {
+		return err
+	}
+	workspace, extraMounts, cmdTokens, posTemplate, err := classifyRunPositional(posArgs, e.Loaded.FindTemplate)
+	if err != nil {
+		return err
+	}
+	explicitShell := false
+	if workspace == "" {
+		if rf.shared != "" {
+			workspace = rf.shared
+		} else {
+			cwd, err := os.Getwd()
+			if err != nil {
+				return err
+			}
+			workspace = cwd
+		}
+	}
+	ws, err := config.ExpandPath(workspace)
+	if err != nil {
+		return err
+	}
+	if fi, serr := os.Stat(ws); serr != nil {
+		if !rf.create {
+			return fmt.Errorf("workspace %s does not exist (pass --create to create it)", ws)
+		}
+		if err := os.MkdirAll(ws, 0o755); err != nil {
+			return fmt.Errorf("create workspace %s: %w", ws, err)
+		}
+	} else if !fi.IsDir() {
+		return fmt.Errorf("workspace %s is not a directory", ws)
+	}
+	if detach {
+		switch {
+		case rf.rm:
+			return usageErr("-d and --rm conflict: a detached VM is kept running, --rm removes it at session end")
+		case rf.console:
+			return usageErr("-d and --console conflict: detach returns immediately, console attaches")
+		case len(cmdArgs) > 0:
+			return usageErr("-d with a guest command after -- is not supported: use --wait, or attach later")
+		case len(cmdTokens) > 0 && !(len(cmdTokens) == 1 && cmdTokens[0] == "shell"):
+			// A positional template (`run -d opencode .`) and the
+			// explicit-shell marker (`run -d shell .`) are allowed —
+			// they only select a preset / interactive shell; guest
+			// command tokens are not.
+			return usageErr("-d with a positional guest command is not supported: use --wait, or attach later")
+		}
+	}
+	// command: args after -- win; else positional non-path tokens; else the
+	// agent binary (when an agent was given); else interactive shell. Each
+	// argument is shell-quoted so boundaries survive the guest shell.
+	var command string
+	if len(cmdArgs) > 0 {
+		command = quoteArgs(cmdArgs)
+	} else if len(cmdTokens) > 0 {
+		if len(cmdTokens) == 1 && cmdTokens[0] == "shell" {
+			explicitShell = true // the "shell" token means: interactive shell
+			command = ""
+		} else if posTemplate != "" {
+			command = quoteArgs(cmdTokens)
+		} else {
+			command = quoteArgs(cmdTokens)
+		}
+	}
+
+	vmName := rf.name
+	if vmName == "" {
+		vmName = filepath.Base(ws)
+		if vmName == "" || vmName == "." || vmName == string(filepath.Separator) {
+			return fmt.Errorf("cannot derive a name from %q — pass --name", ws)
+		}
+	}
+	if verr := validateName(vmName); verr != nil {
+		return verr
+	}
+
+	st := vm.LoadState(vmName)
+	wasRunning := st != nil && st.Running()
+	exists := vmDefined(e, vmName) || st != nil
+
+	if !exists {
+		// create: build the spec, persist it, inject in-memory for this start.
+		// Only fields set explicitly are stored in spec.yaml; everything else
+		// is resolved later by Loaded.Merge (built-in -> global defaults ->
+		// project defaults -> spec), so configured `defaults:` are not
+		// shadowed by flag defaults baked in here.
+		// default: same absolute path on host and guest.
+		spec := config.Spec{Shared: &ws, SharedAtHost: boolPtr(true)}
+		// Env precedence (flag > MICROVM_* env > project > global > built-ins).
+		if !flagSet["cpus"] && !flagSet["c"] {
+			if v, ok := os.LookupEnv("MICROVM_CPUS"); ok && v != "" {
+				if n, cerr := strconv.Atoi(v); cerr == nil && n >= 1 {
+					rf.cpus = n
+					flagSet["cpus"] = true
+				}
+			}
+		}
+		if !flagSet["mem"] && !flagSet["m"] {
+			if v, ok := os.LookupEnv("MICROVM_MEM"); ok && v != "" {
+				rf.memS = v
+				flagSet["mem"] = true
+			}
+		}
+		if !flagSet["base"] {
+			if v, ok := os.LookupEnv("MICROVM_BASE"); ok && v != "" {
+				rf.base = v
+				flagSet["base"] = true
+			}
+		}
+		if !flagSet["template"] && !flagSet["t"] && !flagSet["use"] {
+			if v, ok := os.LookupEnv("MICROVM_TEMPLATE"); ok && v != "" {
+				rf.tmpl = v
+				flagSet["template"] = true
+			}
+		}
+		if flagSet["template"] || flagSet["t"] || flagSet["use"] {
+			for _, part := range strings.Split(rf.tmpl, ",") {
+				part = strings.TrimSpace(part)
+				if part != "" {
+					spec.Use.Items = append(spec.Use.Items, part)
+				}
+			}
+			spec.Use.Set = true
+		}
+		if posTemplate != "" {
+			if !containsStr(spec.Use.Items, posTemplate) {
+				spec.Use.Items = append(spec.Use.Items, posTemplate)
+			}
+			spec.Use.Set = true
+		}
+		if flagSet["base"] {
+			spec.Base = rf.base
+		}
+		if flagSet["cpus"] || flagSet["c"] {
+			c := rf.cpus
+			spec.CPUs = &c
+		}
+		if flagSet["mem"] || flagSet["m"] {
+			mem, perr := config.ParseSize(rf.memS)
+			if perr != nil {
+				return perr
+			}
+			spec.Mem = m2s(int(mem))
+		}
+		if flagSet["max-mem"] || flagSet["M"] {
+			maxMem, perr := config.ParseSize(rf.maxMemS)
+			if perr != nil {
+				return perr
+			}
+			spec.MaxMem = m2s(int(maxMem))
+		}
+		if flagSet["vpn"] || flagSet["v"] {
+			spec.VPN = strPtr(rf.vpn)
+		}
+		if flagSet["init"] {
+			spec.Init = strPtr(rf.initMode)
+		}
+		var forwards []config.Forward
+		for _, f := range rf.fwdFlags {
+			parsed, perr := parseForward(f)
+			if perr != nil {
+				return perr
+			}
+			forwards = append(forwards, parsed)
+		}
+		if len(forwards) > 0 {
+			spec.Forwards = forwards
+		}
+		keys, kerr := resolveSSHKeys(rf.sshKey)
+		if kerr != nil {
+			return kerr
+		}
+		if len(keys) == 0 {
+			fmt.Fprintf(os.Stderr, "warning: no ssh public key found — pass --ssh-key <pub> for ssh access\n")
+		}
+		// SSH keys are runtime discovery (auto-detected ~/.ssh/*.pub), not a
+		// default — always stored. The user is only stored when explicit, so
+		// defaults: ssh.user still applies.
+		spec.SSH = &config.SSHSpec{Keys: keys}
+		if flagSet["ssh-user"] || flagSet["u"] {
+			spec.SSH.User = rf.sshUser
+		}
+		if rf.from != "" {
+			spec.From = rf.from
+		}
+		if flagSet["group"] {
+			spec.Group = strPtr(rf.group)
+		}
+		var allMounts []config.Mount
+		allMounts = append(allMounts, extraMounts...)
+		for _, f := range rf.mountFlags {
+			m, merr := config.ParseMountString(f)
+			if merr != nil {
+				return fmt.Errorf("invalid --mount %q: %w", f, merr)
+			}
+			allMounts = append(allMounts, m)
+		}
+		if len(allMounts) > 0 {
+			spec.Mounts = allMounts
+		}
+		if rf.clone {
+			spec.SharedMode = strPtr("clone")
+		}
+		if rf.wgConf != "" {
+			spec.VpnConf = strPtr(rf.wgConf)
+		}
+		if rf.rm {
+			spec.Ephemeral = boolPtr(true)
+		}
+		if rf.autostart {
+			spec.Autostart = boolPtr(true)
+		}
+		if rf.allowSensitive {
+			spec.AllowSensitive = boolPtr(true)
+		}
+		if flagSet["egress"] {
+			spec.Egress = strPtr(rf.egress)
+		}
+		if len(rf.allowFlags) > 0 {
+			spec.EgressAllow = rf.allowFlags
+		}
+		if len(rf.denyFlags) > 0 {
+			spec.EgressDeny = rf.denyFlags
+		}
+		// Validate the merged spec before persisting anything: an
+		// invalid spec must not lock the name (a later `run` would see
+		// `exists` and ignore the flags).
+		if e.Loaded.Adhoc == nil {
+			e.Loaded.Adhoc = &config.File{Path: "(ad-hoc run)", VMs: map[string]config.Spec{}}
+		}
+		e.Loaded.Adhoc.VMs[vmName] = spec
+		if _, verr := e.Loaded.Merge(vmName); verr != nil {
+			delete(e.Loaded.Adhoc.VMs, vmName)
+			return verr
+		}
+		if serr := config.SaveVMState(vmName, spec); serr != nil {
+			delete(e.Loaded.Adhoc.VMs, vmName)
+			return serr
+		}
+		if rf.autostart {
+			if aerr := enableAutostart(vmName); aerr != nil {
+				fmt.Fprintf(os.Stderr, "autostart: %v\n", aerr)
+			}
+		}
+	}
+
+	startedByUs := false
+	if !wasRunning {
+		injectTsAuthkey(e, vmName)
+		st, err = e.Start(vmName, vm.StartOptions{Time: rf.timeFlag})
+		if err != nil {
+			return err
+		}
+		startedByUs = true
+		if !exists {
+			e.Logf("created sandbox %q (workspace %s)", vmName, ws)
+		}
+	}
+	// Any error after a successful Start (not ready, env, session) must
+	// not leave the VM running: clean up on return unless detached.
+	// cleanedUp guards against double cleanup: the explicit block after
+	// runSession also cleans up (os.Exit below skips defers), and the
+	// defer must then stay out of the way instead of re-stopping/removing.
+	cleanedUp := false
+	if startedByUs && !detach {
+		defer func() {
+			if cleanedUp {
+				return
+			}
+			cleanedUp = true
+			if rf.rm {
+				if rerr := e.Rm(vmName, false); rerr != nil {
+					fmt.Fprintf(os.Stderr, "rm: %v\n", rerr)
+				}
+				if rf.autostart {
+					disableAutostart(vmName)
+				}
+			} else if serr := e.Stop(vmName); serr != nil {
+				fmt.Fprintf(os.Stderr, "stop: %v\n", serr)
+			} else if isAdhocVM(e, vmName) {
+				disableAutostart(vmName)
+				fmt.Printf("VM %q stopped and removed\n", vmName)
+			} else {
+				fmt.Printf("VM %q stopped\n", vmName)
+			}
+		}()
+	}
+	if exists && len(flagSet) > 0 {
+		// An existing sandbox keeps its stored spec; creation flags
+		// would silently do nothing — whether it was already running
+		// or we just started it.
+		names := make([]string, 0, len(flagSet))
+		for n := range flagSet {
+			names = append(names, n)
+		}
+		sort.Strings(names)
+		fmt.Fprintf(os.Stderr, "warning: sandbox %q already exists — ignoring flags: %s (microvm rm %s to recreate)\n", vmName, strings.Join(names, ", "), vmName)
+	}
+
+	if detach {
+		// -d returns as soon as QEMU is up; --wait additionally blocks
+		// until the guest reports MICROVM_READY (exit 1 on timeout).
+		if rf.wait && !waitGuestReady(vmName, 25*time.Second) {
+			return guestNotReadyErr(vmName)
+		}
+		fmt.Printf("VM %q running (ssh: microvm ssh %s, port %d)\n", vmName, vmName, st.SSHPort)
+		return nil
+	}
+
+	// wait for the guest to finish booting (sshd up) before attaching.
+	if !detach && !waitGuestReady(vmName, 25*time.Second) {
+		return guestNotReadyErr(vmName)
+	}
+	if !detach {
+		fmt.Printf("VM %q running (ssh: microvm ssh %s, port %d)\n", vmName, vmName, st.SSHPort)
+	}
+
+	// attach an interactive session in the VM's workspace, then clean up.
+	// (use the VM's resolved workspace, not the cwd — a reconnect from another
+	// directory still lands in the sandbox's own workspace.)
+	v, merr := e.Loaded.Merge(vmName)
+	if merr != nil {
+		return merr
+	}
+	// Default to the template's command when none was given.
+	if !explicitShell && command == "" && v.Command != "" {
+		command = v.Command
+	}
+	// Positional template (`run opencode .`) runs the template's own
+	// command, not the VM's merged default.
+	if posTemplate != "" && len(cmdArgs) == 0 && len(cmdTokens) == 0 {
+		if t, ok := e.Loaded.FindTemplate(posTemplate); ok && t.Command != nil && *t.Command != "" {
+			command = *t.Command
+		}
+	}
+	// env_file: from config (defaults + VM) first; CLI
+	// --env-file then -e override it. Template env entries sit below both.
+	sessionEnv, envErr := mergeSessionEnv(v.EnvFiles, rf.envFiles, resolveBareSecrets(v, rf.envFlags))
+	sessionEnv = withTemplateEnv(v, sessionEnv)
+	if envErr != nil {
+		return envErr
+	}
+	if serr := checkEgressSecretLiterals(v, sessionEnv); serr != nil {
+		return serr
+	}
+	exitCode, aerr := runSession(e, vmName, sessionOpts{
+		workspace: guestWorkspace(v), workdir: rf.workdir, command: command,
+		// Only force a PTY when stdin is a terminal: `ssh -t` in a script or
+		// pipe (e.g. `run opencode . -- opencode run ...`) fails or breaks
+		// output capture. runSession still allocates one for a bare shell.
+		tty: term.IsTerminal(int(os.Stdin.Fd())), env: sessionEnv, console: rf.console,
+	})
+
+	// Explicit cleanup here (not only in the defer) because os.Exit below
+	// skips defers; the defer above covers error returns before this point.
+	cleanedUp = true
+	if rf.rm {
+		if rerr := e.Rm(vmName, false); rerr != nil {
+			fmt.Fprintf(os.Stderr, "rm: %v\n", rerr)
+		}
+		if rf.autostart {
+			disableAutostart(vmName)
+		}
+		fmt.Printf("VM %q removed (throwaway session)\n", vmName)
+	} else if !wasRunning {
+		// we started it → stop it when the session ends (transient default).
+		// Ad-hoc VMs are removed entirely by Stop; config VMs keep state.
+		if serr := e.Stop(vmName); serr != nil {
+			fmt.Fprintf(os.Stderr, "stop: %v\n", serr)
+		} else if isAdhocVM(e, vmName) {
+			disableAutostart(vmName)
+			fmt.Printf("VM %q stopped and removed\n", vmName)
+		} else {
+			fmt.Printf("VM %q stopped\n", vmName)
+		}
+	}
+	if aerr != nil {
+		return aerr
+	}
+	if exitCode != 0 {
+		os.Exit(exitCode)
+	}
+	return nil
+}
+
+// guestWorkspace returns the path the workspace is mounted at INSIDE the guest:
+// the host's absolute path for shared_at_host VMs, /workspace otherwise, "" when
+// the VM has no shared dir.
+
+func guestWorkspace(v *config.VM) string {
+	if v == nil || v.Shared == "" {
+		return ""
+	}
+	if v.SharedAtHost {
+		return v.Shared
+	}
+	return "/workspace"
+}
+
+// sessionOpts controls an interactive/command session into a running VM.
