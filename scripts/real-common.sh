@@ -43,13 +43,26 @@ preflight_common() {
 
   # Capture the real cache and Go caches BEFORE redirecting HOME, so
   # make build neither re-downloads the toolchain nor pollutes WORK
-  # with read-only module files that cleanup cannot remove.
+  # with read-only module files that cleanup cannot remove. The
+  # build and image builds run with the real HOME: podman would
+  # otherwise create root-owned container storage under the fake
+  # home that cleanup cannot remove.
   REAL_CACHE="${XDG_CACHE_HOME:-$HOME/.cache}"
   REAL_GOCACHE="${GOCACHE:-$HOME/.cache/go-build}"
   REAL_GOPATH="${GOPATH:-$HOME/go}"
-  WORK="$(mktemp -d /tmp/microvm-real.XXXXXX)"
   export XDG_CACHE_HOME="$REAL_CACHE"
   export GOCACHE="$REAL_GOCACHE" GOPATH="$REAL_GOPATH"
+  echo "== build"
+  make -C "$ROOT" build >/dev/null || { echo "FAIL: make build"; exit 1; }
+  for tpl in "$@"; do
+    echo "== image: $tpl"
+    "$SCRIPT_DIR/build-image.sh" "$tpl" guest "$(id -u)" "$(id -g)" >/dev/null \
+      || { echo "FAIL: build-image.sh $tpl"; exit 1; }
+  done
+  [ -x "$ROOT/microvm" ] || { echo "FAIL: ./microvm not built"; exit 1; }
+  BIN="$ROOT/microvm"
+
+  WORK="$(mktemp -d /tmp/microvm-real.XXXXXX)"
   export HOME="$WORK/home"
   export XDG_CONFIG_HOME="$WORK/config"
   export XDG_STATE_HOME="$WORK/state"
@@ -68,15 +81,6 @@ defaults:
       - $WORK/testkey.pub
 EOF
 
-  echo "== build"
-  make -C "$ROOT" build >/dev/null || { echo "FAIL: make build"; exit 1; }
-  for tpl in "$@"; do
-    echo "== image: $tpl"
-    "$SCRIPT_DIR/build-image.sh" "$tpl" guest "$(id -u)" "$(id -g)" >/dev/null \
-      || { echo "FAIL: build-image.sh $tpl"; exit 1; }
-  done
-  [ -x "$ROOT/microvm" ] || { echo "FAIL: ./microvm not built"; exit 1; }
-  BIN="$ROOT/microvm"
 }
 
 register_vm() { RUN_VMS+=("$1"); }
