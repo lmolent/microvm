@@ -41,15 +41,32 @@ preflight_common() {
   command -v qemu-system-x86_64 >/dev/null || { echo "FAIL: qemu-system-x86_64 not on PATH"; exit 1; }
   command -v python3 >/dev/null || { echo "FAIL: python3 not on PATH"; exit 1; }
 
-  # Capture the real cache BEFORE redirecting HOME.
+  # Capture the real cache and Go caches BEFORE redirecting HOME, so
+  # make build neither re-downloads the toolchain nor pollutes WORK
+  # with read-only module files that cleanup cannot remove.
   REAL_CACHE="${XDG_CACHE_HOME:-$HOME/.cache}"
+  REAL_GOCACHE="${GOCACHE:-$HOME/.cache/go-build}"
+  REAL_GOPATH="${GOPATH:-$HOME/go}"
   WORK="$(mktemp -d /tmp/microvm-real.XXXXXX)"
   export XDG_CACHE_HOME="$REAL_CACHE"
+  export GOCACHE="$REAL_GOCACHE" GOPATH="$REAL_GOPATH"
   export HOME="$WORK/home"
   export XDG_CONFIG_HOME="$WORK/config"
   export XDG_STATE_HOME="$WORK/state"
   mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_STATE_HOME"
   ssh-keygen -t ed25519 -N '' -f "$WORK/testkey" -q
+  # Global config carries the test SSH key: ssh.keys is a host-facing
+  # field that project configs may not set (it is stripped there).
+  mkdir -p "$XDG_CONFIG_HOME/microvm"
+  cat > "$XDG_CONFIG_HOME/microvm/config.yaml" <<EOF
+version: 1
+defaults:
+  ssh:
+    user: guest
+    port: auto
+    keys:
+      - $WORK/testkey.pub
+EOF
 
   echo "== build"
   make -C "$ROOT" build >/dev/null || { echo "FAIL: make build"; exit 1; }
