@@ -91,7 +91,17 @@ func newGWCmd() *cobra.Command {
 						return serr
 					}
 				}
-				fmt.Fprintf(os.Stderr, "gateway %s is up — connect interactively (openconnect -b) or use `microvm ssh %s`\n", args[0], args[0])
+				fmt.Fprintf(os.Stderr, "gateway %s is up — running the generated connect script (answer PIN/OTP when prompted)\n", args[0])
+				code, serr := runSession(e, args[0], sessionOpts{
+					tty:     true,
+					command: "sudo /usr/local/sbin/microvm-gw-connect",
+				})
+				if serr != nil {
+					return serr
+				}
+				if code != 0 {
+					return fmt.Errorf("gateway connect exited %d", code)
+				}
 				return nil
 			},
 		},

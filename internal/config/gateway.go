@@ -16,6 +16,7 @@ type GatewaySpec struct {
 	CSDWrapper       string   `yaml:"csd_wrapper"`       // host path to CSD wrapper script
 	Auth             string   `yaml:"auth"`              // otp | saml
 	ServerCerts      []string `yaml:"servercert"`        // PEM files pinned for the server
+	ServerCertPins   []string `yaml:"servercert_pins"`   // pin-sha256:<hash> values
 	Routes           []string `yaml:"routes"`            // CIDRs installed via ip r replace
 	ReconnectTimeout int      `yaml:"reconnect_timeout"` // seconds
 	ForceDPD         *bool    `yaml:"force_dpd"`

@@ -451,6 +451,14 @@ func (e *Engine) stageMounts(w *startWork) (err error) {
 			return err
 		}
 	}
+	if vm.Gateway != nil {
+		if err := stage("/usr/local/sbin/microvm-vpnc-script", []byte(gatewayVPNCScript(vm.Gateway)), 0o755); err != nil {
+			return err
+		}
+		if err := stage("/usr/local/sbin/microvm-gw-connect", []byte(gatewayConnectScript(vm.Gateway)), 0o755); err != nil {
+			return err
+		}
+	}
 	type dirMount struct{ host, to, mode string }
 	var dirMounts []dirMount
 	for _, m := range vm.Mounts {
@@ -978,6 +986,66 @@ while true; do
   fi
 done
 `
+
+// gatewayVPNCScript builds the vpnc-script wrapper for a gateway:
+// split-include routes from gateway.routes, guest subnet + Headscale
+// prefixes preserved on eth0, VPN DNS written to
+// /run/microvm-gw/resolv.conf (never /etc/resolv.conf).
+func gatewayVPNCScript(g *config.GatewaySpec) string {
+	var b strings.Builder
+	b.WriteString("#!/bin/sh\n# microvm gateway vpnc-script (generated from gateway: block)\n")
+	b.WriteString("mkdir -p /run/microvm-gw\n")
+	b.WriteString("RESOLV_CONF=/run/microvm-gw/resolv.conf\n")
+	if len(g.Routes) > 0 {
+		fmt.Fprintf(&b, "export CISCO_SPLIT_INC=%d\n", len(g.Routes))
+		for i, cidr := range g.Routes {
+			_, ipnet, err := net.ParseCIDR(cidr)
+			if err != nil {
+				continue
+			}
+			ones, _ := ipnet.Mask.Size()
+			fmt.Fprintf(&b, "export CISCO_SPLIT_INC_%d_ADDR=%s\n", i, ipnet.IP.To4().String())
+			fmt.Fprintf(&b, "export CISCO_SPLIT_INC_%d_MASK=%s\n", i, net.IP(ipnet.Mask).String())
+			fmt.Fprintf(&b, "export CISCO_SPLIT_INC_%d_MASKLEN=%d\n", i, ones)
+		}
+	}
+	b.WriteString(". /usr/share/vpnc-scripts/vpnc-script\n")
+	// Preserve guest subnet + Headscale prefixes on eth0 after the
+	// tunnel routes are installed.
+	b.WriteString("ip r replace 10.0.2.0/24 dev eth0\n")
+	b.WriteString("ip r replace 100.64.0.0/10 dev eth0\n")
+	return b.String()
+}
+
+// gatewayConnectScript builds the interactive openconnect launcher for
+// a gateway VM (flags from the gateway: block).
+func gatewayConnectScript(g *config.GatewaySpec) string {
+	var b strings.Builder
+	b.WriteString("#!/bin/sh\n# microvm gateway connect (generated from gateway: block)\n")
+	args := []string{"openconnect", "--syslog", "--no-deflate"}
+	if g.ReconnectTimeout > 0 {
+		args = append(args, fmt.Sprintf("--reconnect-timeout %d", g.ReconnectTimeout))
+	}
+	if g.ForceDPD != nil && *g.ForceDPD {
+		args = append(args, "--force-dpd=9")
+	}
+	if g.User != "" {
+		args = append(args, "-u", g.User)
+	}
+	if g.AuthGroup != "" {
+		args = append(args, "--authgroup="+g.AuthGroup)
+	}
+	if g.OS != "" {
+		args = append(args, "--os="+g.OS)
+	}
+	for _, pin := range g.ServerCertPins {
+		args = append(args, "--servercert", "pin-sha256:"+pin)
+	}
+	args = append(args, "-i", g.Iface, "-s", "/usr/local/sbin/microvm-vpnc-script", "-b")
+	args = append(args, g.Server)
+	b.WriteString(strings.Join(args, " ") + " \"$@\"\n")
+	return b.String()
+}
 
 // stagedFileFor returns the staged filename whose manifest entry
 // targets guestPath, or "" when nothing was staged there yet.
