@@ -18,9 +18,10 @@ import (
 // dials the gateway node's SOCKS5 proxy through the tailnet.
 //
 // Setup (see scripts/tsnet-test.sh):
-//   headscale serve -c <config>   # embedded DERP, prefixes 100.64.0.0/10
-//   headscale users create lm
-//   headscale preauthkeys create --user 1 --reusable --expiration 24h
+//
+//	headscale serve -c <config>   # embedded DERP, prefixes 100.64.0.0/10
+//	headscale users create lm
+//	headscale preauthkeys create --user 1 --reusable --expiration 24h
 func TestTsnetDialAgainstLocalHeadscale(t *testing.T) {
 	url := os.Getenv("HEADSCALE_URL")
 	key := os.Getenv("HEADSCALE_AUTHKEY")
