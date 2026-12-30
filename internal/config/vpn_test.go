@@ -240,7 +240,6 @@ func TestTailscaleFlags(t *testing.T) {
 		ExitNode:          "100.64.0.1",
 		AdvertiseRoutes:   []string{"10.1.0.0/16", "192.168.0.0/24"},
 		AdvertiseExitNode: boolPtr(true),
-		Tags:              []string{"server", "tag:db"},
 	}
 	got := spec.TailscaleFlags()
 	want := []string{
@@ -249,7 +248,6 @@ func TestTailscaleFlags(t *testing.T) {
 		"--exit-node=100.64.0.1",
 		"--advertise-routes=10.1.0.0/16,192.168.0.0/24",
 		"--advertise-exit-node",
-		"--tags=tag:server,tag:db",
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("flags = %v, want %v", got, want)

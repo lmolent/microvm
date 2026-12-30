@@ -31,7 +31,7 @@ type VPNConfig struct {
 var vpnSubKeys = map[string]map[string]bool{
 	"openconnect": {"protocol": true, "iface": true, "server": true, "user": true, "authgroup": true, "os": true, "token_mode": true, "stokenrc": true, "csd_wrapper": true, "auth": true, "servercert": true, "servercert_pins": true, "routes": true, "reconnect_timeout": true, "force_dpd": true, "password_stdin": true},
 	"wg":          {"vpn_conf": true},
-	"tailscale":   {"login_server": true, "accept_routes": true, "exit_node": true, "advertise_routes": true, "advertise_exit_node": true, "tags": true},
+	"tailscale":   {"login_server": true, "accept_routes": true, "exit_node": true, "advertise_routes": true, "advertise_exit_node": true},
 	"ocserv":      {},
 }
 
@@ -218,11 +218,15 @@ type TailscaleSpec struct {
 	ExitNode          string   `yaml:"exit_node"`           // peer IP/hostname for exit-node routing
 	AdvertiseRoutes   []string `yaml:"advertise_routes"`    // CIDRs to advertise
 	AdvertiseExitNode *bool    `yaml:"advertise_exit_node"` // offer this node as exit node
-	Tags              []string `yaml:"tags"`                // --tags=tag:x,tag:y
+	// Tags are deliberately not part of the config: they come from the
+	// preauth key (or `headscale nodes tag` after registration), never
+	// from the client. --advertise-tags with an auth key is rejected.
 }
 
 // TailscaleFlags renders the spec as `tailscale up` flag lines (one per
-// line) for the hostvpn ts-flags file.
+// line) for the hostvpn ts-flags file. It never emits --advertise-tags:
+// tags come from the preauth key, and Headscale rejects the flag on
+// auth-key registration.
 func (t *TailscaleSpec) TailscaleFlags() []string {
 	if t == nil {
 		return nil
@@ -242,17 +246,6 @@ func (t *TailscaleSpec) TailscaleFlags() []string {
 	}
 	if t.AdvertiseExitNode != nil && *t.AdvertiseExitNode {
 		out = append(out, "--advertise-exit-node")
-	}
-	if len(t.Tags) > 0 {
-		prefixed := make([]string, 0, len(t.Tags))
-		for _, tag := range t.Tags {
-			if strings.HasPrefix(tag, "tag:") {
-				prefixed = append(prefixed, tag)
-			} else {
-				prefixed = append(prefixed, "tag:"+tag)
-			}
-		}
-		out = append(out, "--tags="+strings.Join(prefixed, ","))
 	}
 	return out
 }

@@ -621,6 +621,11 @@ never baked in; they are delivered read-only via the `hostvpn` 9p share at
   autostarts and `tailscale up` joins unattended; state persists
   in the VM overlay across restarts. Without a key, run `sudo tailscale up`
   once in the guest (login URL on the serial console).
+  Tailscale tags are **not** part of the config: they come from a tagged
+  preauth key (`headscale preauthkeys create --tags tag:<name> --reusable`,
+  stored per VM with `microvm secret set TS_AUTHKEY --vm <name>`), or are
+  assigned after registration with `headscale nodes tag -i <id> -t tag:<name>`.
+  Sending `--advertise-tags` with an auth key is rejected by Headscale.
 - `vpn.openconnect` — tools only; connect manually
   (`sudo openconnect --protocol=fortinet <server>`).
 
