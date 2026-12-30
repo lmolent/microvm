@@ -18,12 +18,28 @@ type QGAClient struct {
 	timeout time.Duration // per-operation read deadline
 }
 
-// AgentInfo is the guest-info result. SupportedCommands is the flattened
-// host-side list of command names; on the wire each command is an object
-// with name/enabled/success-response (see Info).
+// SupportedCommand is one entry of guest-info's supported_commands:
+// a command may be listed yet disabled (e.g. guest-get-load on an
+// older guest), so callers must gate on Enabled, not mere presence.
+type SupportedCommand struct {
+	Name    string `json:"name"`
+	Enabled bool   `json:"enabled"`
+}
+
+// AgentInfo is the guest-info result.
 type AgentInfo struct {
-	Version           string   `json:"version"`
-	SupportedCommands []string // flattened from wire objects; see Info()
+	Version           string             `json:"version"`
+	SupportedCommands []SupportedCommand `json:"supported_commands"`
+}
+
+// CommandEnabled reports whether name is listed and enabled.
+func (info AgentInfo) CommandEnabled(name string) bool {
+	for _, cmd := range info.SupportedCommands {
+		if cmd.Name == name {
+			return cmd.Enabled
+		}
+	}
+	return false
 }
 
 // IPAddr is one address assigned to an interface.
@@ -201,22 +217,12 @@ func (c *QGAClient) Close() {
 	}
 }
 
-// Info returns the guest-info result (agent version and supported commands).
-// The wire format nests each supported command as an object; SupportedCommands
-// keeps just the names.
+// Info returns the guest-info result (agent version and supported commands),
+// preserving each command's enabled flag from the wire.
 func (c *QGAClient) Info() (AgentInfo, error) {
-	var raw struct {
-		Version           string `json:"version"`
-		SupportedCommands []struct {
-			Name string `json:"name"`
-		} `json:"supported_commands"`
-	}
-	if err := c.call("guest-info", &raw); err != nil {
+	var info AgentInfo
+	if err := c.call("guest-info", &info); err != nil {
 		return AgentInfo{}, err
-	}
-	info := AgentInfo{Version: raw.Version}
-	for _, sc := range raw.SupportedCommands {
-		info.SupportedCommands = append(info.SupportedCommands, sc.Name)
 	}
 	return info, nil
 }

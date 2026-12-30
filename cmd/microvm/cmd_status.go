@@ -2,10 +2,8 @@ package main
 
 import (
 	"fmt"
-	"net"
 	"os"
 	"path/filepath"
-	"slices"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -14,6 +12,10 @@ import (
 	"microvm/internal/qemu"
 	"microvm/internal/vm"
 )
+
+// dialQGA is a package-level seam for tests: a fake QGA unix-socket
+// server can be substituted without touching production dialing.
+var dialQGA = qemu.DialQGA
 
 func newStatusCmd() *cobra.Command {
 	var jsonFlag bool
@@ -89,16 +91,16 @@ func runStatus(name string, jsonFlag bool, outFmt string) error {
 	}
 	st := vm.LoadState(name)
 	if st != nil && st.Running() {
-		return runStatusRunning(name, e, st, format)
+		return runStatusRunning(name, st, format)
 	}
 	return runStatusStopped(name, e, st, format)
 }
 
-func runStatusRunning(name string, e *vm.Engine, st *vm.State, format string) error {
+func runStatusRunning(name string, st *vm.State, format string) error {
 	if st.QGAPath == "" {
 		return fmt.Errorf("VM %q has no guest agent device (machine: microvm or image predating QGA support)", name)
 	}
-	client, err := qemu.DialQGA(st.QGAPath, 3*time.Second)
+	client, err := dialQGA(st.QGAPath, 3*time.Second)
 	if err != nil {
 		return fmt.Errorf("guest agent did not respond: rebuild the guest image (make image): %w", err)
 	}
@@ -108,13 +110,14 @@ func runStatusRunning(name string, e *vm.Engine, st *vm.State, format string) er
 	if err != nil {
 		return fmt.Errorf("guest agent info: %w", err)
 	}
-	// Do not marshal AgentInfo: it has no JSON tags. Only its
-	// SupportedCommands list is used, to gate optional commands.
+	// Routes and load are optional: gate on enabled (a command may be
+	// listed but disabled) and treat failures as best-effort like
+	// hostname, so a missing/disabled/transiently failing optional
+	// command never kills the whole report (route stays false, load
+	// is omitted) and the baseline below is still saved.
 	var routes []qemu.Route
-	if slices.Contains(info.SupportedCommands, "guest-network-get-route") {
-		if routes, err = client.NetworkRoutes(); err != nil {
-			return fmt.Errorf("guest network routes: %w", err)
-		}
+	if info.CommandEnabled("guest-network-get-route") {
+		routes, _ = client.NetworkRoutes()
 	}
 	ifaces, err := client.NetworkInterfaces()
 	if err != nil {
@@ -124,24 +127,18 @@ func runStatusRunning(name string, e *vm.Engine, st *vm.State, format string) er
 	hostname, _ := client.HostName()
 
 	var load *statusLoad
-	if slices.Contains(info.SupportedCommands, "guest-get-load") {
-		raw, err := client.Load()
-		if err != nil {
-			return fmt.Errorf("guest load: %w", err)
+	if info.CommandEnabled("guest-get-load") {
+		if raw, lerr := client.Load(); lerr == nil {
+			load = &statusLoad{Load1m: raw.Load1m, Load5m: raw.Load5m, Load15m: raw.Load15m}
 		}
-		load = &statusLoad{Load1m: raw.Load1m, Load5m: raw.Load5m, Load15m: raw.Load15m}
 	}
 
+	// The boot-time snapshot in State is authoritative: QGAPath and
+	// the snapshot fields were added together, so any state reaching
+	// here (past the QGAPath check) has one. Re-deriving from live
+	// config would let post-boot edits (or a broken/deleted config)
+	// change expectations mid-run.
 	expects := vm.ExpectationsFromState(st)
-	if len(expects.VPN) == 0 {
-		// Old state.json without a boot-time snapshot: fall back to
-		// the live merged definition.
-		merged, merr := e.Loaded.Merge(name)
-		if merr != nil {
-			return merr
-		}
-		expects = vm.ExpectationsFromVM(merged)
-	}
 
 	prev := vm.LoadBaseline(name)
 	if !prev.StartedAt.Equal(st.StartedAt) {
@@ -175,13 +172,14 @@ func runStatusStopped(name string, e *vm.Engine, st *vm.State, format string) er
 		}
 		return printStatusReport(format, stoppedStatusReport(name, vm.ExpectationsFromVM(merged)))
 	}
+	if st != nil {
+		// A leftover state.json carries the boot-time snapshot, which
+		// is authoritative; prefer it over the disk-only case below,
+		// whose expectations are empty.
+		return printStatusReport(format, stoppedStatusReport(name, vm.ExpectationsFromState(st)))
+	}
 	if _, err := os.Stat(filepath.Join(paths.VMStateDir(name), "disk.qcow2")); err == nil {
 		return printStatusReport(format, stoppedStatusReport(name, vm.StatusExpectations{}))
-	}
-	if st != nil {
-		// Known only from a leftover state.json: report the snapshot
-		// expectations, if any, without contacting a guest.
-		return printStatusReport(format, stoppedStatusReport(name, vm.ExpectationsFromState(st)))
 	}
 	return fmt.Errorf("VM %q: no such VM", name)
 }
@@ -286,22 +284,17 @@ func printStatusText(report statusReport) {
 	}
 }
 
-// canonicalStatusIP mirrors vm.CanonicalIP for the converted report
-// form: first IPv4 address, else first address, else "-".
+// canonicalStatusIP reuses vm.CanonicalIP for the converted report
+// form, mapping the converted addresses back to qemu.IPAddr first.
 func canonicalStatusIP(iface statusInterface) string {
-	first := "-"
+	addrs := make([]qemu.IPAddr, 0, len(iface.IPAddresses))
 	for _, addr := range iface.IPAddresses {
-		if addr.IP == "" {
-			continue
-		}
-		if first == "-" {
-			first = addr.IP
-		}
-		if ip := net.ParseIP(addr.IP); ip != nil && ip.To4() != nil {
-			return addr.IP
-		}
+		addrs = append(addrs, qemu.IPAddr{IP: addr.IP, Type: addr.Type, Prefix: addr.Prefix})
 	}
-	return first
+	if ip := vm.CanonicalIP(qemu.Interface{IPAddresses: addrs}); ip != "" {
+		return ip
+	}
+	return "-"
 }
 
 func printStatusVPN(v vm.VPNStatus) {

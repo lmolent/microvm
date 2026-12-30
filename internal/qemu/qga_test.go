@@ -31,9 +31,11 @@ const fakeRoutesPayload = `[{"iface": "eth0", "destination": "0.0.0.0", "metric"
 	`"mask": "255.255.255.255", "version": 4}]`
 
 // fakeQGAOpts tunes the fake agent. unsupported lists commands that answer
-// with a CommandNotFound error (simulating an older agent).
+// with a CommandNotFound error (simulating an older agent). disabled lists
+// commands guest-info reports with enabled:false.
 type fakeQGAOpts struct {
 	unsupported map[string]bool
+	disabled    map[string]bool
 }
 
 // startFakeQGA starts a fake QGA server on a unix socket under t.TempDir and
@@ -96,9 +98,13 @@ func fakeQGAReply(req fakeQGARequest, opts fakeQGAOpts) ([]byte, error) {
 	case "guest-sync-delimited":
 		return []byte(`{"return": ` + strconv.FormatInt(req.ID, 10) + `}`), nil
 	case "guest-info":
-		return []byte(`{"return": {"version": "9.0.0", "supported_commands": [` +
-			`{"name": "guest-network-get-interfaces", "enabled": true, "success-response": true},` +
-			`{"name": "guest-get-host-name", "enabled": true, "success-response": true}]}}`), nil
+		names := []string{"guest-network-get-interfaces", "guest-get-host-name", "guest-network-get-route", "guest-get-load"}
+		cmds := make([]map[string]any, 0, len(names))
+		for _, name := range names {
+			cmds = append(cmds, map[string]any{"name": name, "enabled": !opts.disabled[name], "success-response": true})
+		}
+		b, _ := json.Marshal(map[string]any{"return": map[string]any{"version": "9.0.0", "supported_commands": cmds}})
+		return b, nil
 	case "guest-network-get-interfaces":
 		return []byte(`{"return": ` + fakeIfacesPayload + `}`), nil
 	case "guest-network-get-route":
@@ -123,8 +129,11 @@ func TestDialQGAAndInterfaces(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Info: %v", err)
 	}
-	if len(info.SupportedCommands) == 0 || info.SupportedCommands[0] != "guest-network-get-interfaces" {
+	if len(info.SupportedCommands) == 0 || info.SupportedCommands[0].Name != "guest-network-get-interfaces" {
 		t.Fatalf("SupportedCommands[0] = %v, want guest-network-get-interfaces", info.SupportedCommands)
+	}
+	if !info.CommandEnabled("guest-network-get-interfaces") || !info.CommandEnabled("guest-get-host-name") {
+		t.Fatalf("CommandEnabled = %v, want interfaces/hostname enabled", info.SupportedCommands)
 	}
 
 	ifaces, err := c.NetworkInterfaces()
@@ -156,6 +165,32 @@ func TestDialQGAAndInterfaces(t *testing.T) {
 	}
 	if ts.Statistics != nil {
 		t.Fatalf("tailscale0 statistics = %+v, want nil", ts.Statistics)
+	}
+}
+
+func TestInfoDisabledCommands(t *testing.T) {
+	path := startFakeQGA(t, fakeQGAOpts{disabled: map[string]bool{
+		"guest-network-get-route": true,
+		"guest-get-load":          true,
+	}})
+	c, err := DialQGA(path, 3*time.Second)
+	if err != nil {
+		t.Fatalf("DialQGA: %v", err)
+	}
+	defer c.Close()
+
+	info, err := c.Info()
+	if err != nil {
+		t.Fatalf("Info: %v", err)
+	}
+	if !info.CommandEnabled("guest-network-get-interfaces") || !info.CommandEnabled("guest-get-host-name") {
+		t.Fatalf("enabled commands lost: %+v", info.SupportedCommands)
+	}
+	if info.CommandEnabled("guest-network-get-route") || info.CommandEnabled("guest-get-load") {
+		t.Fatalf("disabled commands reported enabled: %+v", info.SupportedCommands)
+	}
+	if info.CommandEnabled("guest-no-such-command") {
+		t.Fatal("unknown command reported enabled")
 	}
 }
 
