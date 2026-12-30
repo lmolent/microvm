@@ -75,7 +75,7 @@ check "guest sees host file" bash -c "'$BIN' exec $VM1 -- sh -c 'cat probe.txt' 
 check "guest->host write" bash -c "'$BIN' exec $VM1 -- sh -c 'echo from-guest > from-guest.txt' && grep -q from-guest '$WORK/ws1/from-guest.txt'"
 
 echo "== status"
-check "status reports running" bash -c "'$BIN' status $VM1 | grep -qi running"
+check "ls reports running" bash -c "'$BIN' ls | grep -q \"^$VM1 .*running\""
 
 echo "== stop"
 "$BIN" stop "$VM1" >/dev/null 2>&1 && ok "stop $VM1" || bad "stop $VM1"
