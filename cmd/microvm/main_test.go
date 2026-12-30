@@ -16,6 +16,16 @@ import (
 	"microvm/internal/vm"
 )
 
+func TestStateOnlyNames(t *testing.T) {
+	got := stateOnlyNames([]string{"balvm", "denyvm"}, []string{"balvm", "gwtest", "osk-gw", "gwtest"})
+	if len(got) != 2 || got[0] != "gwtest" || got[1] != "osk-gw" {
+		t.Fatalf("stateOnlyNames = %v, want [gwtest osk-gw] (deduped, sorted)", got)
+	}
+	if got := stateOnlyNames([]string{"a"}, []string{"a"}); len(got) != 0 {
+		t.Fatalf("stateOnlyNames with no extras = %v, want empty", got)
+	}
+}
+
 func TestRootHelpAndUnknownCommand(t *testing.T) {
 	var out bytes.Buffer
 	root := newRootCmd()

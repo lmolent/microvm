@@ -345,23 +345,45 @@ func runSnapshot(pos []string) error {
 func newListCmd() *cobra.Command {
 	var jsonFlag bool
 	var outFmt string
+	var all bool
 	cmd := &cobra.Command{
 		Use:     "list",
 		Aliases: []string{"ls"},
 		Short:   "List sandboxes (running first)",
-		Long:    "List sandboxes, running first. Alias: `ls`.",
+		Long:    "List sandboxes, running first. Alias: `ls`. With -a/--all, also show VMs known only from their state directory (created from other projects), marked SOURCE=state.",
 		Example: `  microvm ls
+  microvm ls -a
   microvm ls -o json`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runList(jsonFlag, outFmt)
+			return runList(jsonFlag, outFmt, all)
 		},
 	}
 	addOutputFlags(cmd, &jsonFlag, &outFmt)
+	cmd.Flags().BoolVarP(&all, "all", "a", false, "include VMs known only from their state directory")
 	return cmd
 }
 
-func runList(jsonFlag bool, outFmt string) error {
+// stateOnlyNames returns state-dir VM names not already in loaded,
+// sorted. A state dir counts as a VM when it holds a disk overlay
+// (the df criterion) or a state.json.
+func stateOnlyNames(loaded []string, stateDirs []string) []string {
+	seen := make(map[string]bool, len(loaded))
+	for _, n := range loaded {
+		seen[n] = true
+	}
+	var out []string
+	for _, n := range stateDirs {
+		if !seen[n] {
+			seen[n] = true
+			out = append(out, n)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func runList(jsonFlag bool, outFmt string, all bool) error {
 	format, ferr := outputFormat(outFmt, jsonFlag)
 	if ferr != nil {
 		return ferr
@@ -371,6 +393,26 @@ func runList(jsonFlag bool, outFmt string) error {
 		return err
 	}
 	names := e.Loaded.VMNames()
+	stateOnly := map[string]bool{}
+	if all {
+		if ents, err := os.ReadDir(paths.StateDir()); err == nil {
+			var dirs []string
+			for _, en := range ents {
+				if !en.IsDir() {
+					continue
+				}
+				_, diskErr := os.Stat(filepath.Join(paths.StateDir(), en.Name(), "disk.qcow2"))
+				_, stateErr := os.Stat(filepath.Join(paths.StateDir(), en.Name(), "state.json"))
+				if diskErr == nil || stateErr == nil {
+					dirs = append(dirs, en.Name())
+				}
+			}
+			for _, n := range stateOnlyNames(names, dirs) {
+				names = append(names, n)
+				stateOnly[n] = true
+			}
+		}
+	}
 	if len(names) == 0 {
 		if format != "text" {
 			return printStructured(format, []any{})
@@ -406,6 +448,9 @@ func runList(jsonFlag bool, outFmt string) error {
 			if _, ok := e.Loaded.Project.VMs[n]; ok {
 				src = "project"
 			}
+		}
+		if stateOnly[n] {
+			src = "state"
 		}
 		f, merr := e.Loaded.Merge(n)
 		shared := "-"
