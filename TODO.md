@@ -10,24 +10,11 @@
 
 ## 1. Otvorené P položky (CLI robustnosť)
 
-### P2-2 / P3-1 — kurátorská help (zostáva)
-Help ide na stdout, exit 0; flag chyby exit 2, jednotné hlásenie.
-Kurátorská help (popis + príklad) je už pridaná všetkým príkazom
-vrátane subpríkazov. Zostáva len: zoskupenie vlajok v PrintDefaults
-pre FlagSet príkazy okrem `run` (stdlib Go `flag` tlačí abecedne).
-
 ### P2-6 — semantika zastavenia
 `attach` dokumentuje „leaves it running after the session“, `run`
 zastaví/rm-nie. Zostáva: `exec` a `shell` to nedokumentujú; nikde
 žiadny `--stop`/`--detach` flag. Buď jedno pravidlo pre všetky, alebo
 presný rozdiel v helpi každého príkazu.
-
-### P2-10 / C2 — `parseInterleaved` nie všade
-`--verbose` už zobrazuje config varovania; `--no-color` je prijatá
-ako no-op (microvm farby nevyrába). `snapshot`, `balloon` a `doctor`
-teraz používajú `parseInterleaved` (neznáma vlajka → exit 2);
-`kernel`/`image` subpríkazy tiež. Zostáva len `ssh` (subpríkazy +
-`--` oddelovač vyžadujú vlastné spracovanie).
 
 ### P3-2 — pozičný guest príkaz bez `--`
 Neplatný mount v pozičných argumentoch je už chyba. Zostáva (DEC-1):
@@ -38,11 +25,6 @@ varovania na stderr.
 Varovanie zo zoznamom ignorovaných vlajiek teraz padá aj pre
 zastavený existujúci VM. Zostáva len: pozičný workspace nie je
 v `flagSet`, takže sa v warning zozname neobjaví.
-
-### P3-4 — regenerácia `ssh_config`
-Generuje sa pri `start`/`stop`, nezostartované VM majú celý `Host`
-blok zakomentovaný. Zostáva: štartové cesty `run`/`attach`/`shell`/
-`exec` ssh_config neregenerujú.
 
 ### P3-6 — preflight externých binárkov
 Preflight pre `qemu-system-x86_64`/`qemu-img` v `Start`, `doctor`
@@ -84,7 +66,6 @@ chyba, guest exit 255 → 125 zdokumentované, `df` vracia chyby `du`
 - **C1 — `-o text|json|yaml`** existuje pre všetky listing príkazy
   (`ls`, `status`, `check`, `df`, `kernel`, `image ls`,
   `template list`, `secret list`). Hotové.
-- **C2** — pozri P2-10 (zostáva len `ssh`).
 - **C3 — exit kódy.** Tabuľka v root helpi, bulk agregácia
   `stop`/`rm`/`prune`, `image.Prune` vracia chyby mazania. Zostáva:
   125 je len `exec`-only (infra zlyhania inde exit 1).
@@ -98,14 +79,10 @@ chyba, guest exit 255 → 125 zdokumentované, `df` vracia chyby `du`
   potrebné a reálne otestované (`mise: [claude]`, `command: claude`,
   `~/.claude/skills:ro?`, `~/.claude/{settings.json,CLAUDE.md,.credentials.json}:copy?`,
   `~/.claude.json:copy?`; Codex analogicky `~/.codex/{config.toml,auth.json}:copy?`).
-- **Egress proxy (`iron-proxy`) vo VM** — pinned v0.66.1
-  (`paradigmxyz/iron-proxy`): vstavaná vrstva `egress-proxy`
-  (checksum download do `/usr/local/bin/iron-proxy`), `egress_proxy: true`
-  + `run --egress-proxy`, `proxy.yaml`/`secrets.env` v `stateDir/egress`
-  (`hostegress` RO 9p share, `microvm.egress=1`), MITM CA + `iron-proxy`
-  pod rootom, do session len placeholdery `proxy-<VAR>`.
-  Pozn.: README (208–211) iron-proxy popisuje host-side — to je v
-  rozpore s týmto návrhom (vo VM), treba sjednotiť.
+- **Egress broker + secret injection** — podľa `microvm-egress-spec.md` (host-side `-netdev stream` broker, Fake-IP, selektívny TLS MITM).
+  Stav: P0 (model, merge, validácia, `egress check`, CLI flagy) je hotový;
+  zostáva P1 (broker + `egress log`), P2 (MITM + placeholdery) a P3 (hardening).
+  Starší návrh in-VM `iron-proxy` je zrušený (D1 v špecifikácii).
 
 ## Hotové (zhrnutie, detaily v git histórii / kóde)
 
@@ -134,11 +111,12 @@ chyba, guest exit 255 → 125 zdokumentované, `df` vracia chyby `du`
   `ssh config-install`, overenie markerov pri uninstall, `--path`).
 - **K** — K1 (`layer` = skrytý alias `template`), K4 (`image ls`),
   K5 (`snapshot create|delete`), K6 (`create` skrytý), K7 (globálny
-  `--project`), K9 (FlagSet + `parseInterleaved` všade okrem P2-10),
+  `--project`), K9 (Cobra všade),
   K11/K12 (skratky), K18 (`restart:` odstránený), K20–K23
   (`config init --path`, quickstart, osobné presety ponechané).
 - **C** — C4 (`run -d --wait`), C5 (`completion`, `help <cmd>`,
   `doctor`), C6 (`cp` cez sftp-batch s fallbackom na scp).
+- **PR 1–2 + egress P0** — kritické bezpečnostné/runtime opravy (sanitize, hostpkgcache, stopVM/Running, chown), flock, qprop, 0600, drift; egress model/merge/validácia + `egress check` (broker ešte nie — P1).
 - **Code review (2026-12-28)** — 2 Critical (`artifacts_url` tag,
   runtime polia cez `use:`/`from:`), 9 Important (`default` fallback,
   `layer` alias, `check -o json`, flat-config chyby, checksum
@@ -154,7 +132,7 @@ chyba, guest exit 255 → 125 zdokumentované, `df` vracia chyby `du`
   závislosti len `qemu-system-x86_64` + `qemu-img` (+ voliteľné
   rootless `virtiofsd`), boot < 2000 ms, nemenné `0444` Merkle-hashované
   `qcow2` vrstvy, žiadny Go hardcode pre konkrétnych agentov
-  (len `presets.yaml`), XDG umiestenia, `use: []` opt-out.
+  (len `presets.yaml` + `egress_presets.yaml`), XDG umiestenia, `use: []` opt-out.
 - Dobre spravené (audity): exit-code mapa `exec` (125), `0700`/`0600`
   perms, `MICROVM_READY` gating, secrets výlučne zo stdin, `shQuote`
   pre guest argv/env, neinteraktívny `rm` (bulk chrániť `--dry-run`),
