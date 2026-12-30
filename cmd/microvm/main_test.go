@@ -277,3 +277,24 @@ func TestTemplateViewHidesHomeInMounts(t *testing.T) {
 		t.Fatalf("non-home host path should stay absolute:\n%s", out)
 	}
 }
+
+func TestFilterEgressLog(t *testing.T) {
+	entries := []egressLogEntry{
+		{Action: "allow", Host: "api.example.com"},
+		{Action: "deny", Host: "evil.example.com"},
+		{Action: "secret_injected", Host: "api.openai.com"},
+		{Action: "secret_leak_blocked", Host: "api.github.com"},
+	}
+	if got := filterEgressLog(entries, false, 20); len(got) != 4 {
+		t.Fatalf("unfiltered = %d entries, want 4", len(got))
+	}
+	if got := filterEgressLog(entries, false, 2); len(got) != 2 || got[0].Action != "secret_injected" {
+		t.Fatalf("last 2 = %+v", got)
+	}
+	if got := filterEgressLog(entries, true, 20); len(got) != 2 || got[0].Host != "evil.example.com" || got[1].Action != "secret_leak_blocked" {
+		t.Fatalf("denied-only = %+v", got)
+	}
+	if got := filterEgressLog(nil, false, 20); got != nil {
+		t.Fatalf("nil entries = %v, want nil", got)
+	}
+}
