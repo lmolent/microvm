@@ -271,9 +271,11 @@ func (e *Engine) stageMounts(w *startWork) (err error) {
 
 	sshPort := int(vm.SSH.Port)
 	var forwards []qemu.PortForward
+	usedPorts := map[int]bool{}
 	usedForwards := map[string]bool{}
 	for _, f := range vm.Forwards {
 		if f.Host == sshPort && sshPort != 0 {
+			usedPorts[sshPort] = true
 			usedForwards[forwardKey("tcp", sshPort)] = true
 		}
 		if f.Host < 1024 || f.Host > 65535 {
@@ -287,6 +289,7 @@ func (e *Engine) stageMounts(w *startWork) (err error) {
 			return fmt.Errorf("VM %q: duplicate forward %s:%d", name, proto, f.Host)
 		}
 		usedForwards[forwardKey(proto, f.Host)] = true
+		usedPorts[f.Host] = true
 		forwards = append(forwards, qemu.PortForward{Proto: proto, Host: f.Host, Guest: f.Guest})
 	}
 	// allocClaims are .alloc reservations (port/CID) held until Start
