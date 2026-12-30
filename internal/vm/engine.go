@@ -123,9 +123,17 @@ func saveState(s *State) error {
 	return os.WriteFile(StatePath(s.Name), b, 0o600)
 }
 
+// qemuInstName returns the QEMU -name value used for a VM.
+func qemuInstName(name string) string {
+	return "microvm-" + name
+}
+
 // Running reports whether the VM's qemu process is alive.
 func (s *State) Running() bool {
-	if s == nil || s.PID == 0 {
+	if s == nil || s.PID <= 0 {
+		return false
+	}
+	if !pidIsQEMU(s.PID, qemuInstName(s.Name)) {
 		return false
 	}
 	p, err := os.FindProcess(s.PID)
@@ -871,7 +879,7 @@ func (e *Engine) stopVM(name string) error {
 	// Never signal a stale PID: after QEMU exits the PID can be
 	// reused by an unrelated process. Verify the cmdline is the
 	// qemu instance for this VM before signaling.
-	if !pidIsQEMU(st.PID, st.Name) {
+	if !pidIsQEMU(st.PID, qemuInstName(st.Name)) {
 		cleanup(st)
 		return fmt.Errorf("VM %q: pid %d is not qemu for this VM (stale state); cleaned up", name, st.PID)
 	}
