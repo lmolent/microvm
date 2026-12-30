@@ -398,14 +398,12 @@ func (e *Engine) Start(name string, opt StartOptions) (st *State, err error) {
 		}
 		shares = append(shares, qemu.Share{HostPath: bootDir, Tag: "hostbootstrap"})
 	}
-	// Shared package-download cache (mise toolchain tarballs, …) so repeated
-	// `mise install` across VMs downloads each toolchain only once. Mounted RW
-	// at /var/cache/microvm in the guest; MISE_CACHE_DIR points there (set in
-	// provision.sh's profile.d). Best-effort: created on demand, never fatal.
-	pkgCache := filepath.Join(paths.CacheDir(), "pkg-cache")
-	if err := os.MkdirAll(pkgCache, 0o755); err == nil {
-		shares = append(shares, qemu.Share{HostPath: pkgCache, Tag: "hostpkgcache"})
-	}
+	// NOTE: no hostpkgcache share for runtime VMs. The shared pkg cache
+	// (~/.cache/microvm/pkg-cache) is mounted only by recipe builder VMs
+	// (internal/recipe), which need it writable; a runtime guest sharing
+	// it RW could poison cached toolchains for every other VM. Runtime
+	// VMs use prebuilt mise layers; MISE_CACHE_DIR falls back to a local
+	// /var/cache/microvm in the overlay when the share is absent.
 	// VPN credentials share (hostvpn, read-only): WireGuard conf and/or a
 	// Tailscale auth key, staged into the state dir and mounted at
 	// /run/microvm-vpn in the guest for boot-time connect (see init). Keys

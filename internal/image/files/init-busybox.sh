@@ -160,15 +160,20 @@ for _a in $(busybox cat /proc/cmdline 2>/dev/null); do
       _tag=${_m%%,*}; _r=${_m#*,}
       _tgt=${_r%%,*}; _mode=${_r##*,}
       mkdir -p "$_tgt" 2>/dev/null
-      # mkdir -p ran as root: hand the parent chain to the guest user so it can
-      # create siblings (e.g. .local/state next to a .local/share mount). Stop
-      # at the first directory already owned by the guest user.
-      _d=$(dirname "$_tgt")
-      while [ "$_d" != "/" ] && [ "$_d" != "." ]; do
-        [ "$(busybox stat -c %U "$_d" 2>/dev/null)" = "$GUEST" ] && break
-        chown "$GUEST" "$_d" 2>/dev/null || break
-        _d=$(dirname "$_d")
-      done
+      # Only hand the parent chain to the guest user when the target is
+      # under /home/$GUEST/: mkdir -p may have created system dirs
+      # (e.g. /etc) for staged paths, and those must stay root:root.
+      # Stop at the first directory already owned by the guest user.
+      case "$_tgt" in
+      "/home/$GUEST/"*)
+        _d=$(dirname "$_tgt")
+        while [ "$_d" != "/" ] && [ "$_d" != "." ]; do
+          [ "$(busybox stat -c %U "$_d" 2>/dev/null)" = "$GUEST" ] && break
+          chown "$GUEST" "$_d" 2>/dev/null || break
+          _d=$(dirname "$_d")
+        done
+        ;;
+      esac
       if busybox mount -t 9p -o trans=virtio,version=9p2000.L,"$_mode" "$_tag" "$_tgt" 2>/dev/null; then
         echo "[init] $_tgt mounted ($_mode 9p, $_tag)"
       else
@@ -178,25 +183,31 @@ for _a in $(busybox cat /proc/cmdline 2>/dev/null); do
   esac
 done
 
-# --- shared package-download cache (RW 9p, optional) ---
-# Host ~/.cache/microvm/pkg-cache shared in so `mise install` (MISE_CACHE_DIR)
-# downloads each toolchain once across all VMs. Best-effort: a local fallback
+# --- recipe build mode (microvm.build=1) --------------------------------------
+BUILD_MODE=0
+for _a in $(busybox cat /proc/cmdline 2>/dev/null); do
+  case "$_a" in microvm.build=1) BUILD_MODE=1 ;; esac
+done
+
+# --- shared package-download cache (9p, optional) ---
+# Host ~/.cache/microvm/pkg-cache, shared only with recipe builder VMs so
+# `mise install` (MISE_CACHE_DIR) downloads each toolchain once. Runtime
+# VMs no longer receive the share at all, and if it ever appears they
+# mount it read-only: a guest must never poison the cache other VMs
+# (and future recipe layers) read from. Best-effort: a local fallback
 # dir is used when the share is absent.
 mkdir -p /var/cache/microvm
-if busybox mount -t 9p -o trans=virtio,version=9p2000.L,rw hostpkgcache /var/cache/microvm 2>/dev/null; then
-  echo "[init] /var/cache/microvm mounted RW (9p pkg cache)"
+_pkgmode=ro
+[ "$BUILD_MODE" = "1" ] && _pkgmode=rw
+if busybox mount -t 9p -o trans=virtio,version=9p2000.L,"$_pkgmode" hostpkgcache /var/cache/microvm 2>/dev/null; then
+  echo "[init] /var/cache/microvm mounted $_pkgmode (9p pkg cache)"
 fi
 
-# --- recipe build mode (microvm.build=1) --------------------------------------
 # Ephemeral builder VM for `microvm template build`: run the generated build script
 # (packages / mise / run) against the parent recipe, then power off. The disk
 # overlay IS the new recipe artifact. Skips sshd/getty/VPN/GUI — nothing here is
 # for interactive use. The exit code is reported on the serial console for the
 # host to pick up.
-BUILD_MODE=0
-for _a in $(busybox cat /proc/cmdline 2>/dev/null); do
-  case "$_a" in microvm.build=1) BUILD_MODE=1 ;; esac
-done
 if [ "$BUILD_MODE" = "1" ]; then
   mkdir -p /recipebuild
   busybox mount -t 9p -o trans=virtio,version=9p2000.L,ro hostrecipebuild /recipebuild 2>/dev/null
@@ -235,16 +246,23 @@ if busybox mount -t 9p -o trans=virtio,version=9p2000.L,ro hostfiles /run/microv
     rm -f "$_dst" 2>/dev/null || true
     cp "/run/microvm-files/$_src" "$_dst" 2>/dev/null || continue
     chmod "$_mode" "$_dst" 2>/dev/null || true
-    chown "$GUEST" "$_dst" 2>/dev/null || true
-    # Hand the parent chain to the guest user so it can create siblings
-    # (stop at the first dir already owned by the guest, never chown
-    # into a mount).
-    _d=$(dirname "$_dst")
-    while [ "$_d" != "/" ] && [ "$_d" != "." ]; do
-      [ "$(busybox stat -c %U "$_d" 2>/dev/null)" = "$GUEST" ] && break
-      chown "$GUEST" "$_d" 2>/dev/null || break
-      _d=$(dirname "$_d")
-    done
+    # Only chown the staged file and its parent chain when the target is
+    # under /home/$GUEST/: staged files outside the home (e.g.
+    # /etc/microvm/egress-ca.crt) must stay root:root with the staged mode.
+    case "$_dst" in
+    "/home/$GUEST/"*)
+      chown "$GUEST" "$_dst" 2>/dev/null || true
+      # Hand the parent chain to the guest user so it can create siblings
+      # (stop at the first dir already owned by the guest, never chown
+      # into a mount).
+      _d=$(dirname "$_dst")
+      while [ "$_d" != "/" ] && [ "$_d" != "." ]; do
+        [ "$(busybox stat -c %U "$_d" 2>/dev/null)" = "$GUEST" ] && break
+        chown "$GUEST" "$_d" 2>/dev/null || break
+        _d=$(dirname "$_d")
+      done
+      ;;
+    esac
     echo "[init] staged $_dst"
   done < /run/microvm-files/manifest
 fi

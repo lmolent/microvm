@@ -1,0 +1,62 @@
+package vm
+
+import (
+	"os"
+	"strings"
+	"testing"
+)
+
+// init-busybox.sh is a standalone guest init script (no Go harness can
+// boot it in unit tests), so these tests pin the security-relevant
+// invariants at the source level: the pkg cache must never be mounted
+// writable outside a recipe build, and no chown may walk out of
+// /home/$GUEST into system directories.
+func readInitBusybox(t *testing.T) string {
+	t.Helper()
+	b, err := os.ReadFile("../image/files/init-busybox.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func TestInitBusyboxPkgCacheReadOnlyOutsideBuild(t *testing.T) {
+	script := readInitBusybox(t)
+	if strings.Contains(script, `version=9p2000.L,rw hostpkgcache`) {
+		t.Fatal("init-busybox.sh mounts hostpkgcache RW unconditionally (cross-VM cache poisoning)")
+	}
+	// BUILD_MODE must be detected before the pkgcache mount so the mount
+	// can be gated on it.
+	buildIdx := strings.Index(script, `microvm.build=1) BUILD_MODE=1`)
+	pkgIdx := strings.Index(script, `hostpkgcache`)
+	if buildIdx < 0 || pkgIdx < 0 || buildIdx > pkgIdx {
+		t.Fatalf("BUILD_MODE detection (idx %d) must precede hostpkgcache mount (idx %d)", buildIdx, pkgIdx)
+	}
+	// Runtime VMs must not even receive the share from Engine.Start;
+	// only the recipe builder (recipe.go) mounts it, writable.
+	engine, err := os.ReadFile("engine.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(engine), `Tag: "hostpkgcache"`) {
+		t.Fatal("Engine.Start still shares hostpkgcache with runtime VMs")
+	}
+}
+
+func TestInitBusyboxChownGuardedToGuestHome(t *testing.T) {
+	script := readInitBusybox(t)
+	// Extra-mount and staged-file parent chains may only be chown'd
+	// when the target itself lives under /home/$GUEST/.
+	for _, guard := range []string{`case "$_tgt" in`, `case "$_dst" in`} {
+		if !strings.Contains(script, guard) || !strings.Contains(script, `"/home/$GUEST/"*)`) {
+			t.Fatalf("init-busybox.sh missing %q guard for /home/$GUEST/ chown", guard)
+		}
+	}
+	// The staged-file chown must live inside the /home/$GUEST/ case arm:
+	// its first occurrence must come after the guard, not before it.
+	guardIdx := strings.Index(script, `case "$_dst" in`)
+	chownIdx := strings.Index(script, `chown "$GUEST" "$_dst"`)
+	if chownIdx < 0 || guardIdx < 0 || chownIdx < guardIdx {
+		t.Fatalf("staged-file chown (idx %d) is not guarded by case (idx %d)", chownIdx, guardIdx)
+	}
+}
