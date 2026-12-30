@@ -62,33 +62,36 @@ defaults:
 vms:
   ocserv-srv:
     use: []
-    vpn: [ocserv]
+    vpn:
+      ocserv: {}
     forwards:
       - "8443:443/tcp"
       - "8443:443/udp"
   osk-gw:
     use: []
-    vpn: [openconnect, tailscale]
-    gateway:
-      protocol: anyconnect
-      iface: osk0
-      server: $SLIRP_GW:8443
-      user: testuser
-      auth: otp
-      password_stdin: true
-      reconnect_timeout: 300
-      force_dpd: true
-      routes:
-        - 203.0.113.0/24
-    tailscale:
-      login_server: $HS_URL
-      accept_routes: false
+    vpn:
+      openconnect:
+        protocol: anyconnect
+        iface: osk0
+        server: $SLIRP_GW:8443
+        user: testuser
+        auth: otp
+        password_stdin: true
+        reconnect_timeout: 300
+        force_dpd: true
+        routes:
+          - 203.0.113.0/24
+      tailscale:
+        login_server: $HS_URL
+        accept_routes: false
+        advertise_routes:
+          - 203.0.113.0/24
   gwtest:
     use: []
-    vpn: [tailscale]
-    tailscale:
-      login_server: $HS_URL
-      accept_routes: true
+    vpn:
+      tailscale:
+        login_server: $HS_URL
+        accept_routes: true
 EOF
 
 STATE_DIR() { echo "$HOME/.local/state/microvm/$1"; }
@@ -167,7 +170,7 @@ import sys
 p = sys.argv[1]
 path = "microvm.yaml"
 s = open(path).read()
-s = s.replace("      routes:\n", "      servercert_pins:\n        - %s\n      routes:\n" % p)
+s = s.replace("        routes:\n", "        servercert_pins:\n          - %s\n        routes:\n" % p)
 open(path, "w").write(s)
 PY
 
