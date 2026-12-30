@@ -3,15 +3,18 @@ package vm
 import (
 	"fmt"
 	"io/fs"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"microvm/internal/config"
+	"microvm/internal/egress"
 	"microvm/internal/hosttags"
 	"microvm/internal/image"
 	"microvm/internal/kernel"
@@ -50,6 +53,7 @@ type startWork struct {
 	machine     string
 	vsockCID    int
 	launched    bool
+	egressSock  string
 }
 
 func (w *startWork) releaseAllocClaims() {
@@ -689,6 +693,15 @@ func (e *Engine) buildCmdline(w *startWork) (string, error) {
 
 func (e *Engine) setupNetwork(w *startWork) error {
 	vm := w.vm
+	// Egress broker (balanced|deny): pre-bind the stream socket and spawn
+	// the detached broker child with the listener as fd 3, so QEMU's
+	// -netdev stream connects immediately with no bind/listen race.
+	// Fail-closed: if the broker cannot start, Start fails before QEMU.
+	if vm.Egress != "" && vm.Egress != "open" {
+		if err := startEgressBroker(w); err != nil {
+			return err
+		}
+	}
 	// machine fallback: microvm machine may be missing on old QEMU builds
 	machine := vm.Machine
 	if machine == "microvm" && !qemu.SupportedMachine("microvm") {
@@ -755,6 +768,7 @@ func (e *Engine) launchAndWaitQMP(w *startWork, appendCmd string, opt StartOptio
 		Name:         qemuInstName(name),
 		Kernel:       kernelPath,
 		Append:       appendCmd,
+		EgressSock:   w.egressSock,
 		Machine:      machine,
 		CPUs:         vm.CPUs,
 		Mem:          vm.Mem,
@@ -861,4 +875,69 @@ func (e *Engine) launchAndWaitQMP(w *startWork, appendCmd string, opt StartOptio
 	// state.json now records the port/CID; release the alloc reservations.
 	w.releaseAllocClaims()
 	return st, nil
+}
+
+// startEgressBroker writes the policy, pre-binds <stateDir>/egress/net.sock
+// and spawns the detached `microvm egress-broker` child (fd 3 = listener).
+// The broker's PID is recorded in broker.pid for cleanup().
+func startEgressBroker(w *startWork) error {
+	dir := filepath.Join(paths.VMStateDir(w.name), "egress")
+	policy, err := egress.FromVM(w.vm)
+	if err != nil {
+		return fmt.Errorf("VM %q: egress policy: %w", w.name, err)
+	}
+	// The SSH hostfwd is synthesized in stageMounts, not in vm.Forwards;
+	// the broker serves it as an ingress forward instead.
+	if w.sshPort > 0 {
+		policy.Forwards = append(policy.Forwards, egress.Forward{Host: w.sshPort, Guest: 22, Proto: "tcp"})
+	}
+	if err := egress.WritePolicyFile(dir, policy); err != nil {
+		return fmt.Errorf("VM %q: write egress policy: %w", w.name, err)
+	}
+	sockPath := filepath.Join(dir, "net.sock")
+	os.Remove(sockPath)
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		return fmt.Errorf("VM %q: bind egress socket: %w", w.name, err)
+	}
+	uf, ok := ln.(*net.UnixListener)
+	if !ok {
+		ln.Close()
+		return fmt.Errorf("VM %q: egress listener is not a Unix listener", w.name)
+	}
+	lf, err := uf.File()
+	if err != nil {
+		ln.Close()
+		return fmt.Errorf("VM %q: egress listener fd: %w", w.name, err)
+	}
+	logFile, err := os.OpenFile(filepath.Join(dir, "broker.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		lf.Close()
+		ln.Close()
+		return fmt.Errorf("VM %q: egress broker log: %w", w.name, err)
+	}
+	exe, _ := os.Executable()
+	cmd := exec.Command(exe, "egress-broker", dir)
+	cmd.ExtraFiles = []*os.File{lf}
+	cmd.Stdout = logFile
+	cmd.Stderr = logFile
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err := cmd.Start(); err != nil {
+		lf.Close()
+		logFile.Close()
+		ln.Close()
+		return fmt.Errorf("VM %q: start egress broker: %w", w.name, err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "broker.pid"), []byte(strconv.Itoa(cmd.Process.Pid)), 0o600); err != nil {
+		_ = cmd.Process.Kill()
+		lf.Close()
+		logFile.Close()
+		ln.Close()
+		return fmt.Errorf("VM %q: write broker pid: %w", w.name, err)
+	}
+	lf.Close()
+	logFile.Close()
+	ln.Close()
+	w.egressSock = sockPath
+	return nil
 }

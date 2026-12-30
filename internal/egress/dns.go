@@ -17,6 +17,12 @@ type DNSHandler struct {
 }
 
 func (h *DNSHandler) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
+	_ = w.WriteMsg(h.Answer(r))
+}
+
+// Answer builds the policy response for a query without touching a
+// ResponseWriter (used by the frame broker's UDP path).
+func (h *DNSHandler) Answer(r *dns.Msg) *dns.Msg {
 	m := new(dns.Msg)
 	m.SetReply(r)
 	for _, q := range r.Question {
@@ -28,14 +34,12 @@ func (h *DNSHandler) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 				if h.Audit != nil {
 					h.Audit.Log("deny", "dns", host, 53, "", "not in egress policy")
 				}
-				_ = w.WriteMsg(m)
-				return
+				return m
 			}
 			ip, err := h.FakeIP.Allocate(host)
 			if err != nil {
 				m.Rcode = dns.RcodeServerFailure
-				_ = w.WriteMsg(m)
-				return
+				return m
 			}
 			m.Answer = append(m.Answer, &dns.A{
 				Hdr: dns.RR_Header{Name: q.Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
@@ -47,16 +51,14 @@ func (h *DNSHandler) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 				if h.Audit != nil {
 					h.Audit.Log("deny", "dns", host, 53, "", "not in egress policy")
 				}
-				_ = w.WriteMsg(m)
-				return
+				return m
 			}
 			// Allowed hosts deliberately get an empty AAAA answer:
 			// the guest must use the Fake-IP A record.
 		default:
 			m.Rcode = dns.RcodeRefused
-			_ = w.WriteMsg(m)
-			return
+			return m
 		}
 	}
-	_ = w.WriteMsg(m)
+	return m
 }

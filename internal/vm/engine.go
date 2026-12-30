@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"microvm/internal/config"
+	"microvm/internal/egress"
 	"microvm/internal/hosttags"
 	"microvm/internal/paths"
 	"microvm/internal/qemu"
@@ -174,9 +175,6 @@ func egressGate(vm *config.VM) error {
 	if len(vm.EgressSecrets) > 0 {
 		return fmt.Errorf("egress: egress_secrets is not yet implemented (secret injection lands in P2)")
 	}
-	if vm.Egress != "" && vm.Egress != "open" {
-		return fmt.Errorf("egress: %s is not yet implemented (host egress broker lands in P1; use egress: open for now)", vm.Egress)
-	}
 	return nil
 }
 
@@ -270,8 +268,9 @@ func cleanup(st *State) {
 	os.Remove(st.QMPPath)
 	os.Remove(filepath.Join(paths.VMStateDir(st.Name), "serial.sock"))
 	os.Remove(filepath.Join(paths.VMStateDir(st.Name), "qemu.pid"))
-	os.Remove(filepath.Join(paths.VMStateDir(st.Name), "ssh.ctl")) // ssh multiplex master socket
-	virtiofs.Stop(virtiofs.PidFile(paths.VMStateDir(st.Name)))     // vhost-user-fs daemon
+	os.Remove(filepath.Join(paths.VMStateDir(st.Name), "ssh.ctl"))  // ssh multiplex master socket
+	virtiofs.Stop(virtiofs.PidFile(paths.VMStateDir(st.Name)))      // vhost-user-fs daemon
+	egress.Stop(filepath.Join(paths.VMStateDir(st.Name), "egress")) // egress broker
 	os.Remove(StatePath(st.Name))
 }
 

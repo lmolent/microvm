@@ -113,9 +113,13 @@ func TestEgressGate(t *testing.T) {
 		t.Fatalf("egressGate(\"\") = %v, want nil", err)
 	}
 	for _, mode := range []string{"balanced", "deny"} {
-		if err := egressGate(&config.VM{Egress: mode}); err == nil {
-			t.Fatalf("egressGate(%s) = nil, want not-implemented error", mode)
+		if err := egressGate(&config.VM{Egress: mode}); err != nil {
+			t.Fatalf("egressGate(%s) = %v, want nil (broker implemented)", mode, err)
 		}
+	}
+	// Secret injection lands in P2: bindings still fail the gate.
+	if err := egressGate(&config.VM{Egress: "deny", EgressSecrets: map[string]config.EgressSecret{"K": {Hosts: []string{"api.example.com"}}}}); err == nil {
+		t.Fatal("egressGate with egress_secrets = nil, want P2 not-implemented error")
 	}
 }
 

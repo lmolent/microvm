@@ -143,6 +143,7 @@ Exit codes: 0 success/help, 1 error, 2 usage/flag error, 125 exec infra failure.
 	root.AddCommand(newTemplateCmd())
 	root.AddCommand(newCheckCmd())
 	root.AddCommand(newEgressCmd())
+	root.AddCommand(newEgressBrokerCmd())
 	root.AddCommand(newKernelCmd())
 	root.AddCommand(newImageCmd())
 	root.AddCommand(newStartCmd())

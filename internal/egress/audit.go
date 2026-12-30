@@ -41,6 +41,9 @@ func OpenAudit(vm, dir string) (*AuditLog, error) {
 // Log records one decision. vm is bound at OpenAudit time via the
 // returned logger's caller-supplied value in the entry builder below.
 func (a *AuditLog) Log(action, proto, host string, port int, ip, reason string) {
+	if a == nil {
+		return
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.f == nil {

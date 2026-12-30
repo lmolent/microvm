@@ -1,0 +1,735 @@
+package egress
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"net"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"github.com/miekg/dns"
+)
+
+// Frame-level egress broker: serves one QEMU -netdev stream connection
+// (raw Ethernet frames) with ARP, DHCP, policy DNS and a minimal TCP
+// relay. UDP/ICMP other than DNS are dropped unless egress_udp_allow
+// matches. This replaces the gVisor netstack, which is not plain-go-
+// buildable in current upstream (Bazel-generated assembly / test
+// package layout), with a small, unit-testable L3/L4 implementation.
+
+var (
+	gatewayIP = net.ParseIP("10.0.2.2").To4()
+	dnsIP     = net.ParseIP("10.0.2.3").To4()
+	guestIP   = net.ParseIP("10.0.2.15").To4()
+	brokerMAC = [6]byte{0x52, 0x54, 0x00, 0x12, 0x34, 0x56}
+)
+
+var errNeedMore = errors.New("need more bytes for verification")
+
+type connKey struct {
+	guestPort uint16
+	destIP    string
+	destPort  uint16
+}
+
+type guestConn struct {
+	key         connKey
+	host        string
+	destIP      net.IP // guest-side destination (Fake-IP or real IP)
+	ingress     bool
+	hostConn    net.Conn
+	upstream    net.Conn
+	guestNext   atomic.Uint32 // next guest seq expected
+	serverSeq   atomic.Uint32 // next seq to send to the guest
+	isn         uint32
+	established atomic.Bool
+	verified    bool
+	pending     []byte // first data, buffered until L7 verification
+	guestDone   atomic.Bool
+	upDone      atomic.Bool
+}
+
+type Broker struct {
+	policy  *Policy
+	fakeIP  *FakeIPAllocator
+	audit   *AuditLog
+	checkIP func(net.IP) error // fail-closed IP check (policy.CheckIP in production)
+	conn    net.Conn
+
+	mu        sync.Mutex
+	conns     map[connKey]*guestConn
+	guestMAC  [6]byte
+	guestSeen bool
+	idSeq     uint16
+	tcpSem    chan struct{}
+	udpSem    chan struct{}
+	writeMu   sync.Mutex
+}
+
+// RunBroker serves one QEMU stream connection until it closes.
+func RunBroker(conn net.Conn, p Policy, dir string) error {
+	audit, err := OpenAudit(p.VM, dir)
+	if err != nil {
+		return err
+	}
+	defer audit.Close()
+	b := &Broker{
+		policy: &p, fakeIP: NewFakeIPAllocator(), audit: audit, conn: conn,
+		checkIP: (&p).CheckIP,
+		conns:   map[connKey]*guestConn{},
+		tcpSem:  make(chan struct{}, 512), udpSem: make(chan struct{}, 256),
+	}
+	for _, f := range p.Forwards {
+		if f.Proto == "tcp" || f.Proto == "" {
+			go b.serveIngress(f)
+		}
+	}
+	return b.frameLoop()
+}
+
+func (b *Broker) writeFrame(frame []byte) {
+	b.writeMu.Lock()
+	defer b.writeMu.Unlock()
+	_, _ = b.conn.Write(frame)
+}
+
+func (b *Broker) nextID() uint16 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.idSeq++
+	return b.idSeq
+}
+
+func (b *Broker) sendIP(src, dst net.IP, proto byte, payload []byte) {
+	b.writeFrame(buildEthernet(b.guestMACOrBroadcast(), brokerMAC, etherTypeIPv4,
+		buildIPv4(src, dst, proto, b.nextID(), payload)))
+}
+
+func (b *Broker) guestMACOrBroadcast() [6]byte {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.guestSeen {
+		return b.guestMAC
+	}
+	return [6]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
+}
+
+func (b *Broker) learnMAC(mac [6]byte) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.guestMAC = mac
+	b.guestSeen = true
+}
+
+func (b *Broker) sendTCP(src, dst net.IP, sport, dport uint16, seq, ack uint32, flags byte, payload []byte) {
+	b.sendIP(src, dst, protoTCP, buildTCP(src, dst, sport, dport, seq, ack, flags, 65535, payload))
+}
+
+func (b *Broker) frameLoop() error {
+	var pending []byte
+	buf := make([]byte, 65536)
+	for {
+		n, err := b.conn.Read(buf)
+		if n > 0 {
+			pending = append(pending, buf[:n]...)
+			for len(pending) >= 14 {
+				size, ok := frameSize(pending)
+				if !ok {
+					break
+				}
+				frame := pending[:size]
+				pending = append([]byte(nil), pending[size:]...)
+				b.handleFrame(frame)
+			}
+		}
+		if err != nil {
+			b.mu.Lock()
+			for _, c := range b.conns {
+				if c.upstream != nil {
+					c.upstream.Close()
+				}
+				if c.hostConn != nil {
+					c.hostConn.Close()
+				}
+			}
+			b.mu.Unlock()
+			return err
+		}
+	}
+}
+
+// frameSize returns the full Ethernet frame length if it can be
+// determined from the header, ok=false when more bytes are needed.
+func frameSize(b []byte) (int, bool) {
+	if len(b) < 14 {
+		return 0, false
+	}
+	switch binary.BigEndian.Uint16(b[12:14]) {
+	case etherTypeIPv4:
+		if len(b) < 20 {
+			return 0, false
+		}
+		return 14 + int(binary.BigEndian.Uint16(b[16:18])), true
+	case etherTypeARP:
+		return 14 + 28, true
+	default:
+		return 14, true
+	}
+}
+
+func (b *Broker) handleFrame(raw []byte) {
+	f, err := parseEthernet(raw)
+	if err != nil {
+		return
+	}
+	b.learnMAC(f.Src)
+	switch f.Type {
+	case etherTypeARP:
+		op, senderMAC, _, targetIP, ok := parseARP(f.Payload)
+		if !ok || op != 1 { // request only
+			return
+		}
+		if targetIP.Equal(gatewayIP) || targetIP.Equal(dnsIP) {
+			b.writeFrame(buildEthernet(f.Src, brokerMAC, etherTypeARP,
+				buildARPReply(brokerMAC, targetIP, senderMAC, net.ParseIP("10.0.2.15").To4())))
+		}
+	case etherTypeIPv4:
+		p, err := parseIPv4(f.Payload)
+		if err != nil {
+			return
+		}
+		switch p.Proto {
+		case protoUDP:
+			b.handleUDP(p)
+		case protoTCP:
+			b.handleTCP(p)
+		default:
+			// ICMP and everything else: dropped (D8).
+		}
+	}
+}
+
+func (b *Broker) handleUDP(p ipv4Packet) {
+	u, err := parseUDP(p.Src, p.Dst, p.Data)
+	if err != nil {
+		return
+	}
+	if p.Dst.Equal(dnsIP) && u.DstPort == 53 {
+		b.handleDNS(p, u)
+		return
+	}
+	if u.DstPort == 67 && p.Dst.To4() != nil && p.Dst[3] == 255 {
+		b.handleDHCP(p, u)
+		return
+	}
+	if !b.policy.UDP {
+		return
+	}
+	b.handleUDPEgress(p, u)
+}
+
+func (b *Broker) handleDNS(p ipv4Packet, u udpPacket) {
+	var q dns.Msg
+	if err := q.Unpack(u.Data); err != nil {
+		return
+	}
+	resp := (&DNSHandler{Policy: b.policy, FakeIP: b.fakeIP, Audit: b.audit}).Answer(&q)
+	data, err := resp.Pack()
+	if err != nil {
+		return
+	}
+	b.sendIP(dnsIP, p.Src, protoUDP, buildUDP(dnsIP, p.Src, 53, u.SrcPort, data))
+}
+
+func (b *Broker) handleDHCP(p ipv4Packet, u udpPacket) {
+	data := u.Data
+	if len(data) < 236 {
+		return
+	}
+	op := data[0]
+	if op != 1 { // BOOTREQUEST only
+		return
+	}
+	xid := data[4:8]
+	var chaddr [16]byte
+	copy(chaddr[:], data[28:44])
+	msgType := byte(0)
+	// Options start at 236 (magic cookie).
+	if len(data) >= 240 && binary.BigEndian.Uint32(data[236:240]) == 0x63825363 {
+		for i := 240; i+2 <= len(data); {
+			code, ln := data[i], int(data[i+1])
+			if code == 0 { // pad
+				i++
+				continue
+			}
+			if code == 255 { // end
+				break
+			}
+			if code == 53 && ln >= 1 {
+				msgType = data[i+2]
+			}
+			i += 2 + ln
+		}
+	}
+	var respType byte
+	switch msgType {
+	case 1: // DISCOVER
+		respType = 2 // OFFER
+	case 3: // REQUEST
+		respType = 5 // ACK
+	default:
+		return
+	}
+	resp := make([]byte, 236)
+	resp[0] = 2
+	resp[1] = 1
+	resp[2] = 6
+	copy(resp[4:8], xid)
+	copy(resp[16:20], guestIP.To4())
+	copy(resp[20:24], gatewayIP.To4())
+	copy(resp[28:44], chaddr[:])
+	resp = append(resp, 0x63, 0x82, 0x53, 0x63) // magic cookie
+	addOpt := func(code byte, val []byte) {
+		resp = append(resp, code, byte(len(val)))
+		resp = append(resp, val...)
+	}
+	addOpt(53, []byte{respType})
+	addOpt(54, gatewayIP.To4())
+	addOpt(51, []byte{0, 0, 0x80, 0x00}) // lease 32768s
+	addOpt(1, []byte{255, 255, 255, 0})  // mask
+	addOpt(3, gatewayIP.To4())           // router
+	addOpt(6, dnsIP.To4())               // DNS
+	resp = append(resp, 255)
+	b.sendIP(gatewayIP, p.Src, protoUDP, buildUDP(gatewayIP, p.Src, 67, u.SrcPort, resp))
+}
+
+func (b *Broker) handleUDPEgress(p ipv4Packet, u udpPacket) {
+	select {
+	case b.udpSem <- struct{}{}:
+		defer func() { <-b.udpSem }()
+	default:
+		return
+	}
+	host, isFake := b.fakeIP.Lookup(p.Dst)
+	if !isFake {
+		host = p.Dst.String()
+	}
+	allowed := false
+	for _, r := range b.policy.UDPAllow {
+		if r.Matches(host, int(u.DstPort)) {
+			allowed = true
+			break
+		}
+	}
+	if !allowed {
+		b.audit.Log("deny", "udp", host, int(u.DstPort), "", "destination not in egress_udp_allow")
+		return
+	}
+	addrs, err := net.DefaultResolver.LookupIPAddr(context.Background(), host)
+	if err != nil || len(addrs) == 0 {
+		return
+	}
+	if err := b.checkIP(addrs[0].IP); err != nil {
+		b.audit.Log("deny", "udp", host, int(u.DstPort), "", err.Error())
+		return
+	}
+	up, err := net.DialUDP("udp", nil, &net.UDPAddr{IP: addrs[0].IP, Port: int(u.DstPort)})
+	if err != nil {
+		return
+	}
+	if _, err := up.Write(u.Data); err != nil {
+		up.Close()
+		return
+	}
+	b.audit.Log("allow", "udp", host, int(u.DstPort), "", "")
+	go func() {
+		defer up.Close()
+		buf := make([]byte, 65536)
+		_ = up.SetReadDeadline(time.Now().Add(10 * time.Second))
+		for {
+			n, err := up.Read(buf)
+			if err != nil || n == 0 {
+				return
+			}
+			b.sendIP(p.Dst, p.Src, protoUDP, buildUDP(p.Dst, p.Src, u.DstPort, u.SrcPort, buf[:n]))
+		}
+	}()
+}
+
+func (b *Broker) handleTCP(p ipv4Packet) {
+	seg, err := parseTCP(p.Src, p.Dst, p.Data)
+	if err != nil {
+		return
+	}
+	key := connKey{guestPort: seg.SrcPort, destIP: p.Dst.String(), destPort: seg.DstPort}
+	b.mu.Lock()
+	c, ok := b.conns[key]
+	b.mu.Unlock()
+
+	if seg.Flags&tcpFlagSYN != 0 && seg.Flags&tcpFlagACK == 0 {
+		b.onSYN(key, p, seg)
+		return
+	}
+	if seg.Flags&tcpFlagSYN != 0 && seg.Flags&tcpFlagACK != 0 {
+		// SYN-ACK: only for ingress (host-initiated) connections.
+		if ok && c.ingress && !c.established.Load() {
+			c.guestNext.Store(seg.Seq + 1)
+			c.established.Store(true)
+			b.sendTCP(p.Dst, p.Src, seg.DstPort, seg.SrcPort, c.serverSeq.Load(), seg.Seq+1, tcpFlagACK, nil)
+			b.audit.Log("allow", "tcp", p.Dst.String(), int(seg.SrcPort), "", "ingress established")
+		}
+		return
+	}
+	if !ok {
+		return
+	}
+	if seg.Flags&tcpFlagRST != 0 {
+		b.closeConn(key, c)
+		return
+	}
+	if seg.Flags&tcpFlagACK != 0 && !c.established.Load() && seg.Ack == c.isn+1 && !c.ingress {
+		c.established.Store(true)
+	}
+	if len(seg.Data) > 0 {
+		b.onData(key, c, p, seg)
+	}
+	if seg.Flags&tcpFlagFIN != 0 {
+		b.onFIN(key, c, p, seg)
+	}
+}
+
+func (b *Broker) onSYN(key connKey, p ipv4Packet, seg tcpSegment) {
+	b.mu.Lock()
+	if c, ok := b.conns[key]; ok && !c.ingress {
+		b.mu.Unlock()
+		// Retransmitted SYN: resend SYN-ACK.
+		b.sendTCP(p.Dst, p.Src, seg.DstPort, seg.SrcPort, c.isn, seg.Seq+1, tcpFlagSYN|tcpFlagACK, nil)
+		return
+	}
+	b.mu.Unlock()
+
+	select {
+	case b.tcpSem <- struct{}{}:
+		defer func() { <-b.tcpSem }()
+	default:
+		b.sendTCP(p.Dst, p.Src, seg.DstPort, seg.SrcPort, 0, seg.Seq+1, tcpFlagRST|tcpFlagACK, nil)
+		b.audit.Log("deny", "tcp", p.Dst.String(), int(seg.DstPort), "", "connection limit reached")
+		return
+	}
+	host, isFake := b.fakeIP.Lookup(p.Dst)
+	if !isFake {
+		host = p.Dst.String()
+	}
+	if !b.policy.Allowed(host, int(seg.DstPort)) {
+		b.sendTCP(p.Dst, p.Src, seg.DstPort, seg.SrcPort, 0, seg.Seq+1, tcpFlagRST|tcpFlagACK, nil)
+		b.audit.Log("deny", "tcp", host, int(seg.DstPort), "", "destination not in egress policy")
+		return
+	}
+	c := &guestConn{
+		key: key, host: host, destIP: p.Dst,
+		isn: uint32(time.Now().UnixNano()&0xffffffff) | 1,
+	}
+	c.guestNext.Store(seg.Seq + 1)
+	c.serverSeq.Store(c.isn)
+	b.mu.Lock()
+	b.conns[key] = c
+	b.mu.Unlock()
+	b.sendTCP(p.Dst, p.Src, seg.DstPort, seg.SrcPort, c.isn, seg.Seq+1, tcpFlagSYN|tcpFlagACK, nil)
+}
+
+func (b *Broker) onData(key connKey, c *guestConn, p ipv4Packet, seg tcpSegment) {
+	if c.ingress {
+		if c.hostConn != nil && seg.Seq >= c.guestNext.Load() {
+			_, _ = c.hostConn.Write(seg.Data)
+			c.guestNext.Add(uint32(len(seg.Data)))
+		}
+		return
+	}
+	if seg.Seq < c.guestNext.Load() {
+		return // duplicate / retransmit
+	}
+	if seg.Seq > c.guestNext.Load() {
+		return // out of order; guest will retransmit
+	}
+	c.guestNext.Add(uint32(len(seg.Data)))
+	if !c.verified {
+		c.pending = append(c.pending, seg.Data...)
+		if err := b.verifyFirstData(c); err != nil {
+			if errors.Is(err, errNeedMore) {
+				return
+			}
+			b.audit.Log("deny", "tcp", c.host, int(c.key.destPort), "", err.Error())
+			b.sendTCP(p.Dst, p.Src, seg.DstPort, seg.SrcPort, c.serverSeq.Load(), c.guestNext.Load(), tcpFlagRST|tcpFlagACK, nil)
+			b.closeConn(key, c)
+			return
+		}
+		// verified: dial upstream and flush pending bytes.
+		up, err := b.dialUpstream(c.host, int(c.key.destPort))
+		if err != nil {
+			b.audit.Log("deny", "tcp", c.host, int(c.key.destPort), "", err.Error())
+			b.sendTCP(p.Dst, p.Src, seg.DstPort, seg.SrcPort, c.serverSeq.Load(), c.guestNext.Load(), tcpFlagRST|tcpFlagACK, nil)
+			b.closeConn(key, c)
+			return
+		}
+		c.upstream = up
+		c.verified = true
+		b.audit.Log("allow", "tcp", c.host, int(c.key.destPort), "", "")
+		if _, err := up.Write(c.pending); err != nil {
+			b.closeConn(key, c)
+			return
+		}
+		c.pending = nil
+		go b.relayUpstream(c)
+		return
+	}
+	if c.upstream != nil {
+		_, _ = c.upstream.Write(seg.Data)
+	}
+}
+
+func (b *Broker) verifyFirstData(c *guestConn) error {
+	_, isFake := b.fakeIP.Lookup(c.destIP)
+	if !isFake {
+		c.verified = true // CIDR raw TCP: no L7 inspection
+		return nil
+	}
+	switch c.key.destPort {
+	case 443:
+		if len(c.pending) < 5 {
+			return errNeedMore
+		}
+		recLen := int(binary.BigEndian.Uint16(c.pending[3:5]))
+		if len(c.pending) < 5+recLen {
+			return errNeedMore
+		}
+		if c.pending[0] != 0x16 {
+			return fmt.Errorf("expected TLS handshake record, got type %d", c.pending[0])
+		}
+		sni, hasECH, ok := parseClientHelloSNI(c.pending[5 : 5+recLen])
+		if !ok {
+			return fmt.Errorf("unparseable ClientHello")
+		}
+		if hasECH {
+			return fmt.Errorf("ECH is not allowed for domain egress rules")
+		}
+		if !strings.EqualFold(sni, c.host) {
+			return fmt.Errorf("SNI %q does not match %q", sni, c.host)
+		}
+	case 80:
+		if !bytes.Contains(c.pending, []byte("\r\n\r\n")) {
+			return errNeedMore
+		}
+		return verifyHTTPBytes(c.pending, c.host)
+	}
+	c.verified = true
+	return nil
+}
+
+func parseClientHelloSNI(payload []byte) (sni string, hasECH bool, ok bool) {
+	if len(payload) < 4 || payload[0] != 1 {
+		return "", false, false
+	}
+	i := 4 + 2 + 32 // handshake hdr + version + random
+	if i >= len(payload) {
+		return "", false, false
+	}
+	sidLen := int(payload[i])
+	i++
+	if i+sidLen > len(payload) {
+		return "", false, false
+	}
+	i += sidLen
+	if i+2 > len(payload) {
+		return "", false, false
+	}
+	csLen := int(binary.BigEndian.Uint16(payload[i:]))
+	i += 2 + csLen
+	if i >= len(payload) {
+		return "", false, false
+	}
+	i++
+	i += int(payload[i]) // compression methods
+	if i+2 > len(payload) {
+		return "", false, false
+	}
+	extLen := int(binary.BigEndian.Uint16(payload[i:]))
+	i += 2
+	if i+extLen > len(payload) {
+		return "", false, false
+	}
+	end := i + extLen
+	for i+4 <= end {
+		typ := binary.BigEndian.Uint16(payload[i:])
+		l := int(binary.BigEndian.Uint16(payload[i+2:]))
+		i += 4
+		if i+l > end {
+			return "", false, false
+		}
+		switch typ {
+		case 0xfe0d: // encrypted_client_hello
+			hasECH = true
+		case 0: // server_name
+			body := payload[i : i+l]
+			if len(body) >= 3 {
+				nameLen := int(binary.BigEndian.Uint16(body[1:]))
+				if 3+nameLen <= len(body) {
+					sni = string(body[3 : 3+nameLen])
+				}
+			}
+		}
+		i += l
+	}
+	return sni, hasECH, true
+}
+
+func verifyHTTPBytes(data []byte, host string) error {
+	head := data[:bytes.Index(data, []byte("\r\n\r\n"))+4]
+	lines := strings.Split(string(head), "\r\n")
+	parts := strings.SplitN(strings.TrimSpace(lines[0]), " ", 3)
+	if len(parts) < 3 {
+		return fmt.Errorf("malformed HTTP request line")
+	}
+	if parts[0] == "CONNECT" {
+		return fmt.Errorf("CONNECT is not allowed")
+	}
+	gotHost := ""
+	for _, ln := range lines[1:] {
+		if k, v, ok := strings.Cut(ln, ":"); ok && strings.EqualFold(strings.TrimSpace(k), "Host") {
+			gotHost = strings.TrimSpace(v)
+		}
+	}
+	if h, _, err := net.SplitHostPort(gotHost); err == nil {
+		gotHost = h
+	}
+	if !strings.EqualFold(gotHost, host) {
+		return fmt.Errorf("HTTP Host %q does not match %q", gotHost, host)
+	}
+	return nil
+}
+
+func (b *Broker) relayUpstream(c *guestConn) {
+	buf := make([]byte, 65536)
+	for {
+		n, err := c.upstream.Read(buf)
+		if n > 0 {
+			b.sendTCP(c.destIP, guestIP, c.key.destPort, c.key.guestPort, c.serverSeq.Load(), c.guestNext.Load(), tcpFlagPSH|tcpFlagACK, buf[:n])
+			c.serverSeq.Add(uint32(n))
+		}
+		if err != nil {
+			c.upDone.Store(true)
+			b.sendTCP(c.destIP, guestIP, c.key.destPort, c.key.guestPort, c.serverSeq.Load(), c.guestNext.Load(), tcpFlagFIN|tcpFlagACK, nil)
+			c.serverSeq.Add(1)
+			if c.guestDone.Load() {
+				b.closeConn(c.key, c)
+			}
+			return
+		}
+	}
+}
+
+func (b *Broker) onFIN(key connKey, c *guestConn, p ipv4Packet, seg tcpSegment) {
+	if c.ingress {
+		if c.hostConn != nil {
+			if cw, ok := c.hostConn.(interface{ CloseWrite() error }); ok {
+				_ = cw.CloseWrite()
+			}
+		}
+		return
+	}
+	c.guestDone.Store(true)
+	b.sendTCP(p.Dst, p.Src, seg.DstPort, seg.SrcPort, c.serverSeq.Load(), seg.Seq+1, tcpFlagFIN|tcpFlagACK, nil)
+	c.serverSeq.Add(1)
+	if c.upstream != nil {
+		if cw, ok := c.upstream.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		}
+	}
+	if c.upDone.Load() {
+		b.closeConn(key, c)
+	}
+}
+
+func (b *Broker) closeConn(key connKey, c *guestConn) {
+	b.mu.Lock()
+	delete(b.conns, key)
+	b.mu.Unlock()
+	if c.upstream != nil {
+		c.upstream.Close()
+	}
+	if c.hostConn != nil {
+		c.hostConn.Close()
+	}
+}
+
+func (b *Broker) dialUpstream(host string, port int) (net.Conn, error) {
+	d := &net.Dialer{
+		Timeout: 15 * time.Second,
+		ControlContext: func(_ context.Context, _, address string, _ syscall.RawConn) error {
+			h, _, err := net.SplitHostPort(address)
+			if err != nil {
+				return err
+			}
+			ip := net.ParseIP(h)
+			if ip == nil {
+				return fmt.Errorf("upstream dial resolved to non-IP %s", address)
+			}
+			return b.checkIP(ip)
+		},
+	}
+	return d.DialContext(context.Background(), "tcp", net.JoinHostPort(host, strconv.Itoa(port)))
+}
+
+func (b *Broker) serveIngress(f Forward) {
+	ln, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(f.Host)))
+	if err != nil {
+		return
+	}
+	defer ln.Close()
+	for {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		go b.startIngress(c, f)
+	}
+}
+
+func (b *Broker) startIngress(hostConn net.Conn, f Forward) {
+	srcPort := uint16(32768 + (time.Now().UnixNano() % 30000))
+	key := connKey{guestPort: srcPort, destIP: guestIP.String(), destPort: uint16(f.Guest)}
+	c := &guestConn{
+		key: key, host: guestIP.String(), destIP: guestIP, ingress: true,
+		hostConn: hostConn,
+		isn:      uint32(time.Now().UnixNano()&0xffffffff) | 1,
+	}
+	c.serverSeq.Store(c.isn)
+	b.mu.Lock()
+	b.conns[key] = c
+	b.mu.Unlock()
+	b.sendTCP(guestIP, gatewayIP, c.key.destPort, srcPort, c.isn, 0, tcpFlagSYN, nil)
+	// host -> guest relay once established.
+	go func() {
+		buf := make([]byte, 65536)
+		for {
+			n, err := hostConn.Read(buf)
+			if err != nil || n == 0 {
+				return
+			}
+			b.mu.Lock()
+			est := c.established.Load()
+			b.mu.Unlock()
+			if !est {
+				return
+			}
+			b.sendTCP(guestIP, gatewayIP, c.key.destPort, srcPort, c.serverSeq.Load(), c.guestNext.Load(), tcpFlagPSH|tcpFlagACK, buf[:n])
+			c.serverSeq.Add(uint32(n))
+		}
+	}()
+}

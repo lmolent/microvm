@@ -1,0 +1,246 @@
+package egress
+
+import (
+	"encoding/binary"
+	"net"
+	"strconv"
+	"testing"
+	"time"
+
+	"github.com/miekg/dns"
+)
+
+var (
+	testGuestMAC = [6]byte{0x52, 0x54, 0x00, 0xaa, 0xbb, 0xcc}
+	testGuestIP  = net.ParseIP("10.0.2.15").To4()
+	testEchoIP   = net.ParseIP("127.0.0.1").To4() // checkIP stubbed in tests
+	testEchoPort = uint16(18080)
+)
+
+func newTestBroker(t *testing.T, allow, deny []string) (*Broker, net.Conn) {
+	t.Helper()
+	p := mustPolicy(t, allow, deny)
+	p.VM = "testvm"
+	b := &Broker{
+		policy:  p,
+		fakeIP:  NewFakeIPAllocator(),
+		audit:   nil,
+		checkIP: func(net.IP) error { return nil }, // test hook: bypass D4 for local echo server
+		conns:   map[connKey]*guestConn{},
+		tcpSem:  make(chan struct{}, 512),
+		udpSem:  make(chan struct{}, 256),
+	}
+	guestEnd, brokerEnd := net.Pipe()
+	b.conn = brokerEnd
+	go func() { _ = b.frameLoop() }()
+	t.Cleanup(func() { guestEnd.Close(); brokerEnd.Close() })
+	return b, guestEnd
+}
+
+func readFrame(t *testing.T, c net.Conn) ethernetFrame {
+	t.Helper()
+	_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
+	buf := make([]byte, 65536)
+	n, err := c.Read(buf)
+	if err != nil {
+		t.Fatalf("read frame: %v", err)
+	}
+	f, err := parseEthernet(buf[:n])
+	if err != nil {
+		t.Fatalf("parse frame: %v", err)
+	}
+	return f
+}
+
+func writeFrame(t *testing.T, c net.Conn, f []byte) {
+	t.Helper()
+	_ = c.SetWriteDeadline(time.Now().Add(3 * time.Second))
+	if _, err := c.Write(f); err != nil {
+		t.Fatalf("write frame: %v", err)
+	}
+}
+
+func TestBrokerARPReply(t *testing.T) {
+	_, guest := newTestBroker(t, nil, nil)
+	arp := make([]byte, 28)
+	binary.BigEndian.PutUint16(arp[0:2], 1)
+	binary.BigEndian.PutUint16(arp[2:4], etherTypeIPv4)
+	arp[4], arp[5] = 6, 4
+	binary.BigEndian.PutUint16(arp[6:8], 1) // request
+	copy(arp[8:14], testGuestMAC[:])
+	copy(arp[14:18], testGuestIP.To4())
+	copy(arp[24:28], gatewayIP.To4())
+	writeFrame(t, guest, buildEthernet([6]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff}, testGuestMAC, etherTypeARP, arp))
+
+	reply := readFrame(t, guest)
+	if reply.Type != etherTypeARP {
+		t.Fatalf("reply type = %#x, want ARP", reply.Type)
+	}
+	op, senderMAC, senderIP, _, ok := parseARP(reply.Payload)
+	if !ok || op != 2 || senderMAC != brokerMAC || !senderIP.Equal(gatewayIP) {
+		t.Fatalf("ARP reply = op %d mac %v ip %v ok %v", op, senderMAC, senderIP, ok)
+	}
+}
+
+func TestBrokerDHCPOffer(t *testing.T) {
+	_, guest := newTestBroker(t, nil, nil)
+	req := make([]byte, 240)
+	req[0] = 1 // BOOTREQUEST
+	copy(req[4:8], []byte{0x12, 0x34, 0x56, 0x78})
+	copy(req[28:34], testGuestMAC[:])
+	binary.BigEndian.PutUint32(req[236:240], 0x63825363)
+	req = append(req, 53, 1, 1, 255)
+	writeFrame(t, guest, buildEthernet([6]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff}, testGuestMAC, etherTypeIPv4,
+		buildIPv4(testGuestIP, net.ParseIP("255.255.255.255").To4(), protoUDP, 1,
+			buildUDP(testGuestIP, net.ParseIP("255.255.255.255").To4(), 68, 67, req))))
+	f := readFrame(t, guest)
+	p, err := parseIPv4(f.Payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := parseUDP(p.Src, p.Dst, p.Data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u.DstPort != 68 || len(u.Data) < 236 || u.Data[0] != 2 {
+		t.Fatalf("DHCP reply = op %d to port %d", u.Data[0], u.DstPort)
+	}
+	if !net.IP(u.Data[16:20]).Equal(guestIP) {
+		t.Fatalf("DHCP yiaddr = %v, want %v", u.Data[16:20], guestIP)
+	}
+	if !net.IP(u.Data[20:24]).Equal(gatewayIP) {
+		t.Fatalf("DHCP siaddr = %v, want %v", u.Data[20:24], gatewayIP)
+	}
+}
+
+func TestBrokerDNSOverUDP(t *testing.T) {
+	_, guest := newTestBroker(t, []string{"api.example.com"}, nil)
+	data := buildDNSQuery(t, "evil.example.org.", 1)
+	writeFrame(t, guest, buildEthernet(brokerMAC, testGuestMAC, etherTypeIPv4,
+		buildIPv4(testGuestIP, dnsIP, protoUDP, 2, buildUDP(testGuestIP, dnsIP, 40000, 53, data))))
+	f := readFrame(t, guest)
+	p, err := parseIPv4(f.Payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := parseUDP(p.Src, p.Dst, p.Data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp := new(dns.Msg)
+	if err := resp.Unpack(u.Data); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Rcode != dns.RcodeRefused {
+		t.Fatalf("rcode = %d, want REFUSED", resp.Rcode)
+	}
+	// Allowed host gets a Fake-IP A answer.
+	data = buildDNSQuery(t, "api.example.com.", 1)
+	writeFrame(t, guest, buildEthernet(brokerMAC, testGuestMAC, etherTypeIPv4,
+		buildIPv4(testGuestIP, dnsIP, protoUDP, 3, buildUDP(testGuestIP, dnsIP, 40001, 53, data))))
+	f = readFrame(t, guest)
+	p, _ = parseIPv4(f.Payload)
+	u, _ = parseUDP(p.Src, p.Dst, p.Data)
+	resp = new(dns.Msg)
+	if err := resp.Unpack(u.Data); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Rcode != dns.RcodeSuccess || len(resp.Answer) != 1 {
+		t.Fatalf("allowed A: rcode=%d answers=%v", resp.Rcode, resp.Answer)
+	}
+	if a, ok := resp.Answer[0].(*dns.A); !ok || !a.A.To4().Equal(net.ParseIP("198.18.0.1").To4()) {
+		t.Fatalf("A answer = %v, want Fake-IP 198.18.0.1", resp.Answer[0])
+	}
+}
+
+func buildDNSQuery(t *testing.T, name string, qtype uint16) []byte {
+	t.Helper()
+	m := new(dns.Msg)
+	m.SetQuestion(name, qtype)
+	data, err := m.Pack()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+func TestBrokerTCPToCIDRServer(t *testing.T) {
+	// Echo server on a public-looking address (checkIP stubbed in the
+	// test broker). Policy allows the CIDR only.
+	ln, err := net.Listen("tcp", net.JoinHostPort(testEchoIP.String(), strconv.Itoa(int(testEchoPort))))
+	if err != nil {
+		t.Skipf("cannot bind test echo server: %v", err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				buf := make([]byte, 1024)
+				for {
+					n, err := c.Read(buf)
+					if err != nil || n == 0 {
+						c.Close()
+						return
+					}
+					if _, err := c.Write(buf[:n]); err != nil {
+						c.Close()
+						return
+					}
+				}
+			}(c)
+		}
+	}()
+
+	_, guest := newTestBroker(t, []string{"127.0.0.0/8:18080"}, nil)
+	// SYN from guest.
+	writeFrame(t, guest, buildEthernet(brokerMAC, testGuestMAC, etherTypeIPv4,
+		buildIPv4(testGuestIP, testEchoIP, protoTCP, 10,
+			buildTCP(testGuestIP, testEchoIP, 40000, testEchoPort, 1000, 0, tcpFlagSYN, 65535, nil))))
+	synAck := readFrame(t, guest)
+	p, err := parseIPv4(synAck.Payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seg, err := parseTCP(p.Src, p.Dst, p.Data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if seg.Flags&(tcpFlagSYN|tcpFlagACK) != tcpFlagSYN|tcpFlagACK {
+		t.Fatalf("expected SYN-ACK, got flags %#x", seg.Flags)
+	}
+	serverSeq := seg.Seq
+	// ACK + data "hello" in one segment.
+	writeFrame(t, guest, buildEthernet(brokerMAC, testGuestMAC, etherTypeIPv4,
+		buildIPv4(testGuestIP, testEchoIP, protoTCP, 11,
+			buildTCP(testGuestIP, testEchoIP, 40000, testEchoPort, 1001, serverSeq+1, tcpFlagPSH|tcpFlagACK, 65535, []byte("hello")))))
+	// Echoed data comes back as a TCP segment.
+	f := readFrame(t, guest)
+	p, _ = parseIPv4(f.Payload)
+	seg, _ = parseTCP(p.Src, p.Dst, p.Data)
+	if string(seg.Data) != "hello" {
+		t.Fatalf("echoed data = %q, want %q", seg.Data, "hello")
+	}
+}
+
+func TestBrokerTCPDeniedGetsRST(t *testing.T) {
+	_, guest := newTestBroker(t, nil, nil)
+	writeFrame(t, guest, buildEthernet(brokerMAC, testGuestMAC, etherTypeIPv4,
+		buildIPv4(testGuestIP, testEchoIP, protoTCP, 10,
+			buildTCP(testGuestIP, testEchoIP, 40000, 443, 1000, 0, tcpFlagSYN, 65535, nil))))
+	f := readFrame(t, guest)
+	p, err := parseIPv4(f.Payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seg, err := parseTCP(p.Src, p.Dst, p.Data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if seg.Flags&tcpFlagRST == 0 {
+		t.Fatalf("expected RST for denied SYN, got flags %#x", seg.Flags)
+	}
+}

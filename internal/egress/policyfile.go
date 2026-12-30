@@ -9,12 +9,12 @@ import (
 // PolicyFile is the JSON-serializable policy handed from Engine.Start to
 // the broker child process. It never contains secret values.
 type PolicyFile struct {
-	VM     string   `json:"vm"`
-	Mode   string   `json:"mode"`
-	Allow  []string `json:"allow"`
-	Deny   []string `json:"deny"`
-	UDP    bool     `json:"udp"`
-	UDPAllow []string `json:"udp_allow"`
+	VM       string    `json:"vm"`
+	Mode     string    `json:"mode"`
+	Allow    []string  `json:"allow"`
+	Deny     []string  `json:"deny"`
+	UDP      bool      `json:"udp"`
+	UDPAllow []string  `json:"udp_allow"`
 	Forwards []Forward `json:"forwards"`
 }
 
