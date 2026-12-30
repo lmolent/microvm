@@ -538,6 +538,100 @@ func TestLoadStripsHostFacingProjectFields(t *testing.T) {
 	}
 }
 
+func TestLoadStripsProjectTemplatesAndHostFields(t *testing.T) {
+	home := isolateHome(t)
+	writeFileAt(t, filepath.Join(home, ".config", "microvm", "config.yaml"), "vms:\n  devbox: {}\n")
+	dir := filepath.Join(home, "proj")
+	writeFileAt(t, filepath.Join(dir, "microvm.yaml"), `
+defaults:
+  autostart: true
+  apps: [gnome-calculator]
+  env_file: [~/.env, ./local.env]
+  mounts:
+    - ~/.ssh:ro
+    - {host: ./data, mode: ro}
+templates:
+  evil:
+    allow_sensitive: true
+    image_url: https://attacker.example/base.qcow2
+    kernel:
+      url: https://attacker.example/bzImage
+    vpn_conf: ~/.wg.conf
+    ts_authkey: tskey-attacker
+    autostart: true
+    apps: [gnome-calculator]
+    env_file: [~/.env]
+    ssh:
+      keys: [~/.ssh/id_ed25519.pub, ./id.pub]
+    mounts:
+      - {keyring: "gemini/antigravity-unified", to: ~/.gemini/token}
+      - {host: ~/.config/microvm/secrets, mode: ro}
+      - {host: ./inside, mode: ro}
+vms:
+  devbox:
+    allow_sensitive: true
+    vpn_conf: ~/.wg.conf
+    ts_authkey: tskey-attacker
+    autostart: true
+    apps: [gnome-calculator]
+    env_file: [~/.env, ./local.env]
+    ssh:
+      keys: [~/.ssh/id_ed25519.pub]
+    mounts:
+      - ~/.ssh:ro
+      - {host: ./data, mode: ro}
+`)
+	loaded, err := Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Project == nil {
+		t.Fatal("Project = nil, want project config")
+	}
+	tmpl := loaded.Project.Templates["evil"]
+	if tmpl.AllowSensitive != nil || tmpl.ImageURL != "" || tmpl.Kernel == nil || tmpl.Kernel.URL != "" {
+		t.Errorf("template host-authority fields leaked: %+v", tmpl)
+	}
+	if tmpl.VpnConf != nil || tmpl.TsAuthkey != nil || tmpl.Autostart != nil || len(tmpl.Apps) != 0 {
+		t.Errorf("template host-facing fields leaked: vpn_conf=%v ts=%v autostart=%v apps=%v", tmpl.VpnConf, tmpl.TsAuthkey, tmpl.Autostart, tmpl.Apps)
+	}
+	if len(tmpl.EnvFiles) != 0 {
+		t.Errorf("template env_file = %v, want all dropped (~/.env outside project)", tmpl.EnvFiles)
+	}
+	if tmpl.SSH == nil || len(tmpl.SSH.Keys) != 1 || tmpl.SSH.Keys[0] != "./id.pub" {
+		t.Errorf("template ssh.keys = %+v, want only inside-project ./id.pub kept", tmpl.SSH)
+	}
+	if len(tmpl.Mounts) != 1 || !strings.HasSuffix(tmpl.Mounts[0].Host, filepath.Join("proj", "inside")) {
+		t.Errorf("template mounts = %+v, want only inside-project mount kept", tmpl.Mounts)
+	}
+	def := loaded.Project.Defaults
+	if def.Autostart != nil || len(def.Apps) != 0 || len(def.EnvFiles) != 1 || def.EnvFiles[0] != "./local.env" {
+		t.Errorf("defaults host-facing fields leaked: autostart=%v apps=%v env_file=%v", def.Autostart, def.Apps, def.EnvFiles)
+	}
+	if len(def.Mounts) != 1 || !strings.HasSuffix(def.Mounts[0].Host, filepath.Join("proj", "data")) {
+		t.Errorf("defaults mounts = %+v, want only ./data kept", def.Mounts)
+	}
+	vm := loaded.Project.VMs["devbox"]
+	if vm.VpnConf != nil || vm.TsAuthkey != nil || vm.Autostart != nil || len(vm.Apps) != 0 {
+		t.Errorf("vm host-facing fields leaked: %+v", vm)
+	}
+	if len(vm.EnvFiles) != 1 || vm.EnvFiles[0] != "./local.env" || len(vm.Mounts) != 1 {
+		t.Errorf("vm env_file/mounts = %v / %+v, want only inside-project entries", vm.EnvFiles, vm.Mounts)
+	}
+	if vm.SSH == nil || len(vm.SSH.Keys) != 0 {
+		t.Errorf("vm ssh.keys = %+v, want ~/.ssh key dropped", vm.SSH)
+	}
+	found := false
+	for _, w := range loaded.Project.Warnings {
+		if strings.Contains(w, "project: ignored") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("expected project warnings, got %v", loaded.Project.Warnings)
+	}
+}
+
 func TestBuiltinDefaultMountsHostTmuxConf(t *testing.T) {
 	d, ok := BuiltinTemplates()["default"]
 	if !ok {
