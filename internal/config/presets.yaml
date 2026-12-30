@@ -39,6 +39,7 @@ templates:
       - ~/.config/git:ro?
 
   opencode:
+    egress: balanced
     mise: [opencode]
     command: opencode
     mounts:
@@ -46,6 +47,7 @@ templates:
       - ~/.local/share/opencode/auth.json:copy?
 
   agy:
+    egress: balanced
     mise: [agy]
     command: agy
     mounts:

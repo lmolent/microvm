@@ -186,6 +186,18 @@ vms:
 	}
 }
 
+func TestAgentPresetsAreBalanced(t *testing.T) {
+	// D6: opencode/agy (and the composed default) run under the broker
+	// once egress E2E passes; keep this pinned so the flip cannot
+	// silently regress to open.
+	for _, name := range []string{"opencode", "agy"} {
+		tpl, ok := BuiltinTemplates()[name]
+		if !ok || tpl.Egress == nil || *tpl.Egress != "balanced" {
+			t.Errorf("preset %s egress = %v, want balanced", name, tpl.Egress)
+		}
+	}
+}
+
 func TestBalancedPresetPinnedHosts(t *testing.T) {
 	allow, ok := EgressPresetAllow("balanced")
 	if !ok {
