@@ -277,7 +277,7 @@ func wrapperScript(exePath, vmName, name, projectDir string) string {
 	if projectDir != "" {
 		fmt.Fprintf(&b, "cd %s 2>/dev/null || true\n", shQuote(projectDir))
 	}
-	fmt.Fprintf(&b, "%s start %s >/dev/null 2>&1 || true\n", shQuote(exePath), shQuote(vmName))
+	fmt.Fprintf(&b, "%s run -d --name %s >/dev/null 2>&1 || true\n", shQuote(exePath), shQuote(vmName))
 	fmt.Fprintf(&b, "exec %s gui %s -- %s\n", shQuote(exePath), shQuote(vmName), shQuote(name))
 	return b.String()
 }

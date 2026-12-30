@@ -81,12 +81,12 @@ Your personal defaults apply everywhere once you write them once:
 ```bash
 microvm config init --global     # $XDG_CONFIG_HOME/microvm/config.yaml (default ~/.config/...)
 microvm config init              # ./microvm.yaml (project-only needs)
-microvm start devbox             # fetches kernel+image on first run (cached afterwards)
+microvm run -d --name devbox .   # fetches kernel+image on first run (cached afterwards)
 microvm ssh devbox               # ssh into it (or ssh vm-devbox after config-install)
 microvm stop devbox
 ```
 
-`microvm config example` prints the full reference; `microvm template list`
+`microvm config example` prints the full reference; `microvm template`
 lists the built-in presets and `microvm template show <name>` shows one.
 
 ## Sandboxes (sbx-style)
@@ -118,13 +118,13 @@ The common flags have short forms: `-n`/`--name`, `-t`/`--template`, `-f`/`--fro
 
 **List and connect from anywhere.** `run .` names the sandbox after the current
 directory, but sandboxes are machine-wide — from any directory, `microvm ls`
-shows them all (running first) and `attach`/`exec` drop you into the sandbox's
+shows them all (running first) and `run --name`/`exec` drop you into the sandbox's
 own workspace:
 
 ```bash
 cd ~/project-a && microvm run -d --name a .   # start a background sandbox
 cd /tmp && microvm ls                          # a is listed (running), wherever you are
-microvm attach a                               # interactive shell in ~/project-a
+microvm run --name a .                       # interactive shell in ~/project-a
 microvm exec a -- make test                    # run a command in ~/project-a
 ```
 
@@ -132,12 +132,12 @@ Lifecycle and helpers:
 
 ```bash
 microvm ls                 # list sandboxes (alias: list)
-microvm attach my-sandbox  # reconnect (start if stopped) + shell in the workspace
-microvm attach -w src my-sandbox        # ... starting in a subdirectory
+microvm run --name my-sandbox . # reconnect (start if stopped) + shell in the workspace
+microvm run --name my-sandbox -w src .   # ... starting in a subdirectory
 microvm exec my-sandbox -- make test    # run a command in the workspace
 microvm exec -t my-sandbox -- bash     # interactive shell (tty) in the workspace
 microvm exec -e K=V my-sandbox -- cmd   # with an env var; exit code propagates
-microvm inspect my-sandbox # details (alias: status)
+microvm ls -o json   # detailed VM list (pid, template, vpn, ...)
 microvm cp ./f my-sandbox:/home/lm/proj/f   # copy files (one side <vm>:/path)
 microvm stop my-sandbox    # stop (config VMs keep files; ad-hoc VMs are removed)
 microvm rm my-sandbox      # remove the sandbox and all its state
@@ -628,26 +628,27 @@ Direct usage without any install: `microvm ssh <vm>` / `microvm ssh <vm> -- <cmd
 
 ## Console
 
-`microvm shell <vm>` attaches the serial console (raw terminal; detach with
+`microvm run <vm> console` attaches the serial console (raw terminal; detach with
 Ctrl-]). `microvm logs <vm>` tails the console log. The busybox init prints
 `MICROVM_READY` and starts getty+sshd; `init: auto` picks systemd when the base
 image provides it.
 
 ### One-command dev workflow
 
-`microvm shell` with **no name** is project mode: it uses the single VM defined
-in `./microvm.yaml` (or an ad-hoc VM named after the current directory when
-there is no project config), starts it if needed, and mounts the current
-directory at `guest:/workspace` (unless a shared dir is already configured).
-So this is the whole workflow:
+Bare `microvm run` (or `microvm run .`) selects the single VM defined in
+`./microvm.yaml`, or creates an ad-hoc VM named after the current directory
+when there is no project config, and mounts the current directory at
+`guest:/workspace` (unless a shared dir is already configured). So this is
+the whole workflow:
 
 ```bash
 cd myproject
-microvm shell        # boot (if needed) + drop into a console with . mounted
+microvm run          # boot (if needed) + drop into a shell with . mounted
 ```
 
 With several VMs in the project config, name the one you want:
-`microvm shell <vm>`.
+`microvm run --name <vm> .`. `microvm run console` attaches the serial
+console instead of a shell.
 
 ### Dev environments via mise
 
@@ -656,7 +657,7 @@ project's `mise.toml` sets up its toolchain inside the VM:
 
 ```bash
 cd myproject            # contains mise.toml
-microvm shell           # VM boots with this directory at guest:/workspace
+microvm run            # VM boots with this directory at guest:/workspace
 cd /workspace
 mise install            # installs the tools from mise.toml (needs network)
 ```
@@ -710,7 +711,7 @@ What you get:
 Running a GUI app:
 
 ```bash
-microvm start dev
+microvm run -d --name dev .
 microvm gui dev -- foot        # foot window shows up on the host desktop
 ```
 

@@ -78,7 +78,7 @@ func Generate(l *config.Loaded) (string, error) {
 				// Not started yet: no real port exists. Comment the whole
 				// block out so `ssh vm-<name>` cannot hit a guessed port
 				// that belongs to another VM.
-				block.WriteString(fmt.Sprintf("  # not started; `microvm start %s` assigns a port\n", name))
+				block.WriteString(fmt.Sprintf("  # not started; `microvm run -d --name %s` assigns a port\n", name))
 			}
 			for _, k := range v.SSH.Keys {
 				if strings.HasSuffix(k, ".pub") {
@@ -226,7 +226,7 @@ func ResolveConn(l *config.Loaded, name string) (*Conn, error) {
 	}
 	st := vm.LoadState(name)
 	if st == nil || !st.Running() {
-		return nil, fmt.Errorf("VM %q is not running — start it first: microvm start %s", name, name)
+		return nil, fmt.Errorf("VM %q is not running — start it first: microvm run -d --name %s", name, name)
 	}
 	c := &Conn{Host: "127.0.0.1", Port: st.SSHPort, User: v.SSH.User, VM: v}
 	for _, k := range v.SSH.Keys {

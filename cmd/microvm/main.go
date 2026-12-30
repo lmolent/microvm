@@ -98,7 +98,7 @@ Quick start (zero-config, no config files needed):
   microvm run opencode .           # built-in preset, no -t needed
   microvm run -d --name srv .      # keep it running in the background
   microvm ls                       # list sandboxes
-  microvm attach srv               # reconnect from anywhere
+  microvm run --name srv .         # reconnect from anywhere
   microvm rm srv                   # remove it
 
 Personal defaults (applied everywhere, once):
@@ -147,21 +147,18 @@ Exit codes: 0 success/help, 1 error, 2 usage/flag error, 125 exec infra failure.
 	root.AddCommand(newGWCmd())
 	root.AddCommand(newKernelCmd())
 	root.AddCommand(newImageCmd())
-	root.AddCommand(newStartCmd())
 	root.AddCommand(newStopCmd())
 	root.AddCommand(newResetCmd())
 	root.AddCommand(newRmCmd())
 	root.AddCommand(newSnapshotCmd())
 	root.AddCommand(newListCmd())
 	root.AddCommand(newLogsCmd())
-	root.AddCommand(newShellCmd())
 	// balloon folded into `mem` (see newMemCmd)
 	root.AddCommand(newMemCmd())
 	root.AddCommand(newSSHCmd())
 	root.AddCommand(newGUICmd())
-	root.AddCommand(newRunCmd(), newCreateCmd())
+	root.AddCommand(newRunCmd())
 	root.AddCommand(newExecCmd())
-	root.AddCommand(newAttachCmd())
 	root.AddCommand(newPruneCmd())
 	root.AddCommand(newCPCmd())
 	root.AddCommand(newSecretCmd())

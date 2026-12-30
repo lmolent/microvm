@@ -19,13 +19,22 @@ import (
 	"microvm/internal/vm"
 )
 
-func classifyRunPositional(posArgs []string, findTemplate func(string) (config.Spec, bool)) (workspace string, extraMounts []config.Mount, cmdTokens []string, posTemplate string, err error) {
+// classifyRunPositional splits `run` positionals into workspace,
+// extra mounts, guest command tokens, a template name and a mode
+// ("shell" or "console"; "" = default shell). `shell`/`console` are
+// reserved words, checked before template detection.
+func classifyRunPositional(posArgs []string, findTemplate func(string) (config.Spec, bool)) (workspace string, extraMounts []config.Mount, cmdTokens []string, posTemplate string, mode string, err error) {
 	for _, a := range posArgs {
 		switch {
+		case a == "shell" || a == "console":
+			if mode != "" {
+				return "", nil, nil, "", "", fmt.Errorf("only one of shell|console may be given")
+			}
+			mode = a
 		case strings.Contains(a, ":"):
 			m, merr := config.ParseMountString(a)
 			if merr != nil {
-				return "", nil, nil, "", fmt.Errorf("invalid mount %q: %w", a, merr)
+				return "", nil, nil, "", "", fmt.Errorf("invalid mount %q: %w", a, merr)
 			}
 			extraMounts = append(extraMounts, m)
 		case looksLikePath(a):
@@ -34,7 +43,7 @@ func classifyRunPositional(posArgs []string, findTemplate func(string) (config.S
 			} else {
 				m, merr := config.ParseMountString(a)
 				if merr != nil {
-					return "", nil, nil, "", fmt.Errorf("invalid mount %q: %w", a, merr)
+					return "", nil, nil, "", "", fmt.Errorf("invalid mount %q: %w", a, merr)
 				}
 				extraMounts = append(extraMounts, m)
 			}
@@ -48,7 +57,28 @@ func classifyRunPositional(posArgs []string, findTemplate func(string) (config.S
 			cmdTokens = append(cmdTokens, a)
 		}
 	}
-	return workspace, extraMounts, cmdTokens, posTemplate, nil
+	return workspace, extraMounts, cmdTokens, posTemplate, mode, nil
+}
+
+// selectProjectVM returns the single VM defined in the nearest
+// project config, for bare `run` / `run .`. It only applies with no
+// explicit dir (or dir `.`/`./`); any other dir is an adhoc VM.
+func selectProjectVM(e *vm.Engine, explicitDir string) (string, error) {
+	if explicitDir != "" && explicitDir != "." && explicitDir != "./" {
+		return "", nil
+	}
+	if e == nil || e.Loaded == nil || e.Loaded.Project == nil || len(e.Loaded.Project.VMs) == 0 {
+		return "", nil
+	}
+	names := make([]string, 0, len(e.Loaded.Project.VMs))
+	for n := range e.Loaded.Project.VMs {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	if len(names) == 1 {
+		return names[0], nil
+	}
+	return "", fmt.Errorf("project defines %d VMs (%s) — pass --name <name> or a directory", len(names), strings.Join(names, ", "))
 }
 
 // cmdRun is the workflow entry point: `microvm run [--name X] [workspace]`
@@ -69,7 +99,7 @@ type runFlags struct {
 	name, group, tmpl, base, from, vpn, wgConf, initMode, memS, maxMemS, sshKey, sshUser, shared, workdir string
 	egress                                                                                                string
 	cpus                                                                                                  int
-	detach, wait, create, clone, autostart, rm, allowSensitive, console, timeFlag, keep                   bool
+	detach, wait, create, clone, autostart, rm, allowSensitive, timeFlag, keep                            bool
 	fwdFlags                                                                                              forwardList
 	envFlags, envFiles                                                                                    envList
 	mountFlags                                                                                            mountList
@@ -79,15 +109,18 @@ type runFlags struct {
 func newRunCmd() *cobra.Command {
 	var rf runFlags
 	cmd := &cobra.Command{
-		Use:   "run [flags] [dir] [-- command...]",
-		Short: "Create/reconnect a named sandbox (workspace mounted at the same path in the guest), then attach a shell",
+		Use:   "run [template] [dir] [shell|console] [-- command...]",
+		Short: "Create/reconnect a sandbox and attach a shell or the serial console",
 		Long: `Create (or reconnect to) a named sandbox with the workspace mounted at
 the same absolute path inside the guest, then attach an interactive shell.
+Bare ` + "`run`" + ` / ` + "`run .`" + ` selects the single VM of the nearest
+project config; otherwise an adhoc VM by directory basename.
 
 The VM persists across terminals (spec.yaml in its state dir). By default
 the VM is stopped when the attached session ends (you started it); a VM
 that was already running is left running (you joined it). -d never stops it.`,
-		Example: `  microvm run --name my-sandbox .
+		Example: `  microvm run opencode .
+  microvm run . console
   microvm run -d --name srv .
   microvm run --rm --name tmp .
   microvm run --name x -- make build`,
@@ -126,7 +159,6 @@ that was already running is left running (you joined it). -d never stops it.`,
 	cmd.Flags().BoolVarP(&rf.rm, "rm", "r", false, "throwaway: ephemeral snapshot + remove all state when the session ends")
 	cmd.Flags().BoolVar(&rf.keep, "keep", false, "leave the VM running after the session ends (warm sandbox; see idle_timeout)")
 	cmd.Flags().BoolVar(&rf.allowSensitive, "allow-sensitive", false, "allow a workspace overlapping host state/config/credential dirs (~/.ssh, ~/.config/microvm, state)")
-	cmd.Flags().BoolVarP(&rf.console, "console", "s", false, "attach the serial console instead of ssh")
 	cmd.Flags().BoolVar(&rf.timeFlag, "time", false, "print boot timing")
 	cmd.Flags().StringVar(&rf.shared, "shared", "", "workspace dir (default: current dir; a positional path also works)")
 	cmd.Flags().StringVarP(&rf.workdir, "workdir", "w", "", "directory to start the session in (relative to the workspace)")
@@ -136,18 +168,6 @@ that was already running is left running (you joined it). -d never stops it.`,
 	cmd.Flags().StringVar(&rf.egress, "egress", "", "host egress policy: open|balanced|deny (default open; broker lands in P1)")
 	cmd.Flags().StringArrayVar(&rf.allowFlags, "allow", nil, "egress allow rule host[:port] or CIDR[:port] (repeatable)")
 	cmd.Flags().StringArrayVar(&rf.denyFlags, "deny", nil, "egress deny rule host[:port] or CIDR[:port] (repeatable, wins over --allow)")
-	return cmd
-}
-
-func newCreateCmd() *cobra.Command {
-	cmd := newRunCmd()
-	cmd.Use = "create"
-	cmd.Hidden = true
-	cmd.Short = "Alias for `run -d`"
-	cmd.PreRun = func(cmd *cobra.Command, args []string) {
-		// Equivalent to `run -d`: force detach unless explicitly set.
-		_ = cmd.Flags().Set("detach", "true")
-	}
 	return cmd
 }
 
@@ -199,11 +219,22 @@ func runRun(posArgs, cmdArgs []string, rf *runFlags, flagSet map[string]bool) er
 	if err != nil {
 		return err
 	}
-	workspace, extraMounts, cmdTokens, posTemplate, err := classifyRunPositional(posArgs, e.Loaded.FindTemplate)
+	workspace, extraMounts, cmdTokens, posTemplate, mode, err := classifyRunPositional(posArgs, e.Loaded.FindTemplate)
 	if err != nil {
 		return err
 	}
-	explicitShell := false
+	if mode == "console" {
+		if detach {
+			return usageErr("-d and console conflict: detach returns immediately, console attaches")
+		}
+		if len(cmdArgs) > 0 {
+			return usageErr("console with a guest command after -- is not supported: use `run <vm> -- <cmd>` for commands")
+		}
+		if len(cmdTokens) > 0 {
+			return usageErr("console is the only positional mode allowed: use `run <template> console [dir]`")
+		}
+	}
+	explicitShell := mode == "shell"
 	if workspace == "" {
 		if rf.shared != "" {
 			workspace = rf.shared
@@ -233,15 +264,9 @@ func runRun(posArgs, cmdArgs []string, rf *runFlags, flagSet map[string]bool) er
 		switch {
 		case rf.rm:
 			return usageErr("-d and --rm conflict: a detached VM is kept running, --rm removes it at session end")
-		case rf.console:
-			return usageErr("-d and --console conflict: detach returns immediately, console attaches")
 		case len(cmdArgs) > 0:
 			return usageErr("-d with a guest command after -- is not supported: use --wait, or attach later")
-		case len(cmdTokens) > 0 && !(len(cmdTokens) == 1 && cmdTokens[0] == "shell"):
-			// A positional template (`run -d opencode .`) and the
-			// explicit-shell marker (`run -d shell .`) are allowed —
-			// they only select a preset / interactive shell; guest
-			// command tokens are not.
+		case len(cmdTokens) > 0:
 			return usageErr("-d with a positional guest command is not supported: use --wait, or attach later")
 		}
 	}
@@ -252,19 +277,20 @@ func runRun(posArgs, cmdArgs []string, rf *runFlags, flagSet map[string]bool) er
 	if len(cmdArgs) > 0 {
 		command = quoteArgs(cmdArgs)
 	} else if len(cmdTokens) > 0 {
-		if len(cmdTokens) == 1 && cmdTokens[0] == "shell" {
-			explicitShell = true // the "shell" token means: interactive shell
-			command = ""
-		} else if posTemplate != "" {
-			command = quoteArgs(cmdTokens)
-		} else {
-			command = quoteArgs(cmdTokens)
-		}
+		command = quoteArgs(cmdTokens)
 	}
 
 	vmName := rf.name
 	if vmName == "" {
-		vmName = defaultVMName(ws, rf.group, e)
+		// Bare `run` / `run .` selects the single VM of the nearest
+		// project config; any other dir is an adhoc VM by basename.
+		if sel, serr := selectProjectVM(e, workspace); serr != nil {
+			return serr
+		} else if sel != "" {
+			vmName = sel
+		} else {
+			vmName = defaultVMName(ws, rf.group, e)
+		}
 		if vmName == "" || vmName == "." || vmName == string(filepath.Separator) {
 			return fmt.Errorf("cannot derive a name from %q — pass --name", ws)
 		}
@@ -516,7 +542,8 @@ func runRun(posArgs, cmdArgs []string, rf *runFlags, flagSet map[string]bool) er
 	}
 
 	// wait for the guest to finish booting (sshd up) before attaching.
-	if !detach && !waitGuestReady(vmName, 25*time.Second) {
+	// The serial console does not need sshd, so console mode skips it.
+	if !detach && mode != "console" && !waitGuestReady(vmName, 25*time.Second) {
 		return guestNotReadyErr(vmName)
 	}
 	if !detach {
@@ -529,6 +556,9 @@ func runRun(posArgs, cmdArgs []string, rf *runFlags, flagSet map[string]bool) er
 	v, merr := e.Loaded.Merge(vmName)
 	if merr != nil {
 		return merr
+	}
+	if rf.name != "" && workspace != "" && v.Shared != "" && ws != v.Shared {
+		fmt.Fprintf(os.Stderr, "warning: VM %q uses workspace %s, not the given directory %s (use `microvm run <dir>` for an adhoc VM)\n", vmName, v.Shared, ws)
 	}
 	// Default to the template's command when none was given.
 	if !explicitShell && command == "" && v.Command != "" {
@@ -557,7 +587,7 @@ func runRun(posArgs, cmdArgs []string, rf *runFlags, flagSet map[string]bool) er
 		// Only force a PTY when stdin is a terminal: `ssh -t` in a script or
 		// pipe (e.g. `run opencode . -- opencode run ...`) fails or breaks
 		// output capture. runSession still allocates one for a bare shell.
-		tty: term.IsTerminal(int(os.Stdin.Fd())), env: sessionEnv, console: rf.console,
+		tty: term.IsTerminal(int(os.Stdin.Fd())), env: sessionEnv, console: mode == "console",
 	})
 
 	// Explicit cleanup here (not only in the defer) because os.Exit below

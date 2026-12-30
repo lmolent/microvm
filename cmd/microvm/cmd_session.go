@@ -27,97 +27,6 @@ import (
 	"microvm/internal/vm"
 )
 
-func newShellCmd() *cobra.Command {
-	var timeFlag bool
-	cmd := &cobra.Command{
-		Use: "shell [vm]",
-
-		Short: "Attach the serial console (starts the VM if needed)",
-		Long:  "Attach the serial console (Ctrl-] to detach); starts the VM if needed. Without a name: project mode.",
-		Example: `  microvm shell devbox
-  microvm shell`,
-		Args: cobra.MaximumNArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			return runShell(args, timeFlag)
-		},
-	}
-	cmd.Flags().BoolVar(&timeFlag, "time", false, "print boot timing when starting")
-	return cmd
-}
-
-func runShell(pos []string, timeFlag bool) error {
-	e, err := newEngine()
-	if err != nil {
-		return err
-	}
-	name, err := resolveShellVM(e, pos)
-	if err != nil {
-		return err
-	}
-	sock := filepath.Join(paths.VMStateDir(name), "serial.sock")
-	if st := vm.LoadState(name); st != nil && st.Running() {
-		return attachConsole(sock)
-	}
-	injectTsAuthkey(e, name)
-	st, err := e.Start(name, vm.StartOptions{Time: timeFlag})
-	if err != nil {
-		return err
-	}
-	refreshSSHConfig(e)
-	fmt.Fprintf(os.Stderr, "VM %q started (ssh: microvm ssh %s, port %d)\n", name, name, st.SSHPort)
-	return attachConsole(sock)
-}
-
-// resolveShellVM decides which VM `shell` attaches to. In project mode (no
-// name) it picks the project's single VM or falls back to an ad-hoc VM named
-// after the current directory, and ensures the current directory is mounted
-// as the shared dir when the VM would be started.
-
-func resolveShellVM(e *vm.Engine, args []string) (string, error) {
-	if len(args) > 0 {
-		name := args[0]
-		if !vmDefined(e, name) && !vm.LoadState(name).Running() {
-			return "", fmt.Errorf("VM %q is not defined in any config — see `microvm list`", name)
-		}
-		return name, nil
-	}
-	if e.Loaded.Project != nil && len(e.Loaded.Project.VMs) > 1 {
-		names := make([]string, 0, len(e.Loaded.Project.VMs))
-		for n := range e.Loaded.Project.VMs {
-			names = append(names, n)
-		}
-		sort.Strings(names)
-		return "", fmt.Errorf("project config defines %d VMs — pick one: microvm shell %s", len(names), strings.Join(names, "|"))
-	}
-	cwd, err := os.Getwd()
-	if err != nil {
-		return "", err
-	}
-	name := ""
-	if e.Loaded.Project != nil && len(e.Loaded.Project.VMs) == 1 {
-		for n := range e.Loaded.Project.VMs {
-			name = n
-		}
-	} else {
-		name = filepath.Base(cwd)
-		if name == "" || name == "." || name == string(filepath.Separator) {
-			return "", fmt.Errorf("cannot derive a VM name from directory %q", cwd)
-		}
-	}
-	// dev workflow: mount the project dir into the guest unless a shared
-	// dir is already configured
-	v, err := e.Loaded.Merge(name)
-	if err != nil {
-		return "", err
-	}
-	if v.Shared == "" {
-		setShared(e, name, cwd)
-	}
-	return name, nil
-}
-
-// vmDefined reports whether name is defined in either config file.
-
 func attachConsole(sock string) error {
 	conn, err := qemu.DialSerial(sock, 3*time.Second)
 	if err != nil {
@@ -273,7 +182,7 @@ func runSSHKeyAdd(name, kf string) error {
 		if err := os.WriteFile(dst, data, 0o644); err != nil {
 			return err
 		}
-		fmt.Printf("key stored in %s — it will be injected on the next `microvm start %s`%s\n",
+		fmt.Printf("key stored in %s — it will be injected on the next `microvm run -d --name %s`%s\n",
 			boot, name, liveHint(name))
 		return nil
 	}
@@ -427,7 +336,7 @@ func runGUI(name string, app []string, noGPU bool) error {
 
 	st := vm.LoadState(name)
 	if st == nil || !st.Running() {
-		return fmt.Errorf("VM %q is not running — start it first: microvm start %s", name, name)
+		return fmt.Errorf("VM %q is not running — start it first: microvm run -d --name %s", name, name)
 	}
 	if st.VsockCID == 0 {
 		return fmt.Errorf("VM %q has no vsock device — it must use the gui profile (gui: true); restart it", name)
@@ -1010,81 +919,6 @@ func guestNotReadyErr(name string) error {
 // enableAutostart creates + enables a systemd user service that starts the VM
 // at login (boot-without-login additionally needs `loginctl enable-linger`).
 
-func newAttachCmd() *cobra.Command {
-	var workdir string
-	var envFlags, envFiles envList
-	var shellFlag bool
-	cmd := &cobra.Command{
-		Use:     "attach [--shell] [-w dir] [-e K=V] [--env-file f] <vm>",
-		Short:   "Reconnect to a sandbox (start if stopped, keep it running)",
-		Long:    "Reconnect to a sandbox from anywhere (start if stopped). Unlike `run`, the VM keeps running after the session ends.",
-		Example: `  microvm attach devbox`,
-		Args:    cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			return runAttach(args[0], workdir, envFlags, envFiles, shellFlag)
-		},
-	}
-	cmd.Flags().StringVarP(&workdir, "workdir", "w", "", "directory to start the session in (relative to the workspace)")
-	cmd.Flags().VarP(&envFlags, "env", "e", "environment variable KEY=VALUE (or bare KEY: value from host env) for the session (repeatable)")
-	cmd.Flags().Var(&envFiles, "env-file", "env file with KEY=VALUE lines for the session (repeatable)")
-	cmd.Flags().BoolVar(&shellFlag, "shell", false, "interactive shell instead of the VM's default command")
-	return cmd
-}
-
-func runAttach(name string, workdir string, envFlags, envFiles envList, shellFlag bool) error {
-	{
-		_ = shellFlag
-		e, err := newEngine()
-		if err != nil {
-			return err
-		}
-		if !vmDefined(e, name) {
-			return fmt.Errorf("VM %q is not defined — see `microvm list`", name)
-		}
-		st := vm.LoadState(name)
-		startedByUs := st == nil || !st.Running()
-		if startedByUs {
-			injectTsAuthkey(e, name)
-			if _, serr := e.Start(name, vm.StartOptions{}); serr != nil {
-				return serr
-			}
-			refreshSSHConfig(e)
-			if !waitGuestReady(name, 25*time.Second) {
-				// Don't orphan a VM we just started.
-				_ = e.Stop(name)
-				return guestNotReadyErr(name)
-			}
-		}
-		v, merr := e.Loaded.Merge(name)
-		if merr != nil {
-			if startedByUs {
-				_ = e.Stop(name)
-			}
-			return merr
-		}
-		command := ""
-		if !shellFlag && v.Command != "" {
-			command = v.Command
-		}
-		// env_file: from config (defaults + VM) first; CLI
-		// --env-file then -e override it. Template env entries sit below both.
-		sessionEnv, envErr := mergeSessionEnv(v.EnvFiles, envFiles, resolveSessionSecrets(v, envFlags))
-		sessionEnv = withTemplateEnv(v, sessionEnv)
-		if envErr != nil {
-			return envErr
-		}
-		if serr := checkEgressSecretLiterals(v, sessionEnv); serr != nil {
-			return serr
-		}
-		sessionEnv = injectPlaceholders(name, sessionEnv)
-		_, aerr := runSession(e, name, sessionOpts{
-			workspace: guestWorkspace(v), workdir: workdir, command: command,
-			tty: term.IsTerminal(int(os.Stdin.Fd())), env: sessionEnv,
-		})
-		return aerr
-	}
-}
-
 // cmdExec runs a command inside a VM: starts the VM
 // if stopped, runs the command in its workspace, and propagates the exit code.
 // Flags: -t (tty), -w (workdir), -e (env). Exits 125 when the VM could not be reached, else the
@@ -1226,7 +1060,7 @@ func runCP(args []string) error {
 	// Fail fast with a clear message instead of waiting on a stale
 	// MICROVM_READY marker from a previous boot.
 	if st := vm.LoadState(vmName); st == nil || !st.Running() {
-		return fmt.Errorf("VM %q is not running — start it first: microvm start %s", vmName, vmName)
+		return fmt.Errorf("VM %q is not running — start it first: microvm run -d --name %s", vmName, vmName)
 	}
 	if toVM {
 		if _, err := os.Stat(hostPath); err != nil {

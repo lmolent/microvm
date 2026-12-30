@@ -110,7 +110,7 @@ func TestClassifyRunPositional(t *testing.T) {
 		return config.Spec{}, false
 	}
 	// `run opencode .` — built-in preset without -t.
-	ws, mounts, toks, tmpl, err := classifyRunPositional([]string{"opencode", "."}, find)
+	ws, mounts, toks, tmpl, _, err := classifyRunPositional([]string{"opencode", "."}, find)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -118,7 +118,7 @@ func TestClassifyRunPositional(t *testing.T) {
 		t.Fatalf("got ws=%q mounts=%v toks=%v tmpl=%q", ws, mounts, toks, tmpl)
 	}
 	// `run . make test` — "make" is not a template, so it is a guest command.
-	ws, _, toks, tmpl, err = classifyRunPositional([]string{".", "make", "test"}, find)
+	ws, _, toks, tmpl, _, err = classifyRunPositional([]string{".", "make", "test"}, find)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,13 +126,46 @@ func TestClassifyRunPositional(t *testing.T) {
 		t.Fatalf("got ws=%q toks=%v tmpl=%q", ws, toks, tmpl)
 	}
 	// `run dev . make test` — template + trailing command.
-	_, _, toks, tmpl, err = classifyRunPositional([]string{"dev", ".", "make", "test"}, find)
+	_, _, toks, tmpl, _, err = classifyRunPositional([]string{"dev", ".", "make", "test"}, find)
 	if err != nil || tmpl != "dev" || !reflect.DeepEqual(toks, []string{"make", "test"}) {
 		t.Fatalf("got toks=%v tmpl=%q err=%v", toks, tmpl, err)
 	}
 	// Invalid mount is an error, not a silent drop.
-	if _, _, _, _, err := classifyRunPositional([]string{"x:y:zz"}, find); err == nil {
+	if _, _, _, _, _, err := classifyRunPositional([]string{"x:y:zz"}, find); err == nil {
 		t.Fatal("expected error for invalid mount x:y:zz")
+	}
+	// `run opencode console .` — console is a reserved mode token, not a command.
+	ws, _, toks, tmpl, mode, err := classifyRunPositional([]string{"opencode", "console", "."}, find)
+	if err != nil || mode != "console" || tmpl != "opencode" || ws != "." || len(toks) != 0 {
+		t.Fatalf("console classification: ws=%q toks=%v tmpl=%q mode=%q err=%v", ws, toks, tmpl, mode, err)
+	}
+	// `run shell .` — explicit shell marker.
+	_, _, _, _, mode, err = classifyRunPositional([]string{"shell", "."}, find)
+	if err != nil || mode != "shell" {
+		t.Fatalf("shell classification: mode=%q err=%v", mode, err)
+	}
+	// A template named `shell` must not shadow the reserved word.
+	if _, _, _, _, mode, err = classifyRunPositional([]string{"shell"}, find); err != nil || mode != "shell" {
+		t.Fatalf("reserved shell: mode=%q err=%v", mode, err)
+	}
+}
+
+func TestSelectProjectVM(t *testing.T) {
+	e := &vm.Engine{Loaded: &config.Loaded{
+		Project: &config.File{VMs: map[string]config.Spec{"only": {}}},
+	}}
+	if name, err := selectProjectVM(e, ""); err != nil || name != "only" {
+		t.Fatalf("single project VM: name=%q err=%v", name, err)
+	}
+	if name, err := selectProjectVM(e, "/somewhere/else"); err != nil || name != "" {
+		t.Fatalf("explicit different dir: name=%q err=%v, want no selection", name, err)
+	}
+	e.Loaded.Project.VMs["second"] = config.Spec{}
+	if _, err := selectProjectVM(e, ""); err == nil {
+		t.Fatal("multiple project VMs must error")
+	}
+	if _, err := selectProjectVM(e, "."); err == nil {
+		t.Fatal("multiple project VMs must error for `.` too")
 	}
 }
 

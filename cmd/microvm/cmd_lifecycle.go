@@ -65,47 +65,6 @@ func injectTsAuthkey(e *vm.Engine, name string) {
 	}
 }
 
-func newStartCmd() *cobra.Command {
-	var timeFlag bool
-	cmd := &cobra.Command{
-		Use:     "start <vm>",
-		Short:   "Boot a configured VM",
-		Long:    "Boot a configured VM (from global/project config).",
-		Example: `  microvm start devbox`,
-		Args:    cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			return runStart(args[0], timeFlag)
-		},
-	}
-	cmd.Flags().BoolVar(&timeFlag, "time", false, "print boot timing")
-	return cmd
-}
-
-func runStart(name string, timeFlag bool) error {
-	if verr := validateName(name); verr != nil {
-		return usageErr("%v", verr)
-	}
-	e, err := newEngine()
-	if err != nil {
-		return err
-	}
-	injectTsAuthkey(e, name)
-	st, err := e.Start(name, vm.StartOptions{Time: timeFlag})
-	if err != nil {
-		return err
-	}
-	refreshSSHConfig(e) // refresh ssh_config with the assigned port
-	fmt.Printf(`started VM %q  (pid %d, init=%s, kernel mem mode=%s)
-  ssh:      microvm ssh %s            (or: ssh -p %d guest@127.0.0.1)
-  console:  microvm shell %s            (detach: Ctrl-])
-  logs:     microvm logs %s
-`, name, st.PID, st.InitMode, st.MemMode, name, st.SSHPort, name, name)
-	if v, err := e.Loaded.Merge(name); err == nil && v.Shared != "" {
-		fmt.Printf("  shared:   %s  <->  guest:/workspace\n", v.Shared)
-	}
-	return nil
-}
-
 func newStopCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:     "stop <vm>...",
@@ -529,7 +488,7 @@ func runList(jsonFlag bool, outFmt string, all bool) error {
 		fmt.Printf("%-18s %-9s %-6s %-30s %s\n", r.name, r.status, r.port, r.workspace, r.src)
 	}
 	if term.IsTerminal(int(os.Stdout.Fd())) {
-		fmt.Printf("\nenter one from anywhere:  microvm attach <name>   (or: microvm ssh <name> -- <cmd>)\n")
+		fmt.Printf("\nenter one from anywhere:  microvm run --name <name> .   (or: microvm ssh <name> -- <cmd>)\n")
 	}
 	if failed > 0 {
 		return fmt.Errorf("list: %d of %d VM(s) failed to load", failed, len(names))
@@ -737,7 +696,7 @@ func enableAutostart(name string) error {
 		return err
 	}
 	svc := filepath.Join(dir, "microvm-"+name+".service")
-	unit := fmt.Sprintf("[Unit]\nDescription=microvm VM %s\n\n[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=%s start %s\n\n[Install]\nWantedBy=default.target\n", name, bin, name)
+	unit := fmt.Sprintf("[Unit]\nDescription=microvm VM %s\n\n[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=%s run -d --name %s\n\n[Install]\nWantedBy=default.target\n", name, bin, name)
 	if err := os.WriteFile(svc, []byte(unit), 0o644); err != nil {
 		return err
 	}
