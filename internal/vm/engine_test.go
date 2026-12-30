@@ -3,6 +3,7 @@ package vm
 import (
 	"fmt"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -209,6 +210,60 @@ func TestEgressGate(t *testing.T) {
 	// Secret bindings are allowed: the broker (P2) injects them.
 	if err := egressGate(&config.VM{Egress: "deny", EgressSecrets: map[string]config.EgressSecret{"K": {Hosts: []string{"api.example.com"}}}}); err != nil {
 		t.Fatalf("egressGate with egress_secrets = %v, want nil", err)
+	}
+}
+
+func TestSnapshotVPN(t *testing.T) {
+	cases := []struct {
+		name    string
+		vm      *config.VM
+		wantVPN []string
+		wantWG  bool
+		wantOC  string
+	}{
+		{
+			name:    "wg with conf",
+			vm:      &config.VM{VPN: []string{"wg"}, VpnConf: "/home/u/wg0.conf"},
+			wantVPN: []string{"wg"},
+			wantWG:  true,
+			wantOC:  "",
+		},
+		{
+			name:    "openconnect gateway",
+			vm:      &config.VM{VPN: []string{"openconnect"}, Gateway: &config.GatewaySpec{Iface: "osk0"}},
+			wantVPN: []string{"openconnect"},
+			wantWG:  false,
+			wantOC:  "osk0",
+		},
+		{
+			name:    "bare VM",
+			vm:      &config.VM{},
+			wantVPN: nil,
+			wantWG:  false,
+			wantOC:  "",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			vpn, wgConf, ocIface := snapshotVPN(tc.vm)
+			if !slices.Equal(vpn, tc.wantVPN) {
+				t.Errorf("snapshotVPN(%+v) vpn = %v, want %v", tc.vm, vpn, tc.wantVPN)
+			}
+			if wgConf != tc.wantWG {
+				t.Errorf("snapshotVPN(%+v) wgConf = %v, want %v", tc.vm, wgConf, tc.wantWG)
+			}
+			if ocIface != tc.wantOC {
+				t.Errorf("snapshotVPN(%+v) ocIface = %q, want %q", tc.vm, ocIface, tc.wantOC)
+			}
+		})
+	}
+	// The snapshot must be a copy: mutating the result must not
+	// mutate the VM's VPN list (and vice versa).
+	vm := &config.VM{VPN: []string{"wg"}}
+	vpn, _, _ := snapshotVPN(vm)
+	vpn[0] = "mutated"
+	if vm.VPN[0] != "wg" {
+		t.Fatalf("snapshotVPN returned aliased slice: vm.VPN = %v, want [wg]", vm.VPN)
 	}
 }
 

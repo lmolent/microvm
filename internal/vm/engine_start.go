@@ -44,6 +44,7 @@ type startWork struct {
 	keys        []string
 	stateDir    string
 	qmpPath     string
+	qgaPath     string
 	pidFile     string
 	serialLog   string
 	sshPort     int
@@ -257,6 +258,8 @@ func (e *Engine) stageMounts(w *startWork) (err error) {
 	}
 	qmpPath := filepath.Join(stateDir, "qmp.sock")
 	os.Remove(qmpPath)
+	qgaPath := filepath.Join(stateDir, "qga.sock")
+	os.Remove(qgaPath)
 	pidFile := filepath.Join(stateDir, "qemu.pid")
 	os.Remove(pidFile)
 	serialLog := filepath.Join(stateDir, "serial.log")
@@ -705,6 +708,7 @@ func (e *Engine) stageMounts(w *startWork) (err error) {
 	}
 	w.stateDir = stateDir
 	w.qmpPath = qmpPath
+	w.qgaPath = qgaPath
 	w.pidFile = pidFile
 	w.serialLog = serialLog
 	w.sshPort = sshPort
@@ -847,6 +851,23 @@ func (e *Engine) setupNetwork(w *startWork) error {
 
 }
 
+// snapshotVPN captures the boot-time VPN expectations for State: a copy
+// of vm.VPN, whether a WireGuard conf was set, and the openconnect
+// gateway interface ("" when no gateway is configured).
+func snapshotVPN(vm *config.VM) (vpn []string, wgConf bool, ocIface string) {
+	if vm == nil {
+		return nil, false, ""
+	}
+	if len(vm.VPN) > 0 {
+		vpn = slices.Clone(vm.VPN)
+	}
+	wgConf = vm.VpnConf != ""
+	if vm.Gateway != nil {
+		ocIface = vm.Gateway.Iface
+	}
+	return vpn, wgConf, ocIface
+}
+
 func (e *Engine) launchAndWaitQMP(w *startWork, appendCmd string, opt StartOptions) (st *State, err error) {
 	vm := w.vm
 	logf := w.logf
@@ -860,6 +881,7 @@ func (e *Engine) launchAndWaitQMP(w *startWork, appendCmd string, opt StartOptio
 	vsockCID := w.vsockCID
 	stateDir := w.stateDir
 	qmpPath := w.qmpPath
+	qgaPath := w.qgaPath
 	pidFile := w.pidFile
 	serialLog := w.serialLog
 	forwards := w.forwards
@@ -910,8 +932,16 @@ func (e *Engine) launchAndWaitQMP(w *startWork, appendCmd string, opt StartOptio
 		AudioCapture: vm.AudioCapture,
 		VsockCID:     vsockCID,
 	}
+	// QGA needs virtio-serial, which the microvm machine's 8-slot
+	// virtio-mmio budget cannot spare: q35 only.
+	if machine == "q35" {
+		launch.QGAPath = qgaPath
+	}
 	if launch.SerialSock != "" {
 		os.Remove(launch.SerialSock)
+	}
+	if machine == "q35" {
+		os.Remove(qgaPath)
 	}
 	if err := qemu.Run(launch); err != nil {
 		return nil, e.diagFailure(launch, err)
@@ -943,18 +973,27 @@ func (e *Engine) launchAndWaitQMP(w *startWork, appendCmd string, opt StartOptio
 		defer assets.Wait()
 	}
 
+	vpn, wgConf, ocIface := snapshotVPN(vm)
+	stateQGAPath := ""
+	if machine == "q35" {
+		stateQGAPath = qgaPath
+	}
 	st = &State{
-		Name:      name,
-		PID:       0, // real pid discovered below via qemu -pidfile; 0 = not yet known
-		StartedAt: time.Now(),
-		SSHPort:   sshPort,
-		VsockCID:  vsockCID,
-		QMPPath:   qmpPath,
-		SerialLog: serialLog,
-		InitMode:  initMode,
-		Kernel:    vm.Kernel.Version,
-		MemMode:   launch.MemMode,
-		SSHUser:   vm.SSH.User,
+		Name:             name,
+		PID:              0, // real pid discovered below via qemu -pidfile; 0 = not yet known
+		StartedAt:        time.Now(),
+		SSHPort:          sshPort,
+		VsockCID:         vsockCID,
+		QMPPath:          qmpPath,
+		QGAPath:          stateQGAPath,
+		VPN:              vpn,
+		WgConf:           wgConf,
+		OpenConnectIface: ocIface,
+		SerialLog:        serialLog,
+		InitMode:         initMode,
+		Kernel:           vm.Kernel.Version,
+		MemMode:          launch.MemMode,
+		SSHUser:          vm.SSH.User,
 	}
 	if err := saveState(st); err != nil {
 		return nil, err
@@ -990,6 +1029,9 @@ func (e *Engine) launchAndWaitQMP(w *startWork, appendCmd string, opt StartOptio
 	// (qmp.sock allows poweroff/injection, serial.sock gives a guest shell).
 	os.Chmod(qmpPath, 0o600)           //nolint:errcheck
 	os.Chmod(launch.SerialSock, 0o600) //nolint:errcheck
+	if machine == "q35" {
+		os.Chmod(qgaPath, 0o600) //nolint:errcheck
+	}
 
 	if opt.Time {
 		logf("boot: QMP ready in %v", time.Since(t0).Round(time.Millisecond))

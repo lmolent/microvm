@@ -97,17 +97,21 @@ func sensitiveMountOverlap(mounts []config.Mount) string {
 
 // State is the persisted runtime state of a running (or last run) VM.
 type State struct {
-	Name      string    `json:"name"`
-	PID       int       `json:"pid"`
-	StartedAt time.Time `json:"started_at"`
-	SSHPort   int       `json:"ssh_port"`
-	VsockCID  int       `json:"vsock_cid"`
-	QMPPath   string    `json:"qmp_path"`
-	SerialLog string    `json:"serial_log"`
-	InitMode  string    `json:"init_mode"`
-	Kernel    string    `json:"kernel_version"`
-	MemMode   string    `json:"mem_mode"`
-	SSHUser   string    `json:"ssh_user"`
+	Name             string    `json:"name"`
+	PID              int       `json:"pid"`
+	StartedAt        time.Time `json:"started_at"`
+	SSHPort          int       `json:"ssh_port"`
+	VsockCID         int       `json:"vsock_cid"`
+	QMPPath          string    `json:"qmp_path"`
+	QGAPath          string    `json:"qga_path,omitempty"`
+	VPN              []string  `json:"vpn,omitempty"`               // boot-time snapshot
+	WgConf           bool      `json:"wg_conf,omitempty"`           // vpn_conf was set at boot
+	OpenConnectIface string    `json:"openconnect_iface,omitempty"` // Gateway.Iface at boot
+	SerialLog        string    `json:"serial_log"`
+	InitMode         string    `json:"init_mode"`
+	Kernel           string    `json:"kernel_version"`
+	MemMode          string    `json:"mem_mode"`
+	SSHUser          string    `json:"ssh_user"`
 }
 
 // Engine ties configs to build/run machinery.
@@ -283,6 +287,7 @@ func stopSSHAgentProxy(name string) {
 func cleanup(st *State) {
 	os.Remove(st.QMPPath)
 	os.Remove(filepath.Join(paths.VMStateDir(st.Name), "serial.sock"))
+	os.Remove(filepath.Join(paths.VMStateDir(st.Name), "qga.sock"))
 	os.Remove(filepath.Join(paths.VMStateDir(st.Name), "qemu.pid"))
 	os.Remove(filepath.Join(paths.VMStateDir(st.Name), "ssh.ctl"))  // ssh multiplex master socket
 	virtiofs.Stop(virtiofs.PidFile(paths.VMStateDir(st.Name)))      // vhost-user-fs daemon
