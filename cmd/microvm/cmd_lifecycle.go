@@ -233,7 +233,7 @@ func runRm(pos []string, all, force, dryRun bool) error {
 }
 
 // cmdSnapshot manages qcow2 snapshots of a VM's disk overlay:
-// list | create <tag> | restore <tag> | delete <tag> (aliases: save, rm).
+// list | create <tag> | restore <tag> | delete <tag>.
 // Mutating actions require the VM to be stopped (qemu-img refuses an in-use image).
 
 func newSnapshotCmd() *cobra.Command {
@@ -241,6 +241,10 @@ func newSnapshotCmd() *cobra.Command {
 		Use:   "snapshot",
 		Short: "Manage qcow2 snapshots of a VM's disk overlay",
 		Long:  "Manage qcow2 snapshots of a VM's disk overlay. The VM must be stopped to create, restore or delete.",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return usageErr("usage: microvm snapshot <list|create|restore|delete> ...")
+		},
 	}
 	list := &cobra.Command{
 		Use:   "list <vm>",

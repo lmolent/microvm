@@ -26,6 +26,31 @@ type VPNConfig struct {
 	OCServ      *OCServSpec    `yaml:"ocserv"`
 }
 
+// vpnSubKeys lists the allowed keys per kind (strict decode: typos
+// must error instead of being silently dropped).
+var vpnSubKeys = map[string]map[string]bool{
+	"openconnect": {"protocol": true, "iface": true, "server": true, "user": true, "authgroup": true, "os": true, "token_mode": true, "stokenrc": true, "csd_wrapper": true, "auth": true, "servercert": true, "servercert_pins": true, "routes": true, "reconnect_timeout": true, "force_dpd": true, "password_stdin": true},
+	"wg":          {"vpn_conf": true},
+	"tailscale":   {"login_server": true, "accept_routes": true, "exit_node": true, "advertise_routes": true, "advertise_exit_node": true, "tags": true},
+	"ocserv":      {},
+}
+
+func checkVPNSubKeys(kind string, node yaml.Node) error {
+	allowed, ok := vpnSubKeys[kind]
+	if !ok {
+		return nil // unknown kinds are reported by the caller
+	}
+	if node.Kind != yaml.MappingNode {
+		return fmt.Errorf("vpn.%s: want a mapping", kind)
+	}
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		if !allowed[node.Content[i].Value] {
+			return fmt.Errorf("vpn.%s: unknown key %q", kind, node.Content[i].Value)
+		}
+	}
+	return nil
+}
+
 // vpnKindOrder is the canonical stacking/boot order for recipes.
 var vpnKindOrder = []string{"openconnect", "wg", "tailscale", "ocserv"}
 
@@ -52,6 +77,9 @@ func (v *VPNConfig) UnmarshalYAML(n *yaml.Node) error {
 		}
 		*v = VPNConfig{}
 		for key, node := range raw {
+			if err := checkVPNSubKeys(key, node); err != nil {
+				return err
+			}
 			switch key {
 			case "openconnect":
 				var s GatewaySpec
@@ -93,20 +121,33 @@ func (v VPNConfig) MarshalYAML() (any, error) {
 	if v.Empty() {
 		return "none", nil
 	}
-	out := map[string]any{}
+	node := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+	add := func(key string, val any) {
+		kv, err := yaml.Marshal(val)
+		if err != nil {
+			return
+		}
+		var vn yaml.Node
+		if err := yaml.Unmarshal(kv, &vn); err != nil {
+			return
+		}
+		node.Content = append(node.Content,
+			&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key},
+			vn.Content[0])
+	}
 	if v.OpenConnect != nil {
-		out["openconnect"] = v.OpenConnect
+		add("openconnect", v.OpenConnect)
 	}
 	if v.WG != nil {
-		out["wg"] = v.WG
+		add("wg", v.WG)
 	}
 	if v.Tailscale != nil {
-		out["tailscale"] = v.Tailscale
+		add("tailscale", v.Tailscale)
 	}
 	if v.OCServ != nil {
-		out["ocserv"] = v.OCServ
+		add("ocserv", v.OCServ)
 	}
-	return out, nil
+	return node, nil
 }
 
 // Kinds returns the present kinds in canonical stacking order.
@@ -142,6 +183,8 @@ func (v VPNConfig) String() string { return strings.Join(v.Kinds(), ",") }
 // present (empty spec), or nil for an unknown kind.
 func VPNConfigForKind(kind string) *VPNConfig {
 	switch kind {
+	case "none":
+		return &VPNConfig{}
 	case "openconnect":
 		return &VPNConfig{OpenConnect: &GatewaySpec{}}
 	case "wg":

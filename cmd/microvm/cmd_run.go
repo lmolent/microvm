@@ -235,6 +235,9 @@ func runRun(posArgs, cmdArgs []string, rf *runFlags, flagSet map[string]bool) er
 		}
 	}
 	explicitShell := mode == "shell"
+	// Remember whether a dir was given positionally: bare `run` / `run .`
+	// selects the project VM, any other explicit dir is adhoc.
+	explicitDir := workspace
 	if workspace == "" {
 		if rf.shared != "" {
 			workspace = rf.shared
@@ -284,7 +287,7 @@ func runRun(posArgs, cmdArgs []string, rf *runFlags, flagSet map[string]bool) er
 	if vmName == "" {
 		// Bare `run` / `run .` selects the single VM of the nearest
 		// project config; any other dir is an adhoc VM by basename.
-		if sel, serr := selectProjectVM(e, workspace); serr != nil {
+		if sel, serr := selectProjectVM(e, explicitDir); serr != nil {
 			return serr
 		} else if sel != "" {
 			vmName = sel

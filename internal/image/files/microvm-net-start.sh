@@ -50,7 +50,7 @@ case "$_mode" in
     for _k in "$VPN_DIR"/ts-authkey "$WS"/tailscale-authkey; do
       [ -f "$_k" ] && KEYFILE="$_k" && break
     done
-    # Flags from the hostvpn ts-flags file (tailscale: block in config)
+    # Flags from the hostvpn ts-flags file (vpn.tailscale: in config)
     # or $TS_LOGIN_SERVER; one flag per line, passed through verbatim.
     FLAGS=""
     if [ -f "$VPN_DIR/ts-flags" ]; then

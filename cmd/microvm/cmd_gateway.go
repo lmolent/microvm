@@ -68,7 +68,7 @@ func newGWCmd() *cobra.Command {
 						continue
 					}
 					if v.Gateway == nil {
-						fmt.Printf("  %-16s (no gateway: block)\n", n)
+						fmt.Printf("  %-16s (no vpn.openconnect: block)\n", n)
 						continue
 					}
 					st := vm.LoadState(n)

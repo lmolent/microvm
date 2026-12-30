@@ -505,7 +505,7 @@ func sortedKeys[V any](m map[string]V) []string {
 }
 
 // withStateLock runs fn holding an flock on <StateDir>/.alloc.lock, so
-// concurrent `microvm start` processes serialize port/CID allocation.
+// concurrent `microvm run -d` processes serialize port/CID allocation.
 // The lock file is never deleted (unlinking would let a second process
 // open a fresh inode and race the holder).
 func withStateLock(fn func() error) error {

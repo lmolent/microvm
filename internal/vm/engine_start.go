@@ -1023,7 +1023,7 @@ done
 // /run/microvm-gw/resolv.conf (never /etc/resolv.conf).
 func gatewayVPNCScript(g *config.GatewaySpec, guestSubnet string) string {
 	var b strings.Builder
-	b.WriteString("#!/bin/sh\n# microvm gateway vpnc-script (generated from gateway: block)\n")
+	b.WriteString("#!/bin/sh\n# microvm gateway vpnc-script (generated from vpn.openconnect:)\n")
 	b.WriteString("mkdir -p /run/microvm-gw\n")
 	b.WriteString("RESOLV_CONF=/run/microvm-gw/resolv.conf\n")
 	if len(g.Routes) > 0 {
@@ -1082,10 +1082,10 @@ func vmSlirpCIDR(name, override string) string {
 }
 
 // gatewayConnectScript builds the interactive openconnect launcher for
-// a gateway VM (flags from the gateway: block).
+// a gateway VM (flags from the vpn.openconnect: block).
 func gatewayConnectScript(g *config.GatewaySpec) string {
 	var b strings.Builder
-	b.WriteString("#!/bin/sh\n# microvm gateway connect (generated from gateway: block)\n")
+	b.WriteString("#!/bin/sh\n# microvm gateway connect (generated from vpn.openconnect:)\n")
 	args := []string{"openconnect", "--syslog", "--no-deflate"}
 	if g.PasswordStdin {
 		args = append(args, "--passwd-on-stdin")

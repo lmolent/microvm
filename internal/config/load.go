@@ -242,6 +242,10 @@ func checkRemovedVPNKeys(data []byte) error {
 	}
 	for i := 0; i+1 < len(top.Content); i += 2 {
 		key, val := top.Content[i].Value, top.Content[i+1]
+		// Flat configs put Spec fields at the top level.
+		if key == "gateway" || key == "tailscale" || key == "vpn_conf" {
+			return fmt.Errorf("`%s:` was removed — use `vpn.%s:`", key, removedVPNKeyTarget(key))
+		}
 		if key != "defaults" && key != "templates" && key != "vms" {
 			continue
 		}
@@ -266,7 +270,10 @@ func checkRemovedVPNKeys(data []byte) error {
 			return nil
 		}
 		if key == "defaults" {
-			return checkSpec(val, "defaults")
+			if err := checkSpec(val, "defaults"); err != nil {
+				return err
+			}
+			continue
 		}
 		for k := 0; k+1 < len(val.Content); k += 2 {
 			if err := checkSpec(val.Content[k+1], key+":"+val.Content[k].Value); err != nil {
@@ -275,6 +282,16 @@ func checkRemovedVPNKeys(data []byte) error {
 		}
 	}
 	return nil
+}
+
+func removedVPNKeyTarget(key string) string {
+	switch key {
+	case "gateway":
+		return "openconnect"
+	case "tailscale":
+		return "tailscale"
+	}
+	return "wg.vpn_conf"
 }
 
 func hasKey(data []byte, key string) bool {
@@ -433,7 +450,7 @@ func unknownKeys(data []byte) []string {
 func specKeys() map[string]bool {
 	return map[string]bool{
 		"template": true, "base": true, "from": true, "image_url": true, "image_source": true, "source": true, "cpus": true, "mem": true, "max_mem": true,
-		"shared": true, "shared_mode": true, "share_driver": true, "shared_at_host": true, "mounts": true, "autostart": true, "forwards": true, "ssh": true, "vpn": true, "vpn_conf": true, "ts_authkey": true, "tailscale": true, "command": true, "init": true,
+		"shared": true, "shared_mode": true, "share_driver": true, "shared_at_host": true, "mounts": true, "autostart": true, "forwards": true, "ssh": true, "vpn": true, "ts_authkey": true, "command": true, "init": true,
 		"use": true, "packages": true, "mise": true, "run": true, "env": true,
 		"kernel": true, "machine": true, "memory_mode": true, "disk": true, "ephemeral": true,
 		"env_file": true, "group": true, "allow_sensitive": true,

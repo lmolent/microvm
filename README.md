@@ -114,7 +114,7 @@ microvm run --name x . ~/data:/target    # extra workspace at a chosen guest pat
 The common flags have short forms: `-n`/`--name`, `-t`/`--template`, `-f`/`--from`,
 `-d`/`--detach`, `-c`/`--cpus`, `-m`/`--mem`, `-M`/`--max-mem`, `-a`/`--autostart`,
 `-l`/`--clone`, `-i`/`--ssh-key`, `-u`/`--ssh-user`, `-p`/`--forward`, `-r`/`--rm`,
-`-s`/`--console`, `-w`/`--workdir`, `-e`/`--env` (e.g. `microvm run -n web -t debian -d .`).
+`-w`/`--workdir`, `-e`/`--env` (e.g. `microvm run -n web -t debian -d .`).
 
 **List and connect from anywhere.** `run .` names the sandbox after the current
 directory, but sandboxes are machine-wide — from any directory, `microvm ls`
@@ -131,7 +131,7 @@ microvm exec a -- make test                    # run a command in ~/project-a
 Lifecycle and helpers:
 
 ```bash
-microvm ls                 # list sandboxes (alias: list)
+microvm ls                 # list sandboxes (running first)
 microvm run --name my-sandbox . # reconnect (start if stopped) + shell in the workspace
 microvm run --name my-sandbox -w src .   # ... starting in a subdirectory
 microvm exec my-sandbox -- make test    # run a command in the workspace
@@ -316,7 +316,8 @@ vms:
   devbox: { }                    # inherits defaults
   vpnbox:
     from: alpine
-    vpn: wg
+    vpn:
+      wg: {}
     shared: ~/.wireguard
     forwards: ["51820:51820/udp"]
 ```
@@ -502,8 +503,8 @@ read-only via the `hostvpn` 9p share (never baked into images or recipes):
 # WireGuard: conf file is delivered into the guest and brought up at boot
 microvm run --name work --vpn wg --wg-conf ~/wg0.conf .
 
-# Tailscale: daemon starts at boot; with an auth key it joins unattended
-microvm run --name work --vpn tailscale --ts-authkey tskey-auth-... .
+# Tailscale: daemon starts at boot; with an auth key (microvm secret set TS_AUTHKEY) it joins unattended
+microvm run --name work --vpn tailscale .
 
 # OpenConnect / FortiGate: tools only — connect interactively inside the guest
 microvm run --name work --vpn openconnect .
@@ -537,7 +538,7 @@ built-in recipe) and compose them with other templates via `from:`.
 
 - `microvm reset <vm>` — discard the disk overlay (fresh guest state, base intact)
 - `microvm rm <vm>` — remove the VM and all host state (overlay, keys, launchers)
-- `microvm snapshot <vm> [list|save <tag>|restore <tag>|rm <tag>]` — qcow2 disk
+- `microvm snapshot <list|create|restore|delete> <vm> [<tag>]` — qcow2 disk
   snapshots (stop the VM to mutate); instant rollback before a risky change
 - `microvm image prune` — delete base images no VM or cache references anymore
 
@@ -601,18 +602,18 @@ for the next start).
 
 ## VPN
 
-`vpn: wg|tailscale|openconnect` (or `--vpn`) stacks a built-in VPN recipe on top
+`vpn:` mapping by kind (or `--vpn`) stacks a built-in VPN recipe on top
 of the resolved base/`from:` chain — no separate base images. Credentials are
 never baked in; they are delivered read-only via the `hostvpn` 9p share at
 `/run/microvm-vpn` and connected at boot by `microvm-net-start`:
 
-- `vpn: wg` + `vpn_conf: ~/wg0.conf` (or `--wg-conf`) — `wg-quick up` on boot.
+- `vpn.wg.vpn_conf: ~/wg0.conf` (or `--wg-conf`) — `wg-quick up` on boot.
   Falls back to any `wg*.conf` in the workspace.
-- `vpn: tailscale` + `ts_authkey: tskey-...` (or `--ts-authkey`) — `tailscaled`
-  autostarts and `tailscale up --authkey=...` joins unattended; state persists
+- `vpn.tailscale` (with `TS_AUTHKEY` from `microvm secret set`) — `tailscaled`
+  autostarts and `tailscale up` joins unattended; state persists
   in the VM overlay across restarts. Without a key, run `sudo tailscale up`
   once in the guest (login URL on the serial console).
-- `vpn: openconnect` — tools only; connect manually
+- `vpn.openconnect` — tools only; connect manually
   (`sudo openconnect --protocol=fortinet <server>`).
 
 The guest uses QEMU user-mode networking by default (outbound NAT);
@@ -633,7 +634,7 @@ Direct usage without any install: `microvm ssh <vm>` / `microvm ssh <vm> -- <cmd
 
 ## Console
 
-`microvm run <vm> console` attaches the serial console (raw terminal; detach with
+`microvm run console` (or `microvm run <template> console .`) attaches the serial console (raw terminal; detach with
 Ctrl-]). `microvm logs <vm>` tails the console log. The busybox init prints
 `MICROVM_READY` and starts getty+sshd; `init: auto` picks systemd when the base
 image provides it.

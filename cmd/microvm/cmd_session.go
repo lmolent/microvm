@@ -995,9 +995,15 @@ func runExec(name string, cmdArgs []string, tty, keep bool, workdir string, envF
 		sessionEnv, envErr := mergeSessionEnv(v.EnvFiles, envFiles, resolveSessionSecrets(v, envFlags))
 		sessionEnv = withTemplateEnv(v, sessionEnv)
 		if envErr != nil {
+			if startedByUs {
+				_ = e.Stop(name)
+			}
 			return envErr
 		}
 		if serr := checkEgressSecretLiterals(v, sessionEnv); serr != nil {
+			if startedByUs {
+				_ = e.Stop(name)
+			}
 			return serr
 		}
 		sessionEnv = injectPlaceholders(name, sessionEnv)

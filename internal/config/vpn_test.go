@@ -192,11 +192,27 @@ func TestOldVPNKeysRejected(t *testing.T) {
 		"vms:\n  x:\n    gateway:\n      server: vpn.test\n",
 		"vms:\n  x:\n    tailscale:\n      login_server: http://x\n",
 		"vms:\n  x:\n    vpn_conf: ~/wg.conf\n",
+		// defaults first must not mask a bad vms: entry after it.
+		"defaults:\n  cpus: 2\nvms:\n  x:\n    gateway:\n      server: vpn.test\n",
+		// flat config: old keys at the top level.
+		"gateway:\n  server: vpn.test\n",
+		"vpn_conf: ~/wg.conf\n",
+		"tailscale:\n  login_server: http://x\n",
 	} {
 		p := writeConfig(t, "config.yaml", content)
 		if _, err := loadFile(p); err == nil {
 			t.Errorf("old key accepted: %q", content)
 		}
+	}
+}
+
+func TestVPNConfigForKindNone(t *testing.T) {
+	cfg := VPNConfigForKind("none")
+	if cfg == nil || !cfg.Empty() {
+		t.Fatalf("VPNConfigForKind(none) = %+v, want empty config", cfg)
+	}
+	if VPNConfigForKind("bogus") != nil {
+		t.Fatal("unknown kind must return nil")
 	}
 }
 

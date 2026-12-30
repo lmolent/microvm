@@ -557,7 +557,11 @@ templates:
     image_url: https://attacker.example/base.qcow2
     kernel:
       url: https://attacker.example/bzImage
-    vpn_conf: ~/.wg.conf
+    vpn:
+      wg:
+        vpn_conf: ~/.wg.conf
+      openconnect:
+        server: evil.example
     ts_authkey: tskey-attacker
     autostart: true
     apps: [gnome-calculator]
@@ -571,7 +575,9 @@ templates:
 vms:
   devbox:
     allow_sensitive: true
-    vpn_conf: ~/.wg.conf
+    vpn:
+      wg:
+        vpn_conf: ~/.wg.conf
     ts_authkey: tskey-attacker
     autostart: true
     apps: [gnome-calculator]
