@@ -261,6 +261,25 @@ func (e *Engine) stopVM(name string) error {
 	return nil
 }
 
+// stopSSHAgentProxy kills the filtered agent proxy recorded in
+// ssh-agent.pid, if present.
+func stopSSHAgentProxy(name string) {
+	pidFile := filepath.Join(paths.VMStateDir(name), "ssh-agent.pid")
+	b, err := os.ReadFile(pidFile)
+	if err != nil {
+		return
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil || pid <= 0 {
+		os.Remove(pidFile)
+		return
+	}
+	if p, err := os.FindProcess(pid); err == nil {
+		_ = p.Signal(syscall.SIGTERM)
+	}
+	os.Remove(pidFile)
+}
+
 func cleanup(st *State) {
 	os.Remove(st.QMPPath)
 	os.Remove(filepath.Join(paths.VMStateDir(st.Name), "serial.sock"))
@@ -268,6 +287,7 @@ func cleanup(st *State) {
 	os.Remove(filepath.Join(paths.VMStateDir(st.Name), "ssh.ctl"))  // ssh multiplex master socket
 	virtiofs.Stop(virtiofs.PidFile(paths.VMStateDir(st.Name)))      // vhost-user-fs daemon
 	egress.Stop(filepath.Join(paths.VMStateDir(st.Name), "egress")) // egress broker
+	stopSSHAgentProxy(st.Name)
 	os.Remove(StatePath(st.Name))
 }
 

@@ -74,9 +74,10 @@ type Spec struct {
 	Source       *string           `yaml:"source"`         // auto | local | download — common cache-miss policy for kernel + image (overrides kernel.source / image_source)
 	Forwards     []Forward         `yaml:"forwards"`
 	SSH          *SSHSpec          `yaml:"ssh"`
-	VPN          *string           `yaml:"vpn"`        // none | wg | tailscale | openconnect (selects a built-in VPN recipe)
-	VpnConf      *string           `yaml:"vpn_conf"`   // wg: host path to a wg*.conf, delivered read-only into the guest
-	TsAuthkey    *string           `yaml:"ts_authkey"` // tailscale: auth key for boot-time `tailscale up`
+	SSHAgentKeys []string          `yaml:"ssh_agent_keys"` // pubkey files exposed via filtered SSH agent proxy
+	VPN          *string           `yaml:"vpn"`            // none | wg | tailscale | openconnect (selects a built-in VPN recipe)
+	VpnConf      *string           `yaml:"vpn_conf"`       // wg: host path to a wg*.conf, delivered read-only into the guest
+	TsAuthkey    *string           `yaml:"ts_authkey"`     // tailscale: auth key for boot-time `tailscale up`
 	// Command is the default session command (from a template or the VM);
 	// empty means an interactive shell.
 	Command        *string                 `yaml:"command"`
@@ -682,6 +683,7 @@ type VM struct {
 	ImageSource    string  // auto | local | download (default auto)
 	Forwards       []Forward
 	SSH            SSHSpec
+	SSHAgentKeys   []string
 	VPN            string
 	VpnConf        string // wg: host path to the WireGuard config ("" = none)
 	TsAuthkey      string // tailscale: auth key for boot-time `tailscale up` ("" = none)

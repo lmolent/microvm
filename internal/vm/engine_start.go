@@ -759,6 +759,14 @@ func (e *Engine) setupNetwork(w *startWork) error {
 			return err
 		}
 	}
+	// Filtered SSH agent proxy: only when keys are listed and a host
+	// agent is present. The guest reaches it via the hostsshagent
+	// share mounted at /run/ssh-agent.
+	if len(vm.SSHAgentKeys) > 0 {
+		if err := startSSHAgentProxy(w); err != nil {
+			return err
+		}
+	}
 	// machine fallback: microvm machine may be missing on old QEMU builds
 	machine := vm.Machine
 	if machine == "microvm" && !qemu.SupportedMachine("microvm") {
@@ -1142,4 +1150,62 @@ func stageEgressCA(w *startWork, ca *egress.VMCA) error {
 	defer f.Close()
 	_, err = f.WriteString(strings.Join(lines, "\n") + "\n")
 	return err
+}
+
+// startSSHAgentProxy spawns the detached filtered agent proxy and adds
+// its socket share + profile script. No-op when SSH_AUTH_SOCK is unset
+// on the host (the proxy child would fail anyway).
+func startSSHAgentProxy(w *startWork) error {
+	if os.Getenv("SSH_AUTH_SOCK") == "" {
+		return fmt.Errorf("VM %q: ssh_agent_keys set but SSH_AUTH_SOCK is not set on the host", w.name)
+	}
+	stateDir := paths.VMStateDir(w.name)
+	agentDir := filepath.Join(stateDir, "ssh-agent")
+	if err := os.MkdirAll(agentDir, 0o700); err != nil {
+		return err
+	}
+	exe, _ := os.Executable()
+	args := append([]string{"ssh-agent-proxy", stateDir}, w.vm.SSHAgentKeys...)
+	cmd := exec.Command(exe, args...)
+	cmd.Stdout = nil
+	cmd.Stderr = nil
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	cmd.Env = os.Environ()
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("VM %q: start ssh-agent proxy: %w", w.name, err)
+	}
+	// Wait briefly for the socket to appear, then share it.
+	for i := 0; i < 50; i++ {
+		if _, err := os.Stat(filepath.Join(agentDir, "agent.sock")); err == nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	w.shares = append(w.shares, qemu.Share{HostPath: agentDir, Tag: "hostsshagent"})
+	// Profile script pointing the guest at the mounted socket.
+	filesDir := filepath.Join(stateDir, "files")
+	if err := os.MkdirAll(filesDir, 0o700); err != nil {
+		return err
+	}
+	staged := fmt.Sprintf("file%d", stagedCount(filesDir))
+	profile := "export SSH_AUTH_SOCK=/run/ssh-agent/agent.sock\n"
+	if err := stageFile(filesDir, staged, []byte(profile), 0o644); err != nil {
+		return err
+	}
+	manifestPath := filepath.Join(filesDir, "manifest")
+	f, err := os.OpenFile(manifestPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, err = f.WriteString(fmt.Sprintf("%s|/etc/profile.d/microvm-ssh-agent.sh|0644\n", staged))
+	return err
+}
+
+func stagedCount(filesDir string) int {
+	data, err := os.ReadFile(filepath.Join(filesDir, "manifest"))
+	if err != nil {
+		return 0
+	}
+	return strings.Count(string(data), "\n")
 }

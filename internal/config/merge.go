@@ -522,6 +522,7 @@ func (l *Loaded) Merge(name string) (*VM, error) {
 	if spec.AudioCapture != nil {
 		vm.AudioCapture = *spec.AudioCapture
 	}
+	vm.SSHAgentKeys = spec.SSHAgentKeys
 	vm.Egress = egressModeOf(&spec)
 	vm.EgressAllow = spec.EgressAllow
 	vm.EgressDeny = spec.EgressDeny
@@ -742,5 +743,8 @@ func mergeSpec(dst *Spec, src Spec) {
 	}
 	if src.GuestSudo != nil {
 		dst.GuestSudo = src.GuestSudo
+	}
+	if len(src.SSHAgentKeys) > 0 {
+		dst.SSHAgentKeys = append(dst.SSHAgentKeys, src.SSHAgentKeys...)
 	}
 }
