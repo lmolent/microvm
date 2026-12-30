@@ -387,7 +387,7 @@ func specKeys() map[string]bool {
 		"kernel": true, "machine": true, "memory_mode": true, "disk": true, "ephemeral": true,
 		"env_file": true, "group": true, "allow_sensitive": true,
 		"gui": true, "window_color": true, "apps": true, "group_apps": true, "audio_capture": true,
-		"egress": true, "egress_allow": true, "egress_deny": true, "egress_udp": true, "egress_udp_allow": true, "egress_secrets": true, "guest_sudo": true, "host_services": true, "idle_timeout": true,
+		"egress": true, "egress_allow": true, "egress_deny": true, "egress_udp": true, "egress_udp_allow": true, "egress_secrets": true, "guest_sudo": true, "host_services": true, "idle_timeout": true, "gateway": true,
 	}
 }
 

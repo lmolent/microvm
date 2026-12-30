@@ -146,6 +146,8 @@ Exit codes: 0 success/help, 1 error, 2 usage/flag error, 125 exec infra failure.
 	root.AddCommand(newEgressBrokerCmd())
 	root.AddCommand(newPatchCmd())
 	root.AddCommand(newSSHAgentProxyCmd())
+	root.AddCommand(newGatewayProxyCmd())
+	root.AddCommand(newGWCmd())
 	root.AddCommand(newKernelCmd())
 	root.AddCommand(newImageCmd())
 	root.AddCommand(newStartCmd())

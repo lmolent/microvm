@@ -1,0 +1,46 @@
+package config
+
+import "fmt"
+
+// GatewaySpec declares a customer gateway microVM (isolated VPN
+// endpoint) instead of hand-written host VPN scripts.
+type GatewaySpec struct {
+	Protocol         string   `yaml:"protocol"` // anyconnect | fortinet | gp | nc | wg
+	Iface            string   `yaml:"iface"`    // att0 | osk0 | fg0 | ...
+	Server           string   `yaml:"server"`   // VPN server host
+	User             string   `yaml:"user"`
+	AuthGroup        string   `yaml:"authgroup"`
+	OS               string   `yaml:"os"`                // os version string for the client
+	TokenMode        string   `yaml:"token_mode"`        // rsa | ...
+	Stokenrc         string   `yaml:"stokenrc"`          // host path to RSA token rc file
+	CSDWrapper       string   `yaml:"csd_wrapper"`       // host path to CSD wrapper script
+	Auth             string   `yaml:"auth"`              // otp | saml
+	ServerCerts      []string `yaml:"servercert"`        // PEM files pinned for the server
+	Routes           []string `yaml:"routes"`            // CIDRs installed via ip r replace
+	ReconnectTimeout int      `yaml:"reconnect_timeout"` // seconds
+	ForceDPD         *bool    `yaml:"force_dpd"`
+}
+
+// Validate checks the gateway block shape.
+func (g *GatewaySpec) Validate(name string) error {
+	if g == nil {
+		return nil
+	}
+	switch g.Protocol {
+	case "anyconnect", "fortinet", "gp", "nc", "wg":
+	default:
+		return fmt.Errorf("VM %q: gateway.protocol must be anyconnect|fortinet|gp|nc|wg", name)
+	}
+	if g.Server == "" {
+		return fmt.Errorf("VM %q: gateway.server is required", name)
+	}
+	if g.Iface == "" {
+		return fmt.Errorf("VM %q: gateway.iface is required", name)
+	}
+	switch g.Auth {
+	case "", "otp", "saml":
+	default:
+		return fmt.Errorf("VM %q: gateway.auth must be otp|saml", name)
+	}
+	return nil
+}

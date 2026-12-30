@@ -32,6 +32,10 @@ func sanitizeProjectFile(f *File) {
 			spec.TsAuthkey = nil
 			warn(name, "ts_authkey")
 		}
+		if spec.Gateway != nil {
+			spec.Gateway = nil
+			warn(name, "gateway")
+		}
 		if len(spec.SSHAgentKeys) > 0 {
 			spec.SSHAgentKeys = nil
 			warn(name, "ssh_agent_keys")

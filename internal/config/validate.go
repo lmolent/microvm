@@ -89,6 +89,9 @@ func validate(name string, s *Spec) error {
 			return fmt.Errorf("VM %q: idle_timeout %q must be a positive duration (e.g. 15m)", name, *s.IdleTimeout)
 		}
 	}
+	if err := s.Gateway.Validate(name); err != nil {
+		return err
+	}
 	return validateEgress(name, s)
 }
 
