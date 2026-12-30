@@ -2,8 +2,6 @@ package main
 
 import (
 	"fmt"
-	"net"
-	"net/http"
 	"os"
 	"time"
 
@@ -20,20 +18,7 @@ func newGatewayProxyCmd() *cobra.Command {
 		Hidden: true,
 		Short:  "Guest-side SOCKS5 proxy for gateway VMs (remote DNS)",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			ln, err := net.Listen("tcp", listen)
-			if err != nil {
-				return err
-			}
-			defer ln.Close()
-			go func() {
-				mux := http.NewServeMux()
-				mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
-					_, _ = w.Write([]byte(fmt.Sprintf(`{"iface":"%s","pid":%d,"resolv_conf":%q}`,
-						listen, os.Getpid(), resolv)))
-				})
-				_ = http.ListenAndServe(health, mux)
-			}()
-			return (&gateway.Server{ListenAddr: listen, ResolvConf: resolv}).Serve(ln)
+			return gateway.Run(listen, resolv, health)
 		},
 	}
 	cmd.Flags().StringVar(&listen, "listen", ":1080", "SOCKS5 listen address (guest: tailscale0:1080)")

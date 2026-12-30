@@ -45,7 +45,10 @@ dns:
   override_local_dns: false
   nameservers:
     global: []
-  magic_dns: false
+  # MagicDNS is required for broker tsnet dialing <gateway VM name>:1080
+  # by name (egress via: routing).
+  magic_dns: true
+  base_domain: tailnet.internal
 policy:
   mode: file
   path: $DIR/policy.json

@@ -17,17 +17,22 @@ WORK="$(mktemp -d /tmp/microvm-e2e-gateway.XXXXXX)"
 KVER=$(tr -d '[:space:]' < "$SCRIPT_DIR/../kernel.version" 2>/dev/null || true)
 HOST_IP="$(hostname -I | awk '{print $1}')"
 HS_URL="http://$HOST_IP:8080"
+# Broker tsnet nodes (egress via:) need the Headscale control URL;
+# egress VMs have no vpn.tailscale, so it cannot come from config.
+export TS_CONTROL_URL="$HS_URL"
 HS_CFG="/tmp/opencode/headscale/config.yaml"
 PASS="test-pw-123"
 export MICROVM_CONFIG="$WORK/microvm.yaml"
 
 cleanup() {
   "$BIN" stop ocserv-srv >/dev/null 2>&1 || true
-  "$BIN" stop osk-gw >/dev/null 2>&1 || true
+  "$BIN" stop gw-osk >/dev/null 2>&1 || true
   "$BIN" stop gwtest >/dev/null 2>&1 || true
+  "$BIN" stop gwvia >/dev/null 2>&1 || true
   "$BIN" rm ocserv-srv >/dev/null 2>&1 || true
-  "$BIN" rm osk-gw >/dev/null 2>&1 || true
+  "$BIN" rm gw-osk >/dev/null 2>&1 || true
   "$BIN" rm gwtest >/dev/null 2>&1 || true
+  "$BIN" rm gwvia >/dev/null 2>&1 || true
   rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -35,10 +40,10 @@ trap cleanup EXIT
 mkdir -p "$WORK/work"
 ssh-keygen -t ed25519 -N '' -f "$WORK/testkey" -q
 
-# slirpCIDR("osk-gw") in Go: 172.<16+fnv%16>.<fnv/16%256>.0/24
+# slirpCIDR("gw-osk") in Go: 172.<16+fnv%16>.<fnv/16%256>.0/24
 SLIRP_GW="$(python3 - <<'PY'
 h = 2166136261
-for b in b"osk-gw":
+for b in b"gw-osk":
     h ^= b; h = (h * 16777619) & 0xffffffff
 print(f"172.{16 + h % 16}.{(h // 16) % 256}.2")
 PY
@@ -67,7 +72,7 @@ vms:
     forwards:
       - "8443:443/tcp"
       - "8443:443/udp"
-  osk-gw:
+  gw-osk:
     use: []
     vpn:
       openconnect:
@@ -92,6 +97,13 @@ vms:
       tailscale:
         login_server: $HS_URL
         accept_routes: true
+  # Egress-broker VM: no tailscaled in the guest. Traffic matching
+  # the route goes broker -> tsnet -> gw-osk:1080 (SOCKS5); the
+  # route alone permits the destination (no egress_allow needed).
+  gwvia:
+    use: []
+    egress: deny
+    via: headscale:gw-osk
 EOF
 
 STATE_DIR() { echo "$HOME/.local/state/microvm/$1"; }
@@ -107,14 +119,14 @@ vm_ssh() { timeout 45 ssh -i "$WORK/testkey" -o StrictHostKeyChecking=no -o User
 echo "== preflight: KVM + headscale"
 [ -e /dev/kvm ] || { echo "FAIL: /dev/kvm missing"; exit 1; }
 # Always test the current tree, never a stale ./microvm.
-(cd "$SCRIPT_DIR/.." && go build -o ./microvm ./cmd/microvm) || { echo "FAIL: go build"; exit 1; }
-if ! curl -fsS --max-time 5 "$HS_URL/health" >/dev/null 2>&1; then
-  "$SCRIPT_DIR/headscale-local.sh" start >/dev/null
-  sleep 3
-fi
+(cd "$SCRIPT_DIR/.." && go build -o ./microvm ./cmd/microvm && go build -o ./gateway-proxy ./cmd/gateway-proxy) || { echo "FAIL: go build"; exit 1; }
+# Always (re)start: headscale-local.sh kills any existing instance, so
+# config changes (e.g. magic_dns for broker tsnet dialing) take effect.
+"$SCRIPT_DIR/headscale-local.sh" start >/dev/null
+sleep 3
 curl -fsS --max-time 5 "$HS_URL/health" >/dev/null || { echo "FAIL: headscale not reachable at $HS_URL"; exit 1; }
 
-for vm in osk-gw gwtest; do
+for vm in gw-osk gwtest gwvia; do
   KEY=$(headscale -c "$HS_CFG" preauthkeys create --user 1 --reusable --expiration 24h 2>/dev/null | tail -1)
   printf '%s' "$KEY" | "$BIN" secret set TS_AUTHKEY --vm "$vm" >/dev/null
 done
@@ -182,11 +194,18 @@ vm_ssh gwtest 'curl -fsS --max-time 5 http://203.0.113.1/ >/dev/null 2>&1 && ech
   | grep -q EXPECTED-FAIL || { echo "FAIL: curl reached target before tunnel/route"; exit 1; }
 echo "OK: target unreachable before gateway connects"
 
-echo "== osk-gw: gw login (non-interactive)"
+echo "== gwvia: start (gateway down, curl must fail closed)"
+"$BIN" run -d --name gwvia . >/dev/null
+wait_ready gwvia
+vm_ssh gwvia 'curl -fsS --max-time 10 http://203.0.113.1/ >/dev/null 2>&1 && echo UNEXPECTED-OK || echo EXPECTED-BLOCKED' \
+  | grep -q EXPECTED-BLOCKED || { echo "FAIL: gwvia reached target without gateway (fallback leak?)"; exit 1; }
+echo "OK: gwvia blocked while gateway is down"
+
+echo "== gw-osk: gw login (non-interactive)"
 # gw login may exit non-zero when DTLS falls back to CSTP (slirp UDP
 # hostfwd does not deliver to ocserv's UDP socket), while the CSTP
 # tunnel still comes up. Assert tunnel state, not the exit code.
-timeout 90 bash -c "printf '%s\n' \"$PASS\" | \"$BIN\" gw login osk-gw" >"$WORK/login.log" 2>&1 || true
+timeout 90 bash -c "printf '%s\n' \"$PASS\" | \"$BIN\" gw login gw-osk" >"$WORK/login.log" 2>&1 || true
 grep -q "CSTP connected" "$WORK/login.log" || { cat "$WORK/login.log"; echo "FAIL: no CSTP"; exit 1; }
 grep -q "Configured as" "$WORK/login.log" || { echo "FAIL: no tunnel address"; exit 1; }
 if grep -q "Established DTLS connection" "$WORK/login.log"; then
@@ -194,8 +213,8 @@ if grep -q "Established DTLS connection" "$WORK/login.log"; then
 else
   echo "WARN: DTLS handshake fell back to CSTP (known slirp/ocserv UDP issue)"
 fi
-vm_ssh osk-gw 'ip addr show osk0 | grep -q "inet " && ip route | grep -q "^203.0.113.0/24 dev osk0" && ip route | grep -q "^default via .* dev eth0" && echo ROUTES-OK' \
-  | grep -q ROUTES-OK || { echo "FAIL: tunnel routes wrong"; vm_ssh osk-gw 'ip addr; ip route'; exit 1; }
+vm_ssh gw-osk 'ip addr show osk0 | grep -q "inet " && ip route | grep -q "^203.0.113.0/24 dev osk0" && ip route | grep -q "^default via .* dev eth0" && echo ROUTES-OK' \
+  | grep -q ROUTES-OK || { echo "FAIL: tunnel routes wrong"; vm_ssh gw-osk 'ip addr; ip route'; exit 1; }
 echo "OK: split route via osk0, default stays on eth0"
 
 echo "== ocserv-srv: address the client tun device + start target HTTP"
@@ -209,7 +228,7 @@ curl -fsS http://203.0.113.1/ | grep -q E2E-GATEWAY-MARKER || { echo "FAIL: targ
 
 echo "== approve subnet route on headscale"
 for _ in $(seq 1 50); do
-  NODE_ID=$(headscale -c "$HS_CFG" nodes list -o json 2>/dev/null | python3 -c "import json,sys; m=[n['id'] for n in json.load(sys.stdin) if n.get('name')=='microvm-osk-gw']; print(m[-1] if m else '')" 2>/dev/null || true)
+  NODE_ID=$(headscale -c "$HS_CFG" nodes list -o json 2>/dev/null | python3 -c "import json,sys; m=[n['id'] for n in json.load(sys.stdin) if n.get('name')=='microvm-gw-osk']; print(m[-1] if m else '')" 2>/dev/null || true)
   [ -n "$NODE_ID" ] && break
   sleep 1
 done
@@ -225,16 +244,49 @@ for _ in $(seq 1 30); do
 done
 vm_ssh gwtest 'curl -fsS --max-time 5 http://203.0.113.1/' | grep -q E2E-GATEWAY-MARKER \
   || { echo "FAIL: target not reachable via gateway"; vm_ssh gwtest 'ip route show table all | grep 203.0.113'; exit 1; }
-echo "OK: gwtest reaches target via osk-gw subnet router"
+echo "OK: gwtest reaches target via gw-osk subnet router"
+
+echo "== gwvia: forwarding through gateway SOCKS5 (broker -> tsnet -> gw-osk:1080)"
+for _ in $(seq 1 30); do
+  vm_ssh gwvia 'curl -fsS --max-time 10 http://203.0.113.1/' 2>/dev/null | grep -q E2E-GATEWAY-MARKER && break
+  sleep 1
+done
+vm_ssh gwvia 'curl -fsS --max-time 10 http://203.0.113.1/' | grep -q E2E-GATEWAY-MARKER \
+  || { echo "FAIL: gwvia target not reachable via gateway SOCKS5"; "$BIN" egress log gwvia -n 20 || true; exit 1; }
+echo "OK: gwvia reaches target via gw-osk SOCKS5"
+
+echo "== gwvia: ls shows gateway health"
+for _ in $(seq 1 15); do
+  "$BIN" ls | grep "^gwvia" | grep -q "gw-osk:ok" && break
+  sleep 1
+done
+"$BIN" ls | grep "^gwvia" | grep -q "gw-osk:ok" \
+  || { echo "FAIL: ls does not show gw-osk:ok for gwvia"; "$BIN" ls; exit 1; }
+echo "OK: ls shows gw-osk:ok"
 
 echo "== usability: status / ls / wrong password / logout"
-"$BIN" gw status osk-gw | grep -q "proto=anyconnect" || { echo "FAIL: gw status"; exit 1; }
-"$BIN" ls | grep -q "osk-gw" && "$BIN" ls | grep -q "gwtest" && "$BIN" ls | grep -q "ocserv-srv" \
+"$BIN" gw status gw-osk | grep -q "proto=anyconnect" || { echo "FAIL: gw status"; exit 1; }
+"$BIN" ls | grep -q "gw-osk" && "$BIN" ls | grep -q "gwtest" && "$BIN" ls | grep -q "ocserv-srv" \
   || { echo "FAIL: ls missing a VM"; exit 1; }
-timeout 60 bash -c "printf 'wrong-password\n' | \"$BIN\" gw login osk-gw" >"$WORK/login-bad.log" 2>&1 \
+timeout 60 bash -c "printf 'wrong-password\n' | \"$BIN\" gw login gw-osk" >"$WORK/login-bad.log" 2>&1 \
   && { echo "FAIL: wrong password accepted"; exit 1; } || true
-"$BIN" gw logout osk-gw >/dev/null
-"$BIN" ls | grep "osk-gw" | grep -q stopped || { echo "FAIL: gw logout did not stop"; exit 1; }
+"$BIN" gw logout gw-osk >/dev/null
+"$BIN" ls | grep "gw-osk" | grep -q stopped || { echo "FAIL: gw logout did not stop"; exit 1; }
 echo "OK: status, ls, wrong-password rejection, logout"
+
+echo "== gwvia: fail-closed after gateway logout"
+for _ in $(seq 1 15); do
+  vm_ssh gwvia 'curl -fsS --max-time 10 http://203.0.113.1/ >/dev/null 2>&1 && echo UNEXPECTED-OK || echo BLOCKED' 2>/dev/null | grep -q BLOCKED && break
+  sleep 1
+done
+vm_ssh gwvia 'curl -fsS --max-time 10 http://203.0.113.1/ >/dev/null 2>&1 && echo UNEXPECTED-OK || echo BLOCKED' \
+  | grep -q BLOCKED || { echo "FAIL: gwvia reached target after gateway logout"; exit 1; }
+for _ in $(seq 1 15); do
+  "$BIN" ls | grep "^gwvia" | grep -q "gw-osk:down" && break
+  sleep 1
+done
+"$BIN" ls | grep "^gwvia" | grep -q "gw-osk:down" \
+  || { echo "FAIL: ls does not show gw-osk:down for gwvia"; "$BIN" ls; exit 1; }
+echo "OK: gwvia fail-closed after logout, ls shows gw-osk:down"
 
 echo "== E2E GATEWAY PASS"

@@ -101,7 +101,7 @@ type Spec struct {
 	SlirpSubnet    *string                 `yaml:"slirp_subnet"`     // user-net /24 (e.g. 172.20.5.0/24); default = hash-derived 172.16/12
 	CaCerts        []string                `yaml:"ca_certs"`         // host PEM files trusted upstream + delivered to guest
 	OAuth          map[string]OAuthSpec    `yaml:"oauth"`            // host-side OAuth refresh bindings (refresh token stays host-side)
-	Via            *string                 `yaml:"via"`              // headscale:<client> — route via a gateway VM
+	Via            *string                 `yaml:"via"`              // headscale:<gateway VM name> — route via a gateway VM
 	EgressRoutes   []EgressRoute           `yaml:"egress_routes"`    // per-domain/CIDR routing via gateways
 	Ephemeral      *bool                   `yaml:"ephemeral"`        // true = run on a snapshot of the base image; disk changes are discarded on stop
 	GUI            *bool                   `yaml:"gui"`              // gui profile: virtio-gpu + sound + GUI kernel

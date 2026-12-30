@@ -80,6 +80,20 @@ case "$_mode" in
       || echo "[net] WARNING: tailscale backend not Running after 15s"
     # Gateway subnet router: enable forwarding into the VPN tunnel.
     [ -x /usr/local/sbin/microvm-gw-forward ] && /usr/local/sbin/microvm-gw-forward
+    # Gateway SOCKS5 proxy for egress `via:` routing: serve only on the
+    # tailscale IP (never 0.0.0.0). microvm-gw-connect is staged only
+    # for gateway VMs, so its presence marks this VM as a gateway.
+    # It reads /run/microvm-gw/resolv.conf per connection, so starting
+    # before `gw login` is safe; the VPN DNS appears with vpnc-script.
+    if [ -x /usr/local/sbin/microvm-gw-connect ] && [ -x /usr/local/sbin/gateway-proxy ]; then
+      _TS_IP=$(tailscale ip -4 2>/dev/null | busybox head -n 1)
+      if [ -n "$_TS_IP" ]; then
+        /usr/local/sbin/gateway-proxy --listen "$_TS_IP:1080" --health "$_TS_IP:1081" >/dev/console 2>&1 &
+        echo "[net] gateway-proxy on $_TS_IP:1080 (health :1081)"
+      else
+        echo "[net] WARNING: no tailscale IP yet — gateway-proxy not started"
+      fi
+    fi
     ;;
   openconnect)
     echo "[net] openconnect ready (manual connect: sudo openconnect --protocol=fortinet <server>)"
