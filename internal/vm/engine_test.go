@@ -3,6 +3,7 @@ package vm
 import (
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 
@@ -12,6 +13,30 @@ import (
 func TestQEMUInstName(t *testing.T) {
 	if got := qemuInstName("devbox"); got != "microvm-devbox" {
 		t.Fatalf("qemuInstName(%q) = %q, want %q", "devbox", got, "microvm-devbox")
+	}
+}
+
+func TestGatewayConnectScript(t *testing.T) {
+	forceDPD := true
+	g := &config.GatewaySpec{
+		Protocol: "fortinet", Iface: "osk0", Server: "vpn03.orange.sk",
+		User: "osk02597", AuthGroup: "ORANGE-VPN-INTERNAL",
+		ReconnectTimeout: 7200, ForceDPD: &forceDPD,
+		ServerCertPins: []string{"sLAEKSBlsWNtpOGEU8N/8o9GEiUH1lUCzMahL7Rhzjk="},
+	}
+	got := gatewayConnectScript(g)
+	for _, want := range []string{
+		"--protocol=fortinet",
+		"--reconnect-timeout 7200",
+		"--force-dpd=9",
+		"-u osk02597",
+		"--authgroup=ORANGE-VPN-INTERNAL",
+		"--servercert pin-sha256:sLAEKSBlsWNtpOGEU8N/8o9GEiUH1lUCzMahL7Rhzjk=",
+		"-i osk0 -s /usr/local/sbin/microvm-vpnc-script -b vpn03.orange.sk",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("gatewayConnectScript missing %q:\n%s", want, got)
+		}
 	}
 }
 

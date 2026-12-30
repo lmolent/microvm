@@ -650,6 +650,22 @@ func (e *Engine) stageMounts(w *startWork) (err error) {
 			return fmt.Errorf("VM %q: mount has neither host, inline, nor keyring", name)
 		}
 	}
+	// Customer ca_certs (independent of egress): staged under
+	// /etc/microvm/ca-certs/ and merged into the CA bundle by init.
+	for _, certPath := range vm.CaCerts {
+		if expanded, err := config.ExpandPath(certPath); err == nil {
+			certPath = expanded
+		}
+		data, err := os.ReadFile(certPath)
+		if err != nil {
+			return fmt.Errorf("VM %q: read ca_certs %s: %w", name, certPath, err)
+		}
+		staged := fmt.Sprintf("file%d", len(manifest))
+		if err := stageFile(filesDir, staged, data, 0o644); err != nil {
+			return err
+		}
+		manifest = append(manifest, fmt.Sprintf("%s|/etc/microvm/ca-certs/%s|0644", staged, filepath.Base(certPath)))
+	}
 	if len(manifest) > 0 {
 		if err := os.WriteFile(filepath.Join(filesDir, "manifest"), []byte(strings.Join(manifest, "\n")+"\n"), 0o600); err != nil {
 			return err
@@ -1023,6 +1039,9 @@ func gatewayConnectScript(g *config.GatewaySpec) string {
 	var b strings.Builder
 	b.WriteString("#!/bin/sh\n# microvm gateway connect (generated from gateway: block)\n")
 	args := []string{"openconnect", "--syslog", "--no-deflate"}
+	if g.Protocol != "" && g.Protocol != "wg" {
+		args = append(args, "--protocol="+g.Protocol)
+	}
 	if g.ReconnectTimeout > 0 {
 		args = append(args, fmt.Sprintf("--reconnect-timeout %d", g.ReconnectTimeout))
 	}
@@ -1116,17 +1135,6 @@ func startEgressBroker(w *startWork) error {
 		}
 		if err := os.WriteFile(filepath.Join(dir, "placeholders.json"), data, 0o600); err != nil {
 			return fmt.Errorf("VM %q: write placeholders: %w", w.name, err)
-		}
-	}
-	// Customer ca_certs: staged into the guest via hostfiles and merged
-	// into the CA bundle by init; the broker trusts them upstream.
-	for _, certPath := range w.vm.CaCerts {
-		data, err := os.ReadFile(certPath)
-		if err != nil {
-			return fmt.Errorf("VM %q: read ca_certs %s: %w", w.name, certPath, err)
-		}
-		if err := stageCAFile(w, filepath.Base(certPath), data); err != nil {
-			return err
 		}
 	}
 	// OAuth bindings: resolve refresh tokens host-side, mint
@@ -1303,26 +1311,6 @@ func startEgressBroker(w *startWork) error {
 	closeVia(viaR, nil)
 	w.egressSock = sockPath
 	return nil
-}
-
-// stageCAFile appends one PEM file under /etc/microvm/ca-certs/ to the
-// hostfiles manifest.
-func stageCAFile(w *startWork, base string, data []byte) error {
-	filesDir := filepath.Join(paths.VMStateDir(w.name), "files")
-	if err := os.MkdirAll(filesDir, 0o700); err != nil {
-		return err
-	}
-	staged := fmt.Sprintf("file%d", stagedCount(filesDir))
-	if err := stageFile(filesDir, staged, data, 0o644); err != nil {
-		return err
-	}
-	f, err := os.OpenFile(filepath.Join(filesDir, "manifest"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	_, err = f.WriteString(fmt.Sprintf("%s|/etc/microvm/ca-certs/%s|0644\n", staged, base))
-	return err
 }
 
 // stageEgressCA appends the broker CA cert and a profile.d snippet to

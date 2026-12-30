@@ -103,7 +103,7 @@ func BuiltinVPNRecipe(kind string) (Spec, bool) {
 			Run:      "curl -fsSL https://tailscale.com/install.sh -o /tmp/ts-install.sh && sh /tmp/ts-install.sh",
 		}, true
 	case "openconnect":
-		return Spec{Packages: []string{"openconnect", "vpnc-scripts"}}, true
+		return Spec{Packages: []string{"openconnect", "vpnc-scripts", "ca-certificates"}}, true
 	}
 	return Spec{}, false
 }
