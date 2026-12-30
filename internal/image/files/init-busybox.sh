@@ -13,7 +13,21 @@ mount -t devpts devpts /dev/pts  2>/dev/null
 mount -t tmpfs  tmpfs /run       2>/dev/null
 mount -t tmpfs  tmpfs /tmp       2>/dev/null
 
-echo microvm >/proc/sys/kernel/hostname 2>/dev/null
+# Guest hostname follows the VM name (engine passes microvm.name= on the
+# cmdline); fall back to "microvm" when absent or not a plain hostname.
+HOSTNAME=microvm
+for _a in $(busybox cat /proc/cmdline 2>/dev/null); do
+  case "$_a" in
+    microvm.name=*)
+      _hn=${_a#microvm.name=}
+      case "$_hn" in
+        *[!A-Za-z0-9_-]*|"") ;;
+        *) HOSTNAME=$_hn ;;
+      esac
+      ;;
+  esac
+done
+echo "$HOSTNAME" >/proc/sys/kernel/hostname 2>/dev/null
 
 # --- hostname resolution ---
 # /etc/hosts cannot be baked into the image (podman mounts it during build, so
@@ -22,8 +36,8 @@ echo microvm >/proc/sys/kernel/hostname 2>/dev/null
 touch /etc/hosts
 grep -q "127.0.0.1.*localhost" /etc/hosts 2>/dev/null || \
   echo "127.0.0.1 localhost" >>/etc/hosts
-grep -q " microvm" /etc/hosts 2>/dev/null || \
-  echo "127.0.0.1 microvm" >>/etc/hosts
+grep -q " $HOSTNAME" /etc/hosts 2>/dev/null || \
+  echo "127.0.0.1 $HOSTNAME" >>/etc/hosts
 
 # --- network (QEMU user-mode/slirp) ---
 # busybox udhcpc applies the lease through the helper script baked into the

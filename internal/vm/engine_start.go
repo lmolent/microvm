@@ -682,8 +682,11 @@ func (e *Engine) buildCmdline(w *startWork) (string, error) {
 		// recipe; credentials come via the hostvpn share when configured).
 		appendCmd += " microvm.vpn=" + vm.VPN
 	}
-	// VM name for guest-side identity (e.g. Tailscale hostname).
+	// VM name for guest-side identity (e.g. Tailscale hostname) and the
+	// initial kernel hostname (systemd reads it; busybox init also
+	// honors microvm.name=).
 	appendCmd += " microvm.name=" + name
+	appendCmd += " hostname=" + name
 	for _, mp := range mountParams {
 		// extra workspace: TAG,TARGET,rw|ro (init mounts the 9p share)
 		appendCmd += " microvm.mount=" + mp

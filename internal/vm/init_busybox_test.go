@@ -69,6 +69,23 @@ func TestInitBusyboxClonePassesDestAsArgument(t *testing.T) {
 	}
 }
 
+func TestInitBusyboxHostnameFromCmdline(t *testing.T) {
+	script := readInitBusybox(t)
+	if !strings.Contains(script, `microvm.name=*)`) {
+		t.Fatal("init-busybox.sh must read microvm.name= from the cmdline for the guest hostname")
+	}
+	if strings.Contains(script, "echo microvm >/proc/sys/kernel/hostname") {
+		t.Fatal("init-busybox.sh hardcodes the guest hostname to microvm")
+	}
+	engine, err := os.ReadFile("engine_start.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(engine), `appendCmd += " hostname=" + name`) {
+		t.Fatal("buildCmdline must pass hostname=<vm name> on the kernel cmdline")
+	}
+}
+
 func TestInitBusyboxChownGuardedToGuestHome(t *testing.T) {
 	script := readInitBusybox(t)
 	// Extra-mount and staged-file parent chains may only be chown'd
