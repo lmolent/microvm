@@ -936,12 +936,10 @@ func (e *Engine) launchAndWaitQMP(w *startWork, appendCmd string, opt StartOptio
 	// virtio-mmio budget cannot spare: q35 only.
 	if machine == "q35" {
 		launch.QGAPath = qgaPath
+		os.Remove(qgaPath)
 	}
 	if launch.SerialSock != "" {
 		os.Remove(launch.SerialSock)
-	}
-	if machine == "q35" {
-		os.Remove(qgaPath)
 	}
 	if err := qemu.Run(launch); err != nil {
 		return nil, e.diagFailure(launch, err)

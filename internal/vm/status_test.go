@@ -45,7 +45,7 @@ func TestDeriveVPN(t *testing.T) {
 	tsPrev := Baseline{
 		StartedAt: now.Add(-time.Hour),
 		Ifaces: map[string]BaselineEntry{
-			"tailscale0": {IP: "100.64.0.5", RxBytes: 1000, TxBytes: 500, At: now.Add(-10 * time.Second)},
+			"tailscale0": {IP: "100.64.0.5", RxBytes: 1000, TxBytes: 500, HasStats: true, At: now.Add(-10 * time.Second)},
 		},
 	}
 
@@ -69,8 +69,8 @@ func TestDeriveVPN(t *testing.T) {
 				Candidates: []string{"tailscale0"}, Activity: ActivityUnknown,
 			}},
 			checkNB: func(t *testing.T, next Baseline) {
-				if next.Ifaces["tailscale0"].RxBytes != 2000 || next.Ifaces["tailscale0"].TxBytes != 500 {
-					t.Errorf("next baseline tailscale0 = %+v, want rx 2000 tx 500", next.Ifaces["tailscale0"])
+				if next.Ifaces["tailscale0"].RxBytes != 2000 || next.Ifaces["tailscale0"].TxBytes != 500 || !next.Ifaces["tailscale0"].HasStats {
+					t.Errorf("next baseline tailscale0 = %+v, want rx 2000 tx 500 with HasStats", next.Ifaces["tailscale0"])
 				}
 				if _, ok := next.Ifaces["eth0"]; !ok {
 					t.Errorf("next baseline missing eth0 (every interface with IP must be recorded): %+v", next.Ifaces)
@@ -218,11 +218,46 @@ func TestDeriveVPN(t *testing.T) {
 			}},
 		},
 		{
+			name:    "activity active at exactly 5s boundary",
+			expects: StatusExpectations{VPN: []string{"tailscale"}},
+			ifaces:  []qemu.Interface{iface("tailscale0", "100.64.0.5", 2000, 500)},
+			prev: Baseline{Ifaces: map[string]BaselineEntry{
+				"tailscale0": {IP: "100.64.0.5", RxBytes: 1000, TxBytes: 500, HasStats: true, At: now.Add(-5 * time.Second)},
+			}},
+			want: []VPNStatus{{
+				Kind: "tailscale", Iface: "tailscale0", Source: "configured", State: "up",
+				IP: "100.64.0.5", Candidates: []string{"tailscale0"},
+				Activity: ActivityActive, RxRate: 200, TxRate: 0,
+			}},
+		},
+		{
+			name:    "activity unknown on tx-only counter decrease",
+			expects: StatusExpectations{VPN: []string{"tailscale"}},
+			ifaces:  []qemu.Interface{iface("tailscale0", "100.64.0.5", 2000, 499)},
+			prev:    tsPrev,
+			want: []VPNStatus{{
+				Kind: "tailscale", Iface: "tailscale0", Source: "configured", State: "up",
+				IP: "100.64.0.5", Candidates: []string{"tailscale0"}, Activity: ActivityUnknown,
+			}},
+		},
+		{
+			name:    "activity unknown when previous entry has no stats",
+			expects: StatusExpectations{VPN: []string{"tailscale"}},
+			ifaces:  []qemu.Interface{iface("tailscale0", "100.64.0.5", 2000, 500)},
+			prev: Baseline{Ifaces: map[string]BaselineEntry{
+				"tailscale0": {IP: "100.64.0.5", RxBytes: 0, TxBytes: 0, At: now.Add(-10 * time.Second)},
+			}},
+			want: []VPNStatus{{
+				Kind: "tailscale", Iface: "tailscale0", Source: "configured", State: "up",
+				IP: "100.64.0.5", Candidates: []string{"tailscale0"}, Activity: ActivityUnknown,
+			}},
+		},
+		{
 			name:    "activity unknown when delta under 5s",
 			expects: StatusExpectations{VPN: []string{"tailscale"}},
 			ifaces:  []qemu.Interface{iface("tailscale0", "100.64.0.5", 2000, 500)},
 			prev: Baseline{Ifaces: map[string]BaselineEntry{
-				"tailscale0": {IP: "100.64.0.5", RxBytes: 1000, TxBytes: 500, At: now.Add(-2 * time.Second)},
+				"tailscale0": {IP: "100.64.0.5", RxBytes: 1000, TxBytes: 500, HasStats: true, At: now.Add(-2 * time.Second)},
 			}},
 			want: []VPNStatus{{
 				Kind: "tailscale", Iface: "tailscale0", Source: "configured", State: "up",
@@ -280,6 +315,27 @@ func TestDeriveVPN(t *testing.T) {
 	}
 }
 
+// A first run without statistics must not baseline zero counters: the
+// next run with real counters would otherwise report a spurious active
+// with an inflated rate.
+func TestDeriveVPNNoStatsThenStatsUnknown(t *testing.T) {
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	expects := StatusExpectations{VPN: []string{"tailscale"}}
+	noStats := qemu.Interface{
+		Name:        "tailscale0",
+		IPAddresses: []qemu.IPAddr{{IP: "100.64.0.5", Type: "ipv4", Prefix: 32}},
+	}
+	_, next := DeriveVPN(expects, []qemu.Interface{noStats}, nil, Baseline{}, now)
+	entry, ok := next.Ifaces["tailscale0"]
+	if !ok || entry.HasStats {
+		t.Fatalf("no-statistics baseline entry = %+v (present=%v), want present with HasStats false", entry, ok)
+	}
+	got, _ := DeriveVPN(expects, []qemu.Interface{iface("tailscale0", "100.64.0.5", 5000, 4000)}, nil, next, now.Add(10*time.Second))
+	if len(got) != 1 || got[0].Activity != ActivityUnknown {
+		t.Fatalf("DeriveVPN after no-stats baseline = %+v, want unknown activity", got)
+	}
+}
+
 func TestExpectations(t *testing.T) {
 	st := &State{VPN: []string{"wg", "tailscale"}, WgConf: true, OpenConnectIface: "osk0"}
 	if got, want := ExpectationsFromState(st), (StatusExpectations{VPN: []string{"wg", "tailscale"}, WgConf: true, OpenConnectIface: "osk0"}); !reflect.DeepEqual(got, want) {
@@ -307,8 +363,8 @@ func TestLoadSaveBaseline(t *testing.T) {
 	want := Baseline{
 		StartedAt: now.Add(-time.Hour),
 		Ifaces: map[string]BaselineEntry{
-			"tailscale0": {IP: "100.64.0.5", RxBytes: 2000, TxBytes: 500, At: now},
-			"wg0":        {IP: "10.6.0.2", RxBytes: 10, TxBytes: 20, At: now},
+			"tailscale0": {IP: "100.64.0.5", RxBytes: 2000, TxBytes: 500, HasStats: true, At: now},
+			"wg0":        {IP: "10.6.0.2", RxBytes: 10, TxBytes: 20, HasStats: true, At: now},
 		},
 	}
 	SaveBaseline("vm1", want)

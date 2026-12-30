@@ -49,11 +49,16 @@ type StatusExpectations struct {
 }
 
 // BaselineEntry is one interface's rx/tx counters at a point in time.
+// HasStats records whether the interface actually reported statistics
+// when baselined: a no-statistics interface must not be baselined at
+// zero counters, or the next run with real counters would report a
+// spurious active with an inflated rate.
 type BaselineEntry struct {
-	IP      string    `json:"ip"`
-	RxBytes uint64    `json:"rx_bytes"`
-	TxBytes uint64    `json:"tx_bytes"`
-	At      time.Time `json:"at"`
+	IP       string    `json:"ip"`
+	RxBytes  uint64    `json:"rx_bytes"`
+	TxBytes  uint64    `json:"tx_bytes"`
+	HasStats bool      `json:"has_stats,omitempty"`
+	At       time.Time `json:"at"`
 }
 
 // Baseline is the host-side rx/tx snapshot, keyed by interface name.
@@ -90,7 +95,10 @@ func CanonicalIP(iface qemu.Interface) string {
 // seen with an IP. It is pure: the caller checks prev.StartedAt
 // against State.StartedAt (passing a zero Baseline on mismatch) and
 // persists the returned baseline with SaveBaseline. The returned
-// baseline preserves prev.StartedAt.
+// baseline preserves prev.StartedAt, so the caller must set
+// next.StartedAt = st.StartedAt before SaveBaseline when it discarded
+// a mismatched prev (otherwise the saved baseline belongs to no boot
+// and the next run discards it again).
 func DeriveVPN(expects StatusExpectations, ifaces []qemu.Interface, routes []qemu.Route, prev Baseline, now time.Time) ([]VPNStatus, Baseline) {
 	byName := make(map[string]qemu.Interface, len(ifaces))
 	var unique []qemu.Interface
@@ -141,6 +149,7 @@ func DeriveVPN(expects StatusExpectations, ifaces []qemu.Interface, routes []qem
 		if iface.Statistics != nil {
 			entry.RxBytes = iface.Statistics.RxBytes
 			entry.TxBytes = iface.Statistics.TxBytes
+			entry.HasStats = true
 		}
 		next.Ifaces[iface.Name] = entry
 	}
@@ -206,13 +215,13 @@ func withIP(byName map[string]qemu.Interface, pred func(string) bool) []string {
 // activityFor computes the rx/tx hint for one up interface from the
 // previous baseline. Any missing prerequisite (no previous entry, a
 // gap under 5 s, a changed canonical IP, a decreased counter, or no
-// current statistics) yields unknown.
+// statistics on either side) yields unknown.
 func activityFor(iface qemu.Interface, prev Baseline, now time.Time) (Activity, float64, float64) {
 	if iface.Statistics == nil {
 		return ActivityUnknown, 0, 0
 	}
 	old, ok := prev.Ifaces[iface.Name]
-	if !ok {
+	if !ok || !old.HasStats {
 		return ActivityUnknown, 0, 0
 	}
 	dt := now.Sub(old.At)
@@ -243,8 +252,9 @@ func LoadBaseline(name string) Baseline {
 	return baseline
 }
 
-// SaveBaseline writes b for name via a tmp file + rename at mode 0600,
-// so a concurrent status run can never observe a torn file.
+// SaveBaseline writes b for name via a unique tmp file + rename at mode
+// 0600, so concurrent status runs never clobber each other's tmp file
+// and no reader can observe a torn file.
 func SaveBaseline(name string, b Baseline) {
 	if b.Ifaces == nil {
 		b.Ifaces = map[string]BaselineEntry{}
@@ -257,11 +267,23 @@ func SaveBaseline(name string, b Baseline) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return
 	}
-	tmp := filepath.Join(dir, baselineName+".tmp")
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	f, err := os.CreateTemp(dir, baselineName+"-*.tmp")
+	if err != nil {
 		return
 	}
-	_ = os.Chmod(tmp, 0o600) // WriteFile keeps the mode of an existing tmp file
+	tmp := f.Name()
+	defer os.Remove(tmp) // no-op once the rename below succeeds
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		return
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return
+	}
+	if err := f.Close(); err != nil {
+		return
+	}
 	if err := os.Rename(tmp, baselinePath(name)); err != nil {
 		return
 	}
@@ -285,7 +307,7 @@ func ExpectationsFromState(st *State) StatusExpectations {
 }
 
 // ExpectationsFromVM maps a merged VM definition to status
-// expectations (used for stopped VMs and old state files).
+// expectations (used for stopped VMs).
 func ExpectationsFromVM(vm *config.VM) StatusExpectations {
 	if vm == nil {
 		return StatusExpectations{}
