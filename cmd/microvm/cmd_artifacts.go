@@ -159,7 +159,7 @@ func newImageCmd() *cobra.Command {
 	var outFmt string
 	ls := &cobra.Command{
 		Use:     "ls",
-		Aliases: []string{"show"},
+
 		Short:   "List cached guest rootfs images",
 		Args:    cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {

@@ -347,10 +347,10 @@ func newListCmd() *cobra.Command {
 	var outFmt string
 	var all bool
 	cmd := &cobra.Command{
-		Use:     "list",
-		Aliases: []string{"ls"},
+		Use:     "ls",
+
 		Short:   "List sandboxes (running first)",
-		Long:    "List sandboxes, running first. Alias: `ls`. With -a/--all, also show VMs known only from their state directory (created from other projects), marked SOURCE=state.",
+		Long:    "List sandboxes, running first. With -a/--all, also show VMs known only from their state directory (created from other projects), marked SOURCE=state.",
 		Example: `  microvm ls
   microvm ls -a
   microvm ls -o json`,
@@ -423,6 +423,12 @@ func runList(jsonFlag bool, outFmt string, all bool) error {
 	type row struct {
 		name, status, port, workspace, src string
 		running                            bool
+		pid                                int
+		template                           string
+		cpus                               int
+		mem, maxMem                        int64
+		vpn                                []string
+		init                               string
 	}
 	var rows []row
 	failed := 0
@@ -452,15 +458,21 @@ func runList(jsonFlag bool, outFmt string, all bool) error {
 		if stateOnly[n] {
 			src = "state"
 		}
+		r := row{name: n, status: status, port: port, src: src, running: running}
+		if st != nil {
+			r.pid = st.PID
+		}
 		f, merr := e.Loaded.Merge(n)
-		shared := "-"
+		r.workspace = "-"
 		if merr != nil {
 			fmt.Fprintf(os.Stderr, "  %-16s ERROR: %v\n", n, merr)
 			failed++
 		} else if f != nil {
-			shared = or(f.Shared, "-")
+			r.workspace = or(f.Shared, "-")
+			r.template, r.cpus, r.mem, r.maxMem, r.vpn, r.init =
+				f.Template, f.CPUs, f.Mem, f.MaxMem, f.VPN, f.Init
 		}
-		rows = append(rows, row{n, status, port, shared, src, running})
+		rows = append(rows, r)
 	}
 	// running sandboxes first (the ones you'll want to enter), then by name
 	sort.SliceStable(rows, func(i, j int) bool {
@@ -471,15 +483,27 @@ func runList(jsonFlag bool, outFmt string, all bool) error {
 	})
 	if format != "text" {
 		type jsonRow struct {
-			Name      string `json:"name" yaml:"name"`
-			Status    string `json:"status" yaml:"status"`
-			Port      string `json:"port" yaml:"port"`
-			Workspace string `json:"workspace" yaml:"workspace"`
-			Source    string `json:"source" yaml:"source"`
+			Name      string   `json:"name" yaml:"name"`
+			Status    string   `json:"status" yaml:"status"`
+			Port      string   `json:"port" yaml:"port"`
+			Workspace string   `json:"workspace" yaml:"workspace"`
+			Source    string   `json:"source" yaml:"source"`
+			PID       int      `json:"pid,omitempty" yaml:"pid,omitempty"`
+			Template  string   `json:"template,omitempty" yaml:"template,omitempty"`
+			CPUs      int      `json:"cpus,omitempty" yaml:"cpus,omitempty"`
+			Mem       int64    `json:"mem,omitempty" yaml:"mem,omitempty"`
+			MaxMem    int64    `json:"max_mem,omitempty" yaml:"max_mem,omitempty"`
+			VPN       []string `json:"vpn,omitempty" yaml:"vpn,omitempty"`
+			Init      string   `json:"init,omitempty" yaml:"init,omitempty"`
 		}
 		out := make([]jsonRow, 0, len(rows))
 		for _, r := range rows {
-			out = append(out, jsonRow{r.name, r.status, r.port, r.workspace, r.src})
+			out = append(out, jsonRow{
+				Name: r.name, Status: r.status, Port: r.port,
+				Workspace: r.workspace, Source: r.src, PID: r.pid,
+				Template: r.template, CPUs: r.cpus, Mem: r.mem,
+				MaxMem: r.maxMem, VPN: r.vpn, Init: r.init,
+			})
 		}
 		if err := printStructured(format, out); err != nil {
 			return err
@@ -498,90 +522,6 @@ func runList(jsonFlag bool, outFmt string, all bool) error {
 	}
 	if failed > 0 {
 		return fmt.Errorf("list: %d of %d VM(s) failed to load", failed, len(names))
-	}
-	return nil
-}
-
-func newStatusCmd() *cobra.Command {
-	var jsonFlag bool
-	var outFmt string
-	cmd := &cobra.Command{
-		Use:     "status <vm>",
-		Aliases: []string{"inspect"},
-		Short:   "Show one VM's state (running, ssh port, QMP info)",
-		Long:    "Show one VM's state (running, ssh port, QMP info). Alias: `inspect`.",
-		Example: `  microvm status devbox`,
-		Args:    cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			return runStatus(args[0], jsonFlag, outFmt)
-		},
-	}
-	addOutputFlags(cmd, &jsonFlag, &outFmt)
-	return cmd
-}
-
-func runStatus(name string, jsonFlag bool, outFmt string) error {
-	if verr := validateName(name); verr != nil {
-		return usageErr("%v", verr)
-	}
-	format, ferr := outputFormat(outFmt, jsonFlag)
-	if ferr != nil {
-		return ferr
-	}
-	e, err := newEngine()
-	if err != nil {
-		return err
-	}
-	st, qmp, err := e.Status(name)
-	if err != nil {
-		return err
-	}
-	v, err := e.Loaded.Merge(name)
-	if err != nil {
-		return err
-	}
-	state := "stopped"
-	if st.Running() {
-		state = fmt.Sprintf("running (pid %d, up %v)", st.PID, time.Since(st.StartedAt).Round(time.Second))
-	}
-	if format != "text" {
-		detail := map[string]any{
-			"name": name, "state": state, "pid": st.PID, "ssh_port": st.SSHPort,
-			"ssh_user": st.SSHUser, "serial_log": st.SerialLog, "qmp_path": st.QMPPath,
-			"qmp": qmp,
-		}
-		if v != nil {
-			detail["template"] = v.Template
-			detail["cpus"] = v.CPUs
-			detail["mem"] = v.Mem
-			detail["max_mem"] = v.MaxMem
-			detail["vpn"] = v.VPN
-			detail["init"] = v.Init
-			detail["shared"] = v.Shared
-		}
-		return printStructured(format, detail)
-	}
-	fmt.Printf("VM %q: %s\n", name, state)
-	if v != nil {
-		fmt.Printf("  config:   template=%s cpus=%d mem=%s/%s vpn=%s init=%s\n",
-			v.Template, v.CPUs, humanBytes(v.Mem), humanBytes(v.MaxMem), v.VPN, v.Init)
-		if v.Shared != "" {
-			fmt.Printf("  shared:   %s -> guest:/workspace\n", v.Shared)
-		}
-	}
-	if st.PID > 0 {
-		fmt.Printf("  pid:      %d\n  ssh:      %s@127.0.0.1 -p %d\n  serial:   %s\n  qmp:      %s\n",
-			st.PID, st.SSHUser, st.SSHPort, st.SerialLog, st.QMPPath)
-	}
-	// Sorted: Go map iteration order is random, output must be stable.
-	keys := make([]string, 0, len(qmp))
-	for k := range qmp {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	for _, k := range keys {
-		b, _ := json.Marshal(qmp[k])
-		fmt.Printf("  qmp.%s: %s\n", k, string(b))
 	}
 	return nil
 }
@@ -704,27 +644,46 @@ func setShared(e *vm.Engine, name, dir string) {
 // attachConsole bridges stdin/stdout (raw) with the QEMU serial socket.
 // Ctrl-] detaches.
 
-func newBalloonCmd() *cobra.Command {
+// cmdMem dispatches by memory_mode: balloon VMs take a size or
+// `stats`; virtio-mem VMs take a size (host-side QMP qom-set).
+
+func newMemCmd() *cobra.Command {
 	return &cobra.Command{
-		Use:     "balloon <vm> <bytes|size> | stats",
-		Short:   "Set virtio-balloon size or show balloon stats",
-		Long:    "Set the virtio-balloon size (guest gives up that much memory) or show balloon stats.",
-		Example: `  microvm balloon devbox 512M`,
-		Args:    cobra.ExactArgs(2),
-		RunE:    func(cmd *cobra.Command, args []string) error { return runBalloon(args) },
+		Use:     "mem <vm> <size|stats>",
+		Short:   "Resize a VM's memory (balloon or virtio-mem) or show balloon stats",
+		Long:    "For balloon-mode VMs: set the virtio-balloon size (guest gives up that much memory) or show balloon stats. For virtio-mem VMs: resize the requested memory (host-side QMP qom-set).",
+		Example: `  microvm mem devbox 512M
+  microvm mem devbox stats`,
+		Args:   cobra.ExactArgs(2),
+		RunE:   func(cmd *cobra.Command, args []string) error { return runMem(args) },
 	}
 }
 
-func runBalloon(pos []string) error {
-	name, rest := pos[0], pos[1:]
+func runMem(args []string) error {
+	name, arg := args[0], args[1]
 	st := vm.LoadState(name)
 	if st == nil || !st.Running() {
 		return fmt.Errorf("VM %q is not running", name)
 	}
-	if st.MemMode != "" && st.MemMode != "balloon" {
-		return fmt.Errorf("VM %q uses memory_mode=%s — balloon sizing does not apply; adjust memory inside the guest (virtio-mem sysfs) or switch memory_mode", name, st.MemMode)
+	if st.MemMode == "virtio-mem" {
+		if arg == "stats" {
+			return usageErr("VM %q uses memory_mode=virtio-mem — stats are balloon-only; use `mem %s <size>` to resize", name, name)
+		}
+		n, err := config.ParseSize(arg)
+		if err != nil {
+			return fmt.Errorf("invalid size %q", arg)
+		}
+		if n <= 0 {
+			return usageErr("mem size must be positive, got %q", arg)
+		}
+		if err := qemu.SetVirtioMem(st.QMPPath, n); err != nil {
+			return err
+		}
+		fmt.Printf("virtio-mem requested-size set to %d bytes (%s)\n", n, humanBytes(n))
+		return nil
 	}
-	if rest[0] == "stats" {
+	// balloon mode (default)
+	if arg == "stats" {
 		s, err := qemu.BalloonStats(st.QMPPath)
 		if err != nil {
 			return err
@@ -733,60 +692,22 @@ func runBalloon(pos []string) error {
 		fmt.Printf("balloon stats:\n  %s\n", b)
 		return nil
 	}
-	n, err := config.ParseSize(rest[0])
+	n, err := config.ParseSize(arg)
 	if err != nil {
 		// maybe raw bytes
-		if v, e2 := strconv.ParseInt(rest[0], 10, 64); e2 == nil {
+		if v, e2 := strconv.ParseInt(arg, 10, 64); e2 == nil {
 			n = v
 		} else {
-			return fmt.Errorf("invalid size %q", rest[0])
+			return fmt.Errorf("invalid size %q", arg)
 		}
 	}
 	if n <= 0 {
-		return usageErr("balloon size must be positive, got %q", rest[0])
+		return usageErr("mem size must be positive, got %q", arg)
 	}
 	if err := qemu.Balloon(st.QMPPath, n); err != nil {
 		return err
 	}
-	fmt.Printf("balloon set to %d bytes (value > 0 means the guest gives up that much memory; the host pool keeps it reserved)\n", n)
-	return nil
-}
-
-// cmdMem resizes a virtio-mem VM's requested-size via QMP qom-set
-// (host-side property; the guest cannot grow on its own). Only valid
-// for memory_mode: virtio-mem VMs.
-
-func newMemCmd() *cobra.Command {
-	return &cobra.Command{
-		Use:     "mem <vm> <size>",
-		Short:   "Resize a virtio-mem VM's requested memory",
-		Long:    "Resize a virtio-mem VM's requested memory (host-side QMP qom-set).",
-		Example: `  microvm mem devbox 6G`,
-		Args:    cobra.ExactArgs(2),
-		RunE:    func(cmd *cobra.Command, args []string) error { return runMem(args) },
-	}
-}
-
-func runMem(args []string) error {
-	name, sizeArg := args[0], args[1]
-	st := vm.LoadState(name)
-	if st == nil || !st.Running() {
-		return fmt.Errorf("VM %q is not running", name)
-	}
-	if st.MemMode != "virtio-mem" {
-		return fmt.Errorf("VM %q uses memory_mode=%s — `mem` only applies to virtio-mem VMs (use `balloon` for balloon mode)", name, st.MemMode)
-	}
-	n, err := config.ParseSize(sizeArg)
-	if err != nil {
-		return fmt.Errorf("invalid size %q", sizeArg)
-	}
-	if n <= 0 {
-		return usageErr("mem size must be positive, got %q", sizeArg)
-	}
-	if err := qemu.SetVirtioMem(st.QMPPath, n); err != nil {
-		return err
-	}
-	fmt.Printf("virtio-mem requested-size set to %d bytes (%s)\n", n, humanBytes(n))
+	fmt.Printf("mem set to %d bytes (value > 0 means the guest gives up that much memory; the host pool keeps it reserved)\n", n)
 	return nil
 }
 

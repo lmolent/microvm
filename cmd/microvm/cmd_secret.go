@@ -41,8 +41,8 @@ func newSecretCmd() *cobra.Command {
 	var listJSON bool
 	var listOutFmt string
 	listCmd := &cobra.Command{
-		Use:     "list [-o text|json|yaml]",
-		Aliases: []string{"ls"},
+		Use:     "ls [-o text|json|yaml]",
+
 		Short:   "List stored secret names (values are never printed)",
 		Long:    "List stored secret names (values are never printed).",
 		Example: `  microvm secret list -o json`,

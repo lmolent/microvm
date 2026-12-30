@@ -27,13 +27,12 @@ import (
 var version = "0.1.0" // overridden by -ldflags -X main.version at build time
 
 // Global options extracted from argv before the subcommand (C2):
-// --config PATH, --project DIR, -q/--quiet, --verbose, --no-color.
+// --config PATH, --project DIR, -q/--quiet, --verbose.
 // Precedence: flag > MICROVM_* env > project config > global config > built-ins.
 
 var (
 	globalQuiet   bool
 	globalVerbose bool
-	globalNoColor bool
 	globalProject string
 	signalCtx     context.Context
 	signalStop    context.CancelFunc
@@ -132,7 +131,6 @@ Exit codes: 0 success/help, 1 error, 2 usage/flag error, 125 exec infra failure.
 	root.PersistentFlags().StringVar(&projectFlag, "project", "", "project directory (default: cwd; searched upward)")
 	root.PersistentFlags().BoolVarP(&globalQuiet, "quiet", "q", false, "suppress progress output")
 	root.PersistentFlags().BoolVar(&globalVerbose, "verbose", false, "show progress detail (cache hits, downloads, boot timing)")
-	root.PersistentFlags().BoolVar(&globalNoColor, "no-color", false, "accepted for compatibility (microvm never emits color)")
 	root.SetFlagErrorFunc(func(cmd *cobra.Command, err error) error {
 		fmt.Fprintf(os.Stderr, "%v\n", err)
 		return errFlagParse
@@ -156,10 +154,9 @@ Exit codes: 0 success/help, 1 error, 2 usage/flag error, 125 exec infra failure.
 	root.AddCommand(newRmCmd())
 	root.AddCommand(newSnapshotCmd())
 	root.AddCommand(newListCmd())
-	root.AddCommand(newStatusCmd())
 	root.AddCommand(newLogsCmd())
 	root.AddCommand(newShellCmd())
-	root.AddCommand(newBalloonCmd())
+	// balloon folded into `mem` (see newMemCmd)
 	root.AddCommand(newMemCmd())
 	root.AddCommand(newSSHCmd())
 	root.AddCommand(newGUICmd())

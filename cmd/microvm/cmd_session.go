@@ -31,7 +31,7 @@ func newShellCmd() *cobra.Command {
 	var timeFlag bool
 	cmd := &cobra.Command{
 		Use:     "shell [vm]",
-		Aliases: []string{"console"},
+
 		Short:   "Attach the serial console (starts the VM if needed)",
 		Long:    "Attach the serial console (Ctrl-] to detach); starts the VM if needed. Without a name: project mode.",
 		Example: `  microvm shell devbox
@@ -1083,16 +1083,15 @@ func runAttach(name string, workdir string, envFlags, envFiles envList, shellFla
 
 // cmdExec runs a command inside a VM: starts the VM
 // if stopped, runs the command in its workspace, and propagates the exit code.
-// docker-style flags: -i (stdin, default with ssh), -t (tty), -it (both),
-// -w (workdir), -e (env). Exits 125 when the VM could not be reached, else the
+// Flags: -t (tty), -w (workdir), -e (env). Exits 125 when the VM could not be reached, else the
 // command's own status (127 = command not found, from the guest shell).
 
 func newExecCmd() *cobra.Command {
-	var tty, itBoth, interactive bool
+	var tty bool
 	var workdir string
 	var envFlags, envFiles envList
 	cmd := &cobra.Command{
-		Use:     "exec [-i] [-t] [-it] [-w dir] [-e K=V] [--env-file f] <vm> [-- command...]",
+		Use:     "exec [-t] [-w dir] [-e K=V] [--env-file f] <vm> [-- command...]",
 		Short:   "Run a command in a VM and propagate its exit code",
 		Long:    "Run a command in a VM's workspace and propagate its exit code (125 = infra failure, e.g. VM not running).",
 		Example: `  microvm exec devbox -- make test`,
@@ -1100,7 +1099,7 @@ func newExecCmd() *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			before, cmdArgs := splitDashDash(args)
 			if len(before) == 0 {
-				return usageErr("usage: microvm exec [-i] [-t] [-it] [-w dir] [-e K=V] [--env-file f] <vm> [-- command...]")
+				return usageErr("usage: microvm exec [-t] [-w dir] [-e K=V] [--env-file f] <vm> [-- command...]")
 			}
 			name := before[0]
 			// Positional tokens after the VM name (without --) are treated
@@ -1108,16 +1107,13 @@ func newExecCmd() *cobra.Command {
 			if len(cmdArgs) == 0 {
 				cmdArgs = before[1:]
 			}
-			return runExec(name, cmdArgs, tty || itBoth, workdir, envFlags, envFiles)
+			return runExec(name, cmdArgs, tty, workdir, envFlags, envFiles)
 		},
 	}
 	cmd.Flags().BoolVarP(&tty, "tty", "t", false, "allocate a pseudo-TTY")
-	cmd.Flags().BoolVar(&itBoth, "it", false, "equivalent to -i -t")
-	cmd.Flags().BoolVarP(&interactive, "interactive", "i", false, "accepted for docker parity (no-op: ssh keeps stdin open by default)")
 	cmd.Flags().StringVarP(&workdir, "workdir", "w", "", "working directory inside the sandbox")
 	cmd.Flags().VarP(&envFlags, "env", "e", "environment variable KEY=VALUE (repeatable)")
 	cmd.Flags().Var(&envFiles, "env-file", "env file with KEY=VALUE lines (repeatable)")
-	_ = interactive
 	return cmd
 }
 

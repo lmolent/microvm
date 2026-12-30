@@ -135,7 +135,7 @@ microvm ls                 # list sandboxes (alias: list)
 microvm attach my-sandbox  # reconnect (start if stopped) + shell in the workspace
 microvm attach -w src my-sandbox        # ... starting in a subdirectory
 microvm exec my-sandbox -- make test    # run a command in the workspace
-microvm exec -it my-sandbox -- bash     # interactive shell (tty) in the workspace
+microvm exec -t my-sandbox -- bash     # interactive shell (tty) in the workspace
 microvm exec -e K=V my-sandbox -- cmd   # with an env var; exit code propagates
 microvm inspect my-sandbox # details (alias: status)
 microvm cp ./f my-sandbox:/home/lm/proj/f   # copy files (one side <vm>:/path)
