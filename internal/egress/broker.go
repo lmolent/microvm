@@ -822,6 +822,7 @@ func (b *Broker) checkGatewayHealth(dc *TsnetClient, gateway string) {
 	defer cancel()
 	conn, err := dc.dial(ctx, "tcp", dc.gatewayAddrFor(ctx, 1081))
 	if err != nil {
+		dc.invalidateGatewayIP() // gateway may have restarted with a new IP
 		if b.audit != nil {
 			b.audit.Log("deny", "tcp", gateway, 1081, "", "gateway health check failed (2FA VPN down? try microvm gw login "+gateway+")")
 		}

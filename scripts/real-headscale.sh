@@ -109,8 +109,8 @@ start_targets() {
   mkdir -p "$WORK/target-a" "$WORK/target-b"
   echo "TARGET-A-MARKER" > "$WORK/target-a/marker.txt"
   echo "TARGET-B-MARKER" > "$WORK/target-b/marker.txt"
-  (cd "$WORK/target-a" && nohup python3 -m http.server 18081 --bind 0.0.0.0 >/dev/null 2>&1 & echo $! > "$WORK/target-a.pid")
-  (cd "$WORK/target-b" && nohup python3 -m http.server 18082 --bind 0.0.0.0 >/dev/null 2>&1 & echo $! > "$WORK/target-b.pid")
+  (cd "$WORK/target-a" || exit 1; nohup python3 -m http.server 18081 --bind 0.0.0.0 >/dev/null 2>&1 & echo $! > "$WORK/target-a.pid")
+  (cd "$WORK/target-b" || exit 1; nohup python3 -m http.server 18082 --bind 0.0.0.0 >/dev/null 2>&1 & echo $! > "$WORK/target-b.pid")
   for _ in $(seq 1 20); do
     curl -fsS --max-time 2 http://127.0.0.1:18081/marker.txt >/dev/null 2>&1 && break
     sleep 0.5
@@ -204,7 +204,11 @@ EOF
   register_vm "$name"
   VM_CONFIG[$name]="$d"
   hs_key "$name" || return 1
-  MICROVM_CONFIG="$d/microvm.yaml" "$BIN" run -d --name "$name" . >/dev/null 2>&1 || return 1
+  if ! MICROVM_CONFIG="$d/microvm.yaml" "$BIN" run -d --name "$name" . >"$WORK/gw-$name.run.log" 2>&1; then
+    echo "hs_start_gateway $name: run failed:" >&2
+    cat "$WORK/gw-$name.run.log" >&2
+    return 1
+  fi
   wait_ready "$name" || return 1
   # Clients dial the gateway by netmap IP; do not return until the
   # gateway's tailscaled is actually up and registered, or their
@@ -354,6 +358,19 @@ s_H5() {
 
 # --- H6: deny wins over route -------------------------------------------------
 s_H6() {
+  # Positive control first: the same route without the deny must work,
+  # so the deny assertion below is not vacuous.
+  hs_start_client h6-ok '    egress: deny
+    egress_routes:
+      - { match: 172.20.1.2:18081, via: headscale:gw-a }' || return 1
+  local i
+  for i in $(seq 1 20); do
+    vm_exec h6-ok -- curl -fsS --max-time 30 http://172.20.1.2:18081/marker.txt 2>/dev/null \
+      | grep -q TARGET-A-MARKER && break
+    sleep 2
+  done
+  vm_exec h6-ok -- curl -fsS --max-time 30 http://172.20.1.2:18081/marker.txt 2>/dev/null \
+    | grep -q TARGET-A-MARKER || { echo "H6: positive control failed" >&2; return 1; }
   hs_start_client deny-client '    egress: deny
     egress_deny: [172.20.1.2:18081]
     egress_routes:
