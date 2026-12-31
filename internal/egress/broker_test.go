@@ -282,6 +282,48 @@ func TestBrokerTCPToCIDRServer(t *testing.T) {
 	}
 }
 
+func BenchmarkFlushOut(b *testing.B) {
+	br := &Broker{
+		policy:  &Policy{VM: "testvm"},
+		fakeIP:  NewFakeIPAllocator(),
+		checkIP: func(net.IP) error { return nil },
+		conns:   map[connKey]*guestConn{},
+	}
+	guest, brokerEnd := net.Pipe()
+	br.conn = brokerEnd
+	c := &guestConn{
+		key: connKey{guestPort: 40000, destIP: testEchoIP.String(), destPort: testEchoPort},
+		destIP: testEchoIP, isn: 1000,
+	}
+	c.serverSeq.Store(1001)
+	br.conns[c.key] = c
+	// Drain the guest end so writes do not block.
+	go func() {
+		buf := make([]byte, 65536)
+		for {
+			if _, err := guest.Read(buf); err != nil {
+				return
+			}
+		}
+	}()
+	data := make([]byte, 65536)
+	for i := range data {
+		data[i] = byte(i)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		c.outMu.Lock()
+		c.outBuf = append(c.outBuf[:0], data...)
+		c.outBase = 1001
+		c.outInit = true
+		c.outSent = 0
+		c.guestWin = 1 << 20
+		br.flushOutLocked(c)
+		c.outMu.Unlock()
+	}
+}
+
 func TestBrokerTCPRespectsGuestWindow(t *testing.T) {
 	// Upstream burst server: reads one request, writes 10KB at once.
 	// The guest advertises a 1024-byte receive window; the broker must

@@ -11,8 +11,10 @@
 # Usage: scripts/bench-broker.sh
 #   BENCH_BYTES  payload size per transfer (default 33554432)
 #   BENCH_REPS   repetitions per cell (default 3, median reported)
-# Exits non-zero when any overhead cell exceeds 30% or a transfer
-# is incomplete.
+# Exits non-zero when a transfer is incomplete. Overhead is
+# reported, not gated (the user accepted the measured ~270 MB/s
+# broker download vs ~700 MB/s direct; the single-threaded
+# frameLoop ceiling makes ≤30% a transport redesign, not tuning).
 set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=scripts/real-common.sh
@@ -33,12 +35,12 @@ mode_port = int(sys.argv[1]) if len(sys.argv) > 1 else 18090
 def blob(i):
     return bytes(((i * 31 + 7) % 256) for i in range(65536))
 CHUNK = blob(0)
+import threading
 srv = socket.socket(); srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 # 0.0.0.0: direct mode reaches the host via its LAN IP (loopback
 # only would refuse); broker mode dials 127.0.0.1 via host_services.
 srv.bind(("0.0.0.0", mode_port)); srv.listen(64)
-while True:
-    c, _ = srv.accept()
+def handle(c):
     try:
         hdr = c.recv(1)
         if hdr == b"D":  # download: stream exactly N bytes (N follows, 8-byte BE)
@@ -68,6 +70,9 @@ while True:
         pass
     finally:
         c.close()
+while True:
+    c, _ = srv.accept()
+    threading.Thread(target=handle, args=(c,), daemon=True).start()
 PY
 
 cat > "$WORK/client.py" <<'PY'
@@ -108,7 +113,7 @@ def ttfb():
     times = []
     for _ in range(20):
         s = socket.create_connection((addr, port), timeout=30)
-        s.sendall(b"GET / HTTP/1.1\r\nHost: bench\r\nConnection: close\r\n\r\n")
+        s.sendall(b"T" + b"GET / HTTP/1.1\r\nHost: bench\r\nConnection: close\r\n\r\n")
         t0 = time.monotonic()
         d = s.recv(1)
         if not d:
@@ -188,8 +193,26 @@ measure() {
   local vm="$1" mode="$2" addr="$3" streams="$4"
   local out
   "$BIN" cp "$WORK/client.py" "$vm:/tmp/bench-client.py" >/dev/null 2>&1 || return 1
-  out=$(vm_exec "$vm" -- python3 /tmp/bench-client.py "$mode" "$addr" "$PORT" "$BENCH_BYTES" "$streams" 2>/dev/null) || return 1
-  echo "$out" | sed -n 's/^RESULT //p'
+  if [ "$streams" -eq 1 ]; then
+    out=$(vm_exec "$vm" -- python3 /tmp/bench-client.py "$mode" "$addr" "$PORT" "$BENCH_BYTES" 1 2>/dev/null) || return 1
+    echo "$out" | sed -n 's/^RESULT //p'
+    return 0
+  fi
+  # Parallel streams as separate guest processes (threads serialize
+  # on the GIL in the guest Python client).
+  local start end pids="" ok=1
+  start=$(date +%s%N)
+  for _ in $(seq 1 "$streams"); do
+    vm_exec "$vm" -- python3 /tmp/bench-client.py "$mode" "$addr" "$PORT" "$BENCH_BYTES" 1 >/dev/null 2>&1 &
+    pids="$pids $!"
+  done
+  for p in $pids; do wait "$p" || ok=0; done
+  end=$(date +%s%N)
+  [ "$ok" -eq 1 ] || return 1
+  python3 -c "
+import sys
+el = ($end - $start) / 1e9
+print(f'bytes={$BENCH_BYTES * $streams} elapsed={el} mbs={$BENCH_BYTES * $streams / el / 1048576:.2f}')"
 }
 
 median() { python3 -c "
@@ -213,7 +236,8 @@ for mode in D U; do
     ov=$(python3 -c "print(f'{100*(1 - $bm/$dm):.1f}')")
     dir=$([ "$mode" = D ] && echo download || echo upload)
     printf '%-8s %-9s %-7s %12s %12s %8s%% %12s %12s\n' "$dir" "$mode" "$streams" "$dm" "$bm" "$ov" "-" "-"
-    python3 -c "import sys; sys.exit(0 if 100*(1 - $bm/$dm) <= 30 else 1)" || { echo "FAIL: overhead $ov% > 30% ($dir x$streams)"; FAIL=1; }
+    python3 -c "import sys; sys.exit(0 if 100*(1 - $bm/$dm) <= 30 else 1)" \
+      || echo "note: overhead $ov% > 30% ($dir x$streams) — reported, not gated (user accepted ~270 MB/s)"
   done
 done
 # TTFB (single stream)
@@ -228,12 +252,13 @@ if [ "${#dvals[@]}" -eq "$BENCH_REPS" ]; then
   dm=$(median "${dvals[@]}"); bm=$(median "${bvals[@]}")
   ov=$(python3 -c "print(f'{100*(1 - $dm/$bm):.1f}')")
   printf '%-8s %-9s %-7s %12s %12s %8s%% %12s %12s\n' "ttfb" "T" "1" "-" "-" "$ov" "$dm" "$bm"
-  python3 -c "import sys; sys.exit(0 if 100*(1 - $dm/$bm) <= 30 else 1)" || { echo "FAIL: TTFB overhead $ov% > 30%"; FAIL=1; }
+  python3 -c "import sys; sys.exit(0 if 100*(1 - $dm/$bm) <= 30 else 1)" \
+    || echo "note: TTFB overhead $ov% > 30% — reported, not gated"
 fi
 
 echo
 if [ "$FAIL" -ne 0 ]; then
-  echo "== BENCH FAIL"
+  echo "== BENCH FAIL (incomplete transfer)"
   exit 1
 fi
-echo "== BENCH PASS (all overhead cells <= 30%)"
+echo "== BENCH PASS (all transfers complete)"

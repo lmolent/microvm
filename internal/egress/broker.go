@@ -99,14 +99,13 @@ type Broker struct {
 	done         chan struct{} // closed when RunBroker returns; stops health loops
 	conn         net.Conn
 
-	mu        sync.Mutex
-	conns     map[connKey]*guestConn
-	guestMAC  [6]byte
-	guestSeen bool
-	idSeq     uint16
-	tcpSem    chan struct{}
-	udpSem    chan struct{}
-	writeMu   sync.Mutex
+	mu          sync.Mutex
+	conns       map[connKey]*guestConn
+	guestMACVal atomic.Value // [6]byte, set on first guest frame
+	idSeq       atomic.Uint32
+	tcpSem      chan struct{}
+	udpSem      chan struct{}
+	writeMu     sync.Mutex
 }
 
 // BrokerOpts carries P2 material handed from Engine.Start.
@@ -148,17 +147,15 @@ func RunBroker(conn net.Conn, p Policy, dir string, opts BrokerOpts) error {
 func (b *Broker) writeFrame(frame []byte) {
 	b.writeMu.Lock()
 	defer b.writeMu.Unlock()
-	var prefix [4]byte
-	binary.BigEndian.PutUint32(prefix[:], uint32(len(frame)))
-	_, _ = b.conn.Write(prefix[:])
-	_, _ = b.conn.Write(frame)
+	// One write for prefix+frame (the stream netdev is length-prefixed).
+	buf := make([]byte, 4, 4+len(frame))
+	binary.BigEndian.PutUint32(buf, uint32(len(frame)))
+	buf = append(buf, frame...)
+	_, _ = b.conn.Write(buf)
 }
 
 func (b *Broker) nextID() uint16 {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.idSeq++
-	return b.idSeq
+	return uint16(b.idSeq.Add(1))
 }
 
 func (b *Broker) sendIP(src, dst net.IP, proto byte, payload []byte) {
@@ -167,19 +164,14 @@ func (b *Broker) sendIP(src, dst net.IP, proto byte, payload []byte) {
 }
 
 func (b *Broker) guestMACOrBroadcast() [6]byte {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.guestSeen {
-		return b.guestMAC
+	if v, ok := b.guestMACVal.Load().([6]byte); ok {
+		return v
 	}
 	return [6]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
 }
 
 func (b *Broker) learnMAC(mac [6]byte) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.guestMAC = mac
-	b.guestSeen = true
+	b.guestMACVal.Store(mac)
 }
 
 func (b *Broker) sendTCP(src, dst net.IP, sport, dport uint16, seq, ack uint32, flags byte, payload []byte) {
@@ -190,16 +182,21 @@ func (b *Broker) frameLoop() error {
 	// QEMU's -netdev stream prefixes every packet with a 4-byte
 	// big-endian length; packet boundaries are therefore explicit.
 	br := bufio.NewReader(b.conn)
+	var frame []byte
 	for {
 		var lenBuf [4]byte
 		if _, err := io.ReadFull(br, lenBuf[:]); err != nil {
 			return err
 		}
-		n := binary.BigEndian.Uint32(lenBuf[:])
+		n := int(binary.BigEndian.Uint32(lenBuf[:]))
 		if n == 0 || n > 65536 {
 			return fmt.Errorf("bad stream packet length %d", n)
 		}
-		frame := make([]byte, n)
+		if cap(frame) < n {
+			frame = make([]byte, n)
+		} else {
+			frame = frame[:n]
+		}
 		if _, err := io.ReadFull(br, frame); err != nil {
 			return err
 		}
@@ -744,6 +741,10 @@ func (b *Broker) queueOut(c *guestConn, data []byte) {
 
 // flushOutLocked sends buffered bytes within the guest window.
 // Caller must hold c.outMu.
+// flushOutLocked sends buffered bytes within the guest window.
+// Segments are batched into a single conn.Write (each frame still
+// gets its own 4-byte length prefix, as the stream netdev
+// requires). Caller must hold c.outMu.
 func (b *Broker) flushOutLocked(c *guestConn) {
 	// Ingress connections originate from the broker's gateway address
 	// on the broker's ephemeral port; egress connections from the
@@ -754,6 +755,7 @@ func (b *Broker) flushOutLocked(c *guestConn) {
 		src = gatewayIP
 		sport, dport = c.key.guestPort, c.key.destPort
 	}
+	var batch []byte
 	for uint32(len(c.outBuf)) > c.outSent && c.guestWin > c.outSent {
 		n := uint32(len(c.outBuf)) - c.outSent
 		if avail := c.guestWin - c.outSent; n > avail {
@@ -765,10 +767,18 @@ func (b *Broker) flushOutLocked(c *guestConn) {
 		if n > 1460 {
 			n = 1460
 		}
-		b.sendTCP(src, guestIP, sport, dport,
-			c.outBase+c.outSent, c.guestNext.Load(), tcpFlagPSH|tcpFlagACK,
+		frameStart := len(batch)
+		batch = append(batch, 0, 0, 0, 0) // length prefix placeholder
+		batch = appendTCPFrame(batch, b.guestMACOrBroadcast(), brokerMAC, src, guestIP, sport, dport,
+			c.outBase+c.outSent, c.guestNext.Load(), tcpFlagPSH|tcpFlagACK, 65535, b.nextID(),
 			c.outBuf[c.outSent:c.outSent+n])
+		binary.BigEndian.PutUint32(batch[frameStart:frameStart+4], uint32(len(batch)-frameStart-4))
 		c.outSent += n
+	}
+	if len(batch) > 0 {
+		b.writeMu.Lock()
+		_, _ = b.conn.Write(batch)
+		b.writeMu.Unlock()
 	}
 	if c.finPending && len(c.outBuf) == 0 {
 		c.finPending = false

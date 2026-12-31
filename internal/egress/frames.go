@@ -28,27 +28,40 @@ const (
 	tcpFlagURG = 0x20
 )
 
-func checksum(data []byte) uint16 {
-	if len(data)%2 == 1 {
-		data = append(data, 0)
-	}
-	var sum uint32
-	for i := 0; i < len(data); i += 2 {
+// sumWords folds the big-endian 16-bit words of data into sum,
+// handling a trailing odd byte as a high byte.
+func sumWords(sum uint32, data []byte) uint32 {
+	for i := 0; i+1 < len(data); i += 2 {
 		sum += uint32(binary.BigEndian.Uint16(data[i:]))
 		if sum > 0xffff {
 			sum -= 0xffff
 		}
 	}
-	return ^uint16(sum)
+	if len(data)%2 == 1 {
+		sum += uint32(data[len(data)-1]) << 8
+		if sum > 0xffff {
+			sum -= 0xffff
+		}
+	}
+	return sum
+}
+
+func checksum(data []byte) uint16 {
+	return ^uint16(sumWords(0, data))
 }
 
 func tcpUDPChecksum(src, dst net.IP, proto byte, payload []byte) uint16 {
-	hdr := make([]byte, 12)
-	copy(hdr[0:4], src.To4())
-	copy(hdr[4:8], dst.To4())
-	hdr[9] = proto
-	binary.BigEndian.PutUint16(hdr[10:12], uint16(len(payload)))
-	return checksum(append(hdr, payload...))
+	// Pseudo-header folded in place; no allocation, no copy of the
+	// payload (this runs once per outgoing packet).
+	var sum uint32
+	sum = sumWords(sum, src.To4())
+	sum = sumWords(sum, dst.To4())
+	var tail [4]byte
+	tail[1] = proto
+	binary.BigEndian.PutUint16(tail[2:4], uint16(len(payload)))
+	sum = sumWords(sum, tail[:])
+	sum = sumWords(sum, payload)
+	return ^uint16(sum)
 }
 
 type ethernetFrame struct {
@@ -196,6 +209,41 @@ func parseTCP(src, dst net.IP, b []byte) (tcpSegment, error) {
 	}
 	s.Data = b[hlen:]
 	return s, nil
+}
+
+// appendTCPFrame appends one Ethernet+IPv4+TCP frame for payload
+// to dst and returns the extended slice. One allocation for the
+// whole frame (headers are written in place, checksums computed
+// over the already-assembled bytes).
+func appendTCPFrame(dst []byte, srcMAC, dstMAC [6]byte, src, dstIP net.IP, sport, dport uint16, seq, ack uint32, flags byte, window uint16, id uint16, payload []byte) []byte {
+	// Ethernet header.
+	dst = append(dst, dstMAC[:]...)
+	dst = append(dst, srcMAC[:]...)
+	dst = binary.BigEndian.AppendUint16(dst, etherTypeIPv4)
+	// IPv4 header.
+	ipStart := len(dst)
+	dst = append(dst, 0x45, 0, 0, 0)
+	binary.BigEndian.PutUint16(dst[ipStart+2:ipStart+4], uint16(20+20+len(payload)))
+	dst = binary.BigEndian.AppendUint16(dst, id)
+	dst = append(dst, 0, 0) // flags + fragment offset
+	dst = append(dst, 64, protoTCP)
+	dst = append(dst, 0, 0) // checksum placeholder
+	dst = append(dst, src.To4()...)
+	dst = append(dst, dstIP.To4()...)
+	binary.BigEndian.PutUint16(dst[ipStart+10:ipStart+12], checksum(dst[ipStart:ipStart+20]))
+	// TCP header.
+	tcpStart := len(dst)
+	dst = binary.BigEndian.AppendUint16(dst, sport)
+	dst = binary.BigEndian.AppendUint16(dst, dport)
+	dst = binary.BigEndian.AppendUint32(dst, seq)
+	dst = binary.BigEndian.AppendUint32(dst, ack)
+	dst = append(dst, 0x50, flags)
+	dst = binary.BigEndian.AppendUint16(dst, window)
+	dst = append(dst, 0, 0) // checksum placeholder
+	dst = append(dst, 0, 0) // urgent pointer
+	dst = append(dst, payload...)
+	binary.BigEndian.PutUint16(dst[tcpStart+16:tcpStart+18], tcpUDPChecksum(src, dstIP, protoTCP, dst[tcpStart:]))
+	return dst
 }
 
 func buildTCP(src, dst net.IP, sport, dport uint16, seq, ack uint32, flags byte, window uint16, payload []byte) []byte {
