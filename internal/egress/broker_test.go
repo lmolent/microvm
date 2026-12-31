@@ -222,6 +222,64 @@ func buildDNSQuery(t *testing.T, name string, qtype uint16) []byte {
 	return data
 }
 
+func TestBrokerWindowScalingNegotiated(t *testing.T) {
+	_, guest := newTestBroker(t, []string{"127.0.0.0/8:18080"}, nil)
+	// Guest SYN offering window scale 14 (must clamp to 7).
+	syn := buildTCPWithOpts(testGuestIP, testEchoIP, 40000, testEchoPort, 1000, 0, tcpFlagSYN, 1024, nil, 14, true)
+	writeFrame(t, guest, buildEthernet(brokerMAC, testGuestMAC, etherTypeIPv4,
+		buildIPv4(testGuestIP, testEchoIP, protoTCP, 10, syn)))
+	synAck := readFrame(t, guest)
+	p, _ := parseIPv4(synAck.Payload)
+	seg, _ := parseTCP(p.Src, p.Dst, p.Data)
+	if !seg.HasWinShift || seg.WinShift != 7 {
+		t.Fatalf("SYN-ACK window scale = %v shift %d, want true/7 (clamped)", seg.HasWinShift, seg.WinShift)
+	}
+	// Scaled window: a guest ACK with raw window 1024 under shift
+	// 7 must open 1024<<7 of flight, not 1024 bytes.
+	br, guest2 := newTestBroker(t, nil, nil)
+	go func() { // drain the guest end so flushOut writes do not block
+		buf := make([]byte, 65536)
+		for {
+			if _, err := guest2.Read(buf); err != nil {
+				return
+			}
+		}
+	}()
+	c := &guestConn{
+		key: connKey{guestPort: 40001, destIP: testEchoIP.String(), destPort: testEchoPort},
+		destIP: testEchoIP, isn: 2000, winShift: 7,
+	}
+	c.serverSeq.Store(2001)
+	br.conns[c.key] = c
+	br.onGuestAck(c, tcpSegment{Flags: tcpFlagACK, Ack: 2001, Window: 1024})
+	if c.guestWin != 1024<<7 {
+		t.Fatalf("guestWin = %d, want %d", c.guestWin, 1024<<7)
+	}
+	_ = guest2
+	// Queue 200 KiB: with scaling, flushOut sends >64 KiB at once.
+	data := make([]byte, 200*1024)
+	br.queueOut(c, data)
+	c.outMu.Lock()
+	sent := c.outSent
+	c.outMu.Unlock()
+	if sent <= 64*1024 {
+		t.Fatalf("outSent = %d, want >64 KiB with window scaling", sent)
+	}
+}
+
+func TestBrokerNoWindowScalingFallback(t *testing.T) {
+	_, guest := newTestBroker(t, []string{"127.0.0.0/8:18080"}, nil)
+	writeFrame(t, guest, buildEthernet(brokerMAC, testGuestMAC, etherTypeIPv4,
+		buildIPv4(testGuestIP, testEchoIP, protoTCP, 10,
+			buildTCP(testGuestIP, testEchoIP, 40000, testEchoPort, 1000, 0, tcpFlagSYN, 64240, nil))))
+	synAck := readFrame(t, guest)
+	p, _ := parseIPv4(synAck.Payload)
+	seg, _ := parseTCP(p.Src, p.Dst, p.Data)
+	if seg.HasWinShift {
+		t.Fatal("SYN-ACK offered window scaling to a guest that did not")
+	}
+}
+
 func TestBrokerTCPToCIDRServer(t *testing.T) {
 	// Echo server on a public-looking address (checkIP stubbed in the
 	// test broker). Policy allows the CIDR only.

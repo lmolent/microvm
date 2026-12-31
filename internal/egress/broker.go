@@ -77,7 +77,8 @@ type guestConn struct {
 	outBase    uint32 // seq of outBuf[0]
 	outInit    bool   // outBase set (first queueOut)
 	outSent    uint32 // bytes of outBuf already transmitted
-	guestWin   uint32 // last window advertised by the guest
+	guestWin   uint32 // last window advertised by the guest (scaled)
+	winShift   uint8  // negotiated window_scale shift (0 = unscaled)
 	finPending bool   // upstream closed; FIN once outBuf drains
 }
 
@@ -176,6 +177,11 @@ func (b *Broker) learnMAC(mac [6]byte) {
 
 func (b *Broker) sendTCP(src, dst net.IP, sport, dport uint16, seq, ack uint32, flags byte, payload []byte) {
 	b.sendIP(src, dst, protoTCP, buildTCP(src, dst, sport, dport, seq, ack, flags, 65535, payload))
+}
+
+// sendTCPWithOpts is sendTCP with a window_scale option (SYN/SYN-ACK).
+func (b *Broker) sendTCPWithOpts(src, dst net.IP, sport, dport uint16, seq, ack uint32, flags byte, payload []byte, winShift uint8, hasWinShift bool) {
+	b.sendIP(src, dst, protoTCP, buildTCPWithOpts(src, dst, sport, dport, seq, ack, flags, 65535, payload, winShift, hasWinShift))
 }
 
 func (b *Broker) frameLoop() error {
@@ -420,6 +426,12 @@ func (b *Broker) handleTCP(p ipv4Packet) {
 		ic, ok := b.conns[ingKey]
 		b.mu.Unlock()
 		if ok && ic.ingress && !ic.established.Load() {
+			if seg.HasWinShift && seg.WinShift > 0 {
+				ic.winShift = seg.WinShift
+				if ic.winShift > 7 {
+					ic.winShift = 7
+				}
+			}
 			ic.guestNext.Store(seg.Seq + 1)
 			ic.established.Store(true)
 			ic.serverSeq.Add(1) // SYN consumed one sequence number
@@ -487,12 +499,18 @@ func (b *Broker) onSYN(key connKey, p ipv4Packet, seg tcpSegment) {
 		key: key, host: host, destIP: p.Dst, hostService: isHostService,
 		isn: uint32(time.Now().UnixNano()&0xffffffff) | 1,
 	}
+	if seg.HasWinShift && seg.WinShift > 0 {
+		c.winShift = seg.WinShift
+		if c.winShift > 7 {
+			c.winShift = 7
+		}
+	}
 	c.guestNext.Store(seg.Seq + 1)
 	c.serverSeq.Store(c.isn)
 	b.mu.Lock()
 	b.conns[key] = c
 	b.mu.Unlock()
-	b.sendTCP(p.Dst, p.Src, seg.DstPort, seg.SrcPort, c.isn, seg.Seq+1, tcpFlagSYN|tcpFlagACK, nil)
+	b.sendTCPWithOpts(p.Dst, p.Src, seg.DstPort, seg.SrcPort, c.isn, seg.Seq+1, tcpFlagSYN|tcpFlagACK, nil, c.winShift, c.winShift > 0)
 	c.serverSeq.Add(1) // SYN consumed one sequence number
 }
 
@@ -795,7 +813,7 @@ func (b *Broker) flushOutLocked(c *guestConn) {
 func (b *Broker) onGuestAck(c *guestConn, seg tcpSegment) {
 	c.outMu.Lock()
 	defer c.outMu.Unlock()
-	c.guestWin = uint32(seg.Window)
+	c.guestWin = uint32(seg.Window) << c.winShift
 	if !c.outInit {
 		return
 	}
@@ -1079,7 +1097,7 @@ func (b *Broker) startIngress(hostConn net.Conn, f Forward) {
 	b.mu.Lock()
 	b.conns[key] = c
 	b.mu.Unlock()
-	b.sendTCP(gatewayIP, guestIP, srcPort, c.key.destPort, c.isn, 0, tcpFlagSYN, nil)
+	b.sendTCPWithOpts(gatewayIP, guestIP, srcPort, c.key.destPort, c.isn, 0, tcpFlagSYN, nil, 7, true)
 	// host -> guest relay: the client may send its banner/KEXINIT
 	// before the SYN-ACK lands, so wait for establishment first
 	// (data read in the meantime is buffered by the kernel).

@@ -180,6 +180,12 @@ type tcpSegment struct {
 	Flags            byte
 	Window           uint16
 	Data             []byte
+	// WinShift/HasWinShift: window_scale option (kind 8) from the
+	// header options, when present. MSS: maximum segment size
+	// option (kind 2), 0 when absent.
+	WinShift    uint8
+	HasWinShift bool
+	MSS         int
 }
 
 func parseTCP(src, dst net.IP, b []byte) (tcpSegment, error) {
@@ -208,6 +214,36 @@ func parseTCP(src, dst net.IP, b []byte) (tcpSegment, error) {
 		}
 	}
 	s.Data = b[hlen:]
+	// Parse TCP options (kinds 2=MSS, 8=window_scale; 0=end, 1=nop).
+	for i := 20; i+1 < hlen; {
+		kind := b[i]
+		if kind == 0 {
+			break
+		}
+		if kind == 1 {
+			i++
+			continue
+		}
+		if i+2 > hlen {
+			break
+		}
+		l := int(b[i+1])
+		if l < 2 || i+l > hlen {
+			break
+		}
+		switch kind {
+		case 2: // maximum segment size
+			if l >= 4 {
+				s.MSS = int(binary.BigEndian.Uint16(b[i+2:]))
+			}
+		case 8: // window scale
+			if l >= 3 {
+				s.WinShift = b[i+2]
+				s.HasWinShift = true
+			}
+		}
+		i += l
+	}
 	return s, nil
 }
 
@@ -244,6 +280,27 @@ func appendTCPFrame(dst []byte, srcMAC, dstMAC [6]byte, src, dstIP net.IP, sport
 	dst = append(dst, payload...)
 	binary.BigEndian.PutUint16(dst[tcpStart+16:tcpStart+18], tcpUDPChecksum(src, dstIP, protoTCP, dst[tcpStart:]))
 	return dst
+}
+
+// buildTCPWithOpts builds a TCP segment, appending a window_scale
+// option when hasWinShift. The data-offset nibble covers the
+// options so the segment parses back with HasWinShift set.
+func buildTCPWithOpts(src, dst net.IP, sport, dport uint16, seq, ack uint32, flags byte, window uint16, payload []byte, winShift uint8, hasWinShift bool) []byte {
+	out := make([]byte, 20, 20+len(payload)+4)
+	binary.BigEndian.PutUint16(out[0:2], sport)
+	binary.BigEndian.PutUint16(out[2:4], dport)
+	binary.BigEndian.PutUint32(out[4:8], seq)
+	binary.BigEndian.PutUint32(out[8:12], ack)
+	out[12] = 0x50
+	out[13] = flags
+	binary.BigEndian.PutUint16(out[14:16], window)
+	if hasWinShift {
+		out = append(out, 8, 3, winShift, 1) // window_scale + nop pad
+		out[12] = 0x60                        // data offset 6 (24-byte header)
+	}
+	out = append(out, payload...)
+	binary.BigEndian.PutUint16(out[16:18], tcpUDPChecksum(src, dst, protoTCP, out))
+	return out
 }
 
 func buildTCP(src, dst net.IP, sport, dport uint16, seq, ack uint32, flags byte, window uint16, payload []byte) []byte {
