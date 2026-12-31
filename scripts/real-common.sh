@@ -15,7 +15,7 @@
 BIN="${1:-$(pwd)/microvm}"
 case "$BIN" in /*) ;; *) BIN="$(pwd)/$BIN" ;; esac
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT="$SCRIPT_DIR/.."
+ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 PASS=0; FAIL=0; FAILED=()
 RUN_VMS=()
 

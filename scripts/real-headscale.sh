@@ -13,6 +13,19 @@ source "$SCRIPT_DIR/real-common.sh" "${1:-$(pwd)/microvm}"
 command -v headscale >/dev/null || { echo "FAIL: headscale not on PATH"; exit 1; }
 command -v tailscale >/dev/null || { echo "FAIL: tailscale not on PATH"; exit 1; }
 
+# Config-file VMs are only defined from their own config dir, so
+# exec must run there (state alone is not enough for `exec`).
+declare -A VM_CONFIG=()
+vm_exec() {
+  local vm="$1"; shift
+  local d="${VM_CONFIG[$vm]:-}"
+  if [ -n "$d" ]; then
+    (cd "$d" && "$BIN" exec "$vm" -- "$@")
+  else
+    "$BIN" exec "$vm" -- "$@"
+  fi
+}
+
 preflight_common debian
 export TS_CONTROL_URL="http://$(hostname -I | awk '{print $1}'):18080"
 HS_DIR="$WORK/headscale"
@@ -115,16 +128,22 @@ stop_targets() {
 # hs_start_client <name> <extra-yaml>: config-file egress client
 # (no tailscaled in the guest; the broker dials via tsnet).
 hs_start_client() {
-  local name="$1" d="$WORK/client-$1"
+  local name="$1" d="$WORK/client-$1" prev_dir="$PWD"
   mkdir -p "$d"; cd "$d" || return 1
   {
     printf 'version: 1\ndefaults:\n  base: debian\nvms:\n  %s:\n    use: []\n    shared: %s\n' "$name" "$d"
     printf '%s\n' "$2"
   } > microvm.yaml
   register_vm "$name"
+  VM_CONFIG[$name]="$d"
   hs_key "$name" || return 1
-  "$BIN" run -d --name "$name" . >/dev/null 2>&1 || return 1
+  if ! "$BIN" run -d --name "$name" . >"$WORK/client-$name.run.log" 2>&1; then
+    echo "hs_start_client $name: run failed:" >&2
+    cat "$WORK/client-$name.run.log" >&2
+    return 1
+  fi
   wait_ready "$name" || return 1
+  cd "$prev_dir" || return 1
   return 0
 }
 
@@ -150,7 +169,7 @@ print(sum(1 for n in nodes if n.get('name') == 'microvm-$1'))"
 # hs_start_gateway <name> <slirp-subnet>: config-file gateway VM
 # (vpn.openconnect dummy + vpn.tailscale), started detached.
 hs_start_gateway() {
-  local name="$1" subnet="$2" host="$3" d="$WORK/gw-$1"
+  local name="$1" subnet="$2" host="$3" d="$WORK/gw-$1" prev_dir="$PWD"
   mkdir -p "$d"; cd "$d" || return 1
   # vpn.openconnect is host-facing: it is stripped from project
   # configs, so the gateway config must be loaded as the sole
@@ -183,6 +202,7 @@ vms:
         accept_routes: false
 EOF
   register_vm "$name"
+  VM_CONFIG[$name]="$d"
   hs_key "$name" || return 1
   MICROVM_CONFIG="$d/microvm.yaml" "$BIN" run -d --name "$name" . >/dev/null 2>&1 || return 1
   wait_ready "$name" || return 1
@@ -191,10 +211,13 @@ EOF
   # first dials fall back to a hostname that is not resolvable yet.
   local i
   for i in $(seq 1 30); do
-    vm_ssh "$name" 'tailscale status --json 2>/dev/null | grep -q "\"BackendState\": \"Running\""' 2>/dev/null && return 0
+    vm_ssh "$name" 'tailscale status --json 2>/dev/null | grep -q "\"BackendState\": \"Running\""' 2>/dev/null && break
     sleep 2
   done
-  return 1
+  # Restore the caller's cwd: later vm_exec calls resolve VM
+  # definitions from the config dir they were started from.
+  cd "$prev_dir" || return 1
+  vm_ssh "$name" 'tailscale status --json 2>/dev/null | grep -q "\"BackendState\": \"Running\""' 2>/dev/null
 }
 
 # --- H1: gateway boots, gateway-proxy listens -------------------------------
@@ -223,7 +246,7 @@ s_H1() {
 
 # --- H2: tailscale join + QGA VPN status ------------------------------------
 s_H2() {
-  local d="$WORK/ts-client"
+  local d="$WORK/ts-client" prev_dir="$PWD"
   mkdir -p "$d"; cd "$d" || return 1
   cat > microvm.yaml <<EOF
 version: 1
@@ -242,6 +265,7 @@ EOF
   hs_key ts-client || return 1
   "$BIN" run -d --name ts-client . >/dev/null 2>&1 || return 1
   wait_ready ts-client || return 1
+  cd "$prev_dir" || return 1
   local i ip
   for i in $(seq 1 30); do
     ip=$(vm_ssh ts-client 'tailscale ip -4 2>/dev/null' 2>/dev/null || true)
@@ -285,7 +309,7 @@ s_H4() {
   vm_exec via-client -- curl -fsS --max-time 30 http://172.20.1.2:18081/marker.txt >/dev/null 2>&1 \
     && { echo "H4: curl succeeded with gateway down" >&2; return 1; }
   for i in $(seq 1 20); do
-    "$BIN" ls 2>/dev/null | grep "^via-client" | grep -q "gw-a:down" && return 0
+    (cd "${VM_CONFIG[via-client]}" && "$BIN" ls 2>/dev/null) | grep "^via-client" | grep -q "gw-a:down" && return 0
     sleep 2
   done
   return 1
@@ -371,12 +395,12 @@ s_H8() {
       "$BIN" egress log h8-client -n 12 >&2 2>/dev/null || true
       return 1; }
   for i in $(seq 1 15); do
-    "$BIN" ls 2>/dev/null | grep "^h8-client" | grep -q "gw-a:ok" && break
+    (cd "${VM_CONFIG[h8-client]}" && "$BIN" ls 2>/dev/null) | grep "^h8-client" | grep -q "gw-a:ok" && break
     sleep 2
   done
-  if ! "$BIN" ls 2>/dev/null | grep "^h8-client" | grep -q "gw-a:ok"; then
+  if ! (cd "${VM_CONFIG[h8-client]}" && "$BIN" ls 2>/dev/null) | grep "^h8-client" | grep -q "gw-a:ok"; then
     echo "H8: ls does not show gw-a:ok" >&2
-    "$BIN" ls 2>&1 | grep "^h8-client" >&2 || true
+    (cd "${VM_CONFIG[h8-client]}" && "$BIN" ls 2>&1) | grep "^h8-client" >&2 || true
     return 1
   fi
   if ! python3 -c "
@@ -402,6 +426,89 @@ hs_start_gateway gw-a 172.20.1.0/24 172.20.1.2 || { echo "FAIL: gw-a restart aft
 run_scenario H5 "egress_routes, two gateways" s_H5
 run_scenario H6 "deny wins over route" s_H6
 run_scenario H7 "catch-all via" s_H7
+# --- H9: stale peers ---------------------------------------------------------
+s_H9() {
+  hs_start_gateway gw-stale 172.20.3.0/24 172.20.3.2 || return 1
+  local before after i
+  before=$(node_count gw-stale) || return 1
+  [ "$before" -ge 1 ] || { echo "H9: gateway node not registered (count=$before)" >&2; return 1; }
+  hs_start_client stale-client '    egress: deny
+    via: headscale:gw-stale' || return 1
+  for i in $(seq 1 20); do
+    vm_exec stale-client -- curl -fsS --max-time 30 http://172.20.3.2:18081/marker.txt 2>/dev/null \
+      | grep -q TARGET-A-MARKER && break
+    sleep 2
+  done
+  vm_exec stale-client -- curl -fsS --max-time 30 http://172.20.3.2:18081/marker.txt 2>/dev/null \
+    | grep -q TARGET-A-MARKER || { echo "H9: initial via dial failed" >&2; return 1; }
+  # Fresh disk (rm drops the overlay, hence tailscaled.state) forces a
+  # new node with the same hostname; the old offline peer stays behind.
+  "$BIN" stop gw-stale >/dev/null 2>&1 || return 1
+  "$BIN" rm gw-stale >/dev/null 2>&1 || return 1
+  hs_start_gateway gw-stale 172.20.3.0/24 172.20.3.2 || return 1
+  for i in $(seq 1 30); do
+    after=$(node_count gw-stale) || return 1
+    [ "$after" -eq $((before + 1)) ] && break
+    sleep 2
+  done
+  [ "${after:-0}" -eq $((before + 1)) ] \
+    || { echo "H9: node count $before -> ${after:-?}, want exactly +1" >&2; return 1; }
+  for i in $(seq 1 30); do
+    vm_exec stale-client -- curl -fsS --max-time 30 http://172.20.3.2:18081/marker.txt 2>/dev/null \
+      | grep -q TARGET-A-MARKER && return 0
+    sleep 2
+  done
+  return 1
+}
+
+# --- H10: rx/tx activity ------------------------------------------------------
+s_H10() {
+  local d="$WORK/act-client" prev_dir="$PWD"
+  mkdir -p "$d"; cd "$d" || return 1
+  cat > microvm.yaml <<EOF
+version: 1
+defaults:
+  base: debian
+vms:
+  act-client:
+    use: []
+    shared: $d
+    vpn:
+      tailscale:
+        login_server: $HS_URL
+        accept_routes: false
+EOF
+  register_vm act-client
+  hs_key act-client || return 1
+  "$BIN" run -d --name act-client . >/dev/null 2>&1 || return 1
+  wait_ready act-client || return 1
+  cd "$prev_dir" || return 1
+  local i ip gwip attempt
+  for i in $(seq 1 30); do
+    ip=$(vm_ssh act-client 'tailscale ip -4 2>/dev/null' 2>/dev/null || true)
+    case "$ip" in 100.64.*) break;; esac
+    sleep 2
+  done
+  case "$ip" in 100.64.*) ;; *) return 1;; esac
+  gwip=$(vm_ssh gw-a 'tailscale ip -4 2>/dev/null' 2>/dev/null | head -1)
+  case "$gwip" in 100.64.*) ;; *) echo "H10: no gw-a IP ($gwip)" >&2; return 1;; esac
+  "$BIN" status act-client -o json >/dev/null || return 1 # baseline
+  for attempt in 1 2; do
+    vm_ssh act-client "ping -c 20 -i 0.2 $gwip" >/dev/null 2>&1 || true
+    sleep 6
+    if "$BIN" status act-client -o json | python3 -c "
+import json, sys
+r = json.load(sys.stdin)
+v = [x for x in r['vpn'] if x['kind'] == 'tailscale']
+sys.exit(0 if v and v[0].get('activity') == 'active' else 1)"; then
+      return 0
+    fi
+  done
+  return 1
+}
+
 run_scenario H8 "ls GW column + health file" s_H8
+run_scenario H9 "stale peers" s_H9
+run_scenario H10 "rx/tx activity" s_H10
 
 finish
