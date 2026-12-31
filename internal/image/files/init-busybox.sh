@@ -151,7 +151,9 @@ case "$SHARE_MODE" in
         echo "[init] $WS_DEST already cloned; keeping existing clone"
       elif [ -d /mnt/host/.git ] && command -v git >/dev/null 2>&1; then
         chown "$GUEST" "$WS_DEST" 2>/dev/null
-        if su "$GUEST" -s /bin/sh -c 'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin exec git clone /mnt/host "$1"' -- "$WS_DEST" 2>/dev/null; then
+        # `sh` is the $0 placeholder: busybox su shifts `--` into $0,
+        # leaving $1 empty; with an explicit $0, $1 is the destination.
+        if su "$GUEST" -s /bin/sh -c 'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin exec git clone /mnt/host "$1"' sh "$WS_DEST" 2>/dev/null; then
           echo "[init] $WS_DEST = private clone of host repo (shared_mode=clone)"
         else
           busybox mount --bind /mnt/host "$WS_DEST" 2>/dev/null
@@ -391,11 +393,35 @@ else
 fi
 
 # --- QEMU guest agent (host `microvm status`: guest IP/hostname/load via
-# QGA over virtio-serial). -r retries until the port appears, so the start
-# never blocks boot; MICROVM_READY must NOT wait on it. ---
+# QGA over virtio-serial). Started in a background subshell so boot and
+# MICROVM_READY never wait on it. devtmpfs does not always create the
+# /dev/virtio-ports node (the port registers after the /dev mount), and
+# qemu-ga exits when the node is missing, so wait for the sysfs entry
+# and create the node ourselves before starting the agent. ---
 if command -v qemu-ga >/dev/null 2>&1; then
-  qemu-ga -r -m virtio-serial -p /dev/virtio-ports/org.qemu.guest_agent.0 >/dev/console 2>&1 &
-  echo "[init] qemu-ga started"
+  (
+    _i=0
+    _d=""
+    while [ "$_i" -lt 20 ]; do
+      for _cand in /sys/class/virtio-ports/*; do
+        [ -d "$_cand" ] && _d="$_cand" && break
+      done
+      [ -n "$_d" ] && break
+      busybox sleep 0.5
+      _i=$((_i + 1))
+    done
+    if [ -n "$_d" ] && [ ! -e /dev/virtio-ports/org.qemu.guest_agent.0 ]; then
+      _dev=$(busybox cat "$_d/dev" 2>/dev/null)
+      case "$_dev" in
+        *:*)
+          mkdir -p /dev/virtio-ports
+          mknod /dev/virtio-ports/org.qemu.guest_agent.0 c "${_dev%%:*}" "${_dev##*:}" 2>/dev/null || true
+          ;;
+      esac
+    fi
+    qemu-ga -r -m virtio-serial -p /dev/virtio-ports/org.qemu.guest_agent.0 >/dev/console 2>&1 &
+  ) &
+  echo "[init] qemu-ga start scheduled"
 fi
 
 # --- VPN autostart (synchronous: MICROVM_READY waits for the tailscale

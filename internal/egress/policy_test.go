@@ -106,6 +106,33 @@ func TestPolicyDNSAllowedAnyPort(t *testing.T) {
 	}
 }
 
+func TestPolicyDNSAllowedDenyWins(t *testing.T) {
+	// Deny must win at DNS too, mirroring TestPolicyAllowedViaRoute:
+	// a host in both allow and deny, or in deny and a route, must not
+	// resolve (the TCP gate alone is not enough — DNS hands out a
+	// Fake-IP for the denied host).
+	p := mustPolicy(t, []string{"*.example.com", "api.example.com"}, []string{"evil.example.com"})
+	if p.DNSAllowed("evil.example.com") {
+		t.Fatal("DNSAllowed allowed host denied over wildcard allow")
+	}
+	if !p.DNSAllowed("api.example.com") {
+		t.Fatal("DNSAllowed rejected non-denied allowed host")
+	}
+	rt, err := ParseRoutes([]struct {
+		Match string
+		Via   string
+	}{
+		{Match: "evil.example.com", Via: "headscale:gw-att"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Routes = rt.Routes
+	if p.DNSAllowed("evil.example.com") {
+		t.Fatal("DNSAllowed allowed host denied over route")
+	}
+}
+
 func TestPolicyCIDRAndPorts(t *testing.T) {
 	p := mustPolicy(t, []string{"10.1.0.0/24:5432", "github.com:22"}, nil)
 	if !p.Allowed("10.1.0.9", 5432) || p.Allowed("10.2.0.9", 5432) || p.Allowed("10.1.0.9", 443) {

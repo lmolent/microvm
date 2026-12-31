@@ -64,8 +64,8 @@ func TestInitBusyboxClonePassesDestAsArgument(t *testing.T) {
 	if strings.Contains(script, `su "$GUEST" -c "PATH=`) {
 		t.Fatal("git clone command interpolates $WS_DEST into su -c (shell injection)")
 	}
-	if !strings.Contains(script, `-- "$WS_DEST"`) || !strings.Contains(script, `git clone /mnt/host "$1"`) {
-		t.Fatal("git clone must pass the destination as -- \"$WS_DEST\" and use \"$1\"")
+	if !strings.Contains(script, `sh "$WS_DEST"`) || !strings.Contains(script, `git clone /mnt/host "$1"`) {
+		t.Fatal("git clone must pass the destination as $1 (explicit sh $0 placeholder) and use \"$1\"")
 	}
 }
 
@@ -96,6 +96,13 @@ func TestInitBusyboxStartsQemuGa(t *testing.T) {
 	} {
 		if !strings.Contains(script, want) {
 			t.Fatalf("init-busybox.sh missing %q (qemu-ga start block)", want)
+		}
+	}
+	// devtmpfs does not always create the virtio-ports node, so the
+	// start must wait for the sysfs entry and mknod the node itself.
+	for _, want := range []string{`/sys/class/virtio-ports/`, `mknod /dev/virtio-ports/org.qemu.guest_agent.0`} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("init-busybox.sh missing %q (virtio-ports node creation)", want)
 		}
 	}
 	// The start must run before the MICROVM_READY echo, but must never

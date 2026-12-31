@@ -37,6 +37,12 @@ func TestRouteTableMatch(t *testing.T) {
 	}{{Match: "x.com", Via: "vpn:att"}}); err == nil {
 		t.Fatal("non-headscale via accepted")
 	}
+	if _, err := ParseRoutes([]struct {
+		Match string
+		Via   string
+	}{{Match: "x.com", Via: "headscale:"}}); err == nil {
+		t.Fatal("empty gateway name accepted")
+	}
 }
 
 func TestTsnetDialerThroughMockSOCKS5(t *testing.T) {

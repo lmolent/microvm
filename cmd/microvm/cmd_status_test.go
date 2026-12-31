@@ -85,8 +85,10 @@ func handleFakeStatusQGAConn(conn net.Conn, fake *fakeStatusQGA) {
 			line = line[1:]
 		}
 		var req struct {
-			Execute string `json:"execute"`
-			ID      int64  `json:"id"`
+			Execute   string `json:"execute"`
+			Arguments struct {
+				ID *int64 `json:"id"`
+			} `json:"arguments"`
 		}
 		if err := json.Unmarshal(line, &req); err != nil {
 			continue
@@ -101,7 +103,11 @@ func handleFakeStatusQGAConn(conn net.Conn, fake *fakeStatusQGA) {
 		} else {
 			switch req.Execute {
 			case "guest-sync-delimited":
-				resp = []byte(`{"return": ` + strconv.FormatInt(req.ID, 10) + `}`)
+				if req.Arguments.ID == nil {
+					resp = []byte(`{"error": {"class": "GenericError", "desc": "Parameter 'id' is missing"}}`)
+					break
+				}
+				resp = []byte(`{"return": ` + strconv.FormatInt(*req.Arguments.ID, 10) + `}`)
 			case "guest-info":
 				names := []string{"guest-network-get-interfaces", "guest-get-host-name", "guest-network-get-route", "guest-get-load"}
 				cmds := make([]map[string]any, 0, len(names))

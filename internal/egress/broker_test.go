@@ -62,6 +62,26 @@ func readFrame(t *testing.T, c net.Conn) ethernetFrame {
 	return f
 }
 
+// readDataFrame reads frames until one carries data (skipping the
+// ACK-only segments the broker now sends for guest data).
+func readDataFrame(t *testing.T, c net.Conn) tcpSegment {
+	t.Helper()
+	for {
+		f := readFrame(t, c)
+		p, err := parseIPv4(f.Payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		seg, err := parseTCP(p.Src, p.Dst, p.Data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(seg.Data) > 0 {
+			return seg
+		}
+	}
+}
+
 func writeFrame(t *testing.T, c net.Conn, f []byte) {
 	t.Helper()
 	// QEMU prefixes each stream packet with a 4-byte big-endian length.
@@ -202,6 +222,53 @@ func buildDNSQuery(t *testing.T, name string, qtype uint16) []byte {
 	return data
 }
 
+func TestBrokerWindowScalingNotNegotiated(t *testing.T) {
+	// The broker deliberately does not negotiate window scaling:
+	// blasting a scaled window into the guest's receive buffer
+	// stalls transfers, while the unscaled 64 KiB window is
+	// plenty at local RTTs. A guest SYN offering a scale must
+	// get a plain SYN-ACK and unscaled window handling.
+	br, guest := newTestBroker(t, []string{"127.0.0.0/8:18080"}, nil)
+	syn := buildTCPWithOpts(testGuestIP, testEchoIP, 40000, testEchoPort, 1000, 0, tcpFlagSYN, 1024, nil, 14, true)
+	writeFrame(t, guest, buildEthernet(brokerMAC, testGuestMAC, etherTypeIPv4,
+		buildIPv4(testGuestIP, testEchoIP, protoTCP, 10, syn)))
+	synAck := readFrame(t, guest)
+	p, _ := parseIPv4(synAck.Payload)
+	seg, _ := parseTCP(p.Src, p.Dst, p.Data)
+	if seg.HasWinShift {
+		t.Fatalf("SYN-ACK offered window scale (shift %d), want none", seg.WinShift)
+	}
+	// The conn created by onSYN must not scale the guest window:
+	// a raw window of 1024 stays 1024.
+	key := connKey{guestPort: 40000, destIP: testEchoIP.String(), destPort: testEchoPort}
+	br.mu.Lock()
+	c, ok := br.conns[key]
+	br.mu.Unlock()
+	if !ok {
+		t.Fatal("onSYN did not register the conn")
+	}
+	if c.winShift != 0 {
+		t.Fatalf("conn winShift = %d, want 0 (no scaling)", c.winShift)
+	}
+	br.onGuestAck(c, tcpSegment{Flags: tcpFlagACK, Ack: seg.Seq + 1, Window: 1024})
+	if c.guestWin != 1024 {
+		t.Fatalf("guestWin = %d, want 1024 (unscaled)", c.guestWin)
+	}
+}
+
+func TestBrokerNoWindowScalingFallback(t *testing.T) {
+	_, guest := newTestBroker(t, []string{"127.0.0.0/8:18080"}, nil)
+	writeFrame(t, guest, buildEthernet(brokerMAC, testGuestMAC, etherTypeIPv4,
+		buildIPv4(testGuestIP, testEchoIP, protoTCP, 10,
+			buildTCP(testGuestIP, testEchoIP, 40000, testEchoPort, 1000, 0, tcpFlagSYN, 64240, nil))))
+	synAck := readFrame(t, guest)
+	p, _ := parseIPv4(synAck.Payload)
+	seg, _ := parseTCP(p.Src, p.Dst, p.Data)
+	if seg.HasWinShift {
+		t.Fatal("SYN-ACK offered window scaling to a guest that did not")
+	}
+}
+
 func TestBrokerTCPToCIDRServer(t *testing.T) {
 	// Echo server on a public-looking address (checkIP stubbed in the
 	// test broker). Policy allows the CIDR only.
@@ -256,11 +323,182 @@ func TestBrokerTCPToCIDRServer(t *testing.T) {
 		buildIPv4(testGuestIP, testEchoIP, protoTCP, 11,
 			buildTCP(testGuestIP, testEchoIP, 40000, testEchoPort, 1001, serverSeq+1, tcpFlagPSH|tcpFlagACK, 65535, []byte("hello")))))
 	// Echoed data comes back as a TCP segment.
-	f := readFrame(t, guest)
-	p, _ = parseIPv4(f.Payload)
-	seg, _ = parseTCP(p.Src, p.Dst, p.Data)
+	seg = readDataFrame(t, guest)
 	if string(seg.Data) != "hello" {
 		t.Fatalf("echoed data = %q, want %q", seg.Data, "hello")
+	}
+}
+
+func TestFlushOutMACOrder(t *testing.T) {
+	br := &Broker{
+		policy:  &Policy{VM: "testvm"},
+		fakeIP:  NewFakeIPAllocator(),
+		checkIP: func(net.IP) error { return nil },
+		conns:   map[connKey]*guestConn{},
+	}
+	guest, brokerEnd := net.Pipe()
+	br.conn = brokerEnd
+	guestMAC := [6]byte{0x52, 0x54, 0x00, 0xaa, 0xbb, 0xcc}
+	br.learnMAC(guestMAC)
+	c := &guestConn{
+		key:    connKey{guestPort: 40000, destIP: testEchoIP.String(), destPort: testEchoPort},
+		destIP: testEchoIP, isn: 1000,
+	}
+	c.serverSeq.Store(1001)
+	c.outInit = true
+	c.outBase = 1001
+	c.guestWin = 1 << 20
+	br.conns[c.key] = c
+	done := make(chan ethernetFrame, 1)
+	go func() {
+		var prefix [4]byte
+		_, _ = io.ReadFull(guest, prefix[:])
+		buf := make([]byte, binary.BigEndian.Uint32(prefix[:]))
+		_, _ = io.ReadFull(guest, buf)
+		f, err := parseEthernet(buf)
+		if err == nil {
+			done <- f
+		}
+	}()
+	br.queueOut(c, []byte("hello"))
+	select {
+	case f := <-done:
+		if f.Dst != guestMAC {
+			t.Fatalf("frame dst MAC = %v, want guest MAC %v", f.Dst, guestMAC)
+		}
+		if f.Src != brokerMAC {
+			t.Fatalf("frame src MAC = %v, want broker MAC %v", f.Src, brokerMAC)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("no frame received")
+	}
+}
+
+func BenchmarkFlushOut(b *testing.B) {
+	br := &Broker{
+		policy:  &Policy{VM: "testvm"},
+		fakeIP:  NewFakeIPAllocator(),
+		checkIP: func(net.IP) error { return nil },
+		conns:   map[connKey]*guestConn{},
+	}
+	guest, brokerEnd := net.Pipe()
+	br.conn = brokerEnd
+	c := &guestConn{
+		key:    connKey{guestPort: 40000, destIP: testEchoIP.String(), destPort: testEchoPort},
+		destIP: testEchoIP, isn: 1000,
+	}
+	c.serverSeq.Store(1001)
+	br.conns[c.key] = c
+	// Drain the guest end so writes do not block.
+	go func() {
+		buf := make([]byte, 65536)
+		for {
+			if _, err := guest.Read(buf); err != nil {
+				return
+			}
+		}
+	}()
+	data := make([]byte, 65536)
+	for i := range data {
+		data[i] = byte(i)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		c.outMu.Lock()
+		c.outBuf = append(c.outBuf[:0], data...)
+		c.outBase = 1001
+		c.outInit = true
+		c.outSent = 0
+		c.guestWin = 1 << 20
+		br.flushOutLocked(c)
+		c.outMu.Unlock()
+	}
+}
+
+func TestBrokerTCPRespectsGuestWindow(t *testing.T) {
+	// Upstream burst server: reads one request, writes 10KB at once.
+	// The guest advertises a 1024-byte receive window; the broker must
+	// not blast more than the window (the guest drops excess and the
+	// broker must retransmit unacked bytes on a duplicate ACK, or
+	// large transfers stall permanently).
+	ln, err := net.Listen("tcp", net.JoinHostPort(testEchoIP.String(), strconv.Itoa(int(testEchoPort))))
+	if err != nil {
+		t.Skipf("cannot bind test burst server: %v", err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				buf := make([]byte, 1024)
+				if _, err := c.Read(buf); err != nil {
+					return
+				}
+				_, _ = c.Write(bytes.Repeat([]byte("x"), 10000))
+				// Keep the connection open until the test ends.
+				_, _ = c.Read(buf)
+			}(c)
+		}
+	}()
+
+	_, guest := newTestBroker(t, []string{"127.0.0.0/8:18080"}, nil)
+	writeFrame(t, guest, buildEthernet(brokerMAC, testGuestMAC, etherTypeIPv4,
+		buildIPv4(testGuestIP, testEchoIP, protoTCP, 10,
+			buildTCP(testGuestIP, testEchoIP, 40000, testEchoPort, 1000, 0, tcpFlagSYN, 1024, nil))))
+	synAck := readFrame(t, guest)
+	p, _ := parseIPv4(synAck.Payload)
+	seg, _ := parseTCP(p.Src, p.Dst, p.Data)
+	serverSeq := seg.Seq
+	// ACK + "hello", still window 1024.
+	writeFrame(t, guest, buildEthernet(brokerMAC, testGuestMAC, etherTypeIPv4,
+		buildIPv4(testGuestIP, testEchoIP, protoTCP, 11,
+			buildTCP(testGuestIP, testEchoIP, 40000, testEchoPort, 1001, serverSeq+1, tcpFlagPSH|tcpFlagACK, 1024, []byte("hello")))))
+
+	// First data segment must fit the advertised window.
+	seg = readDataFrame(t, guest)
+	if len(seg.Data) > 1024 {
+		t.Fatalf("first data segment %d bytes exceeds guest window 1024", len(seg.Data))
+	}
+	firstSeq, firstData := seg.Seq, string(seg.Data)
+
+	// Duplicate ACK (same Ack) must trigger a retransmit of the
+	// first unacked segment.
+	writeFrame(t, guest, buildEthernet(brokerMAC, testGuestMAC, etherTypeIPv4,
+		buildIPv4(testGuestIP, testEchoIP, protoTCP, 12,
+			buildTCP(testGuestIP, testEchoIP, 40000, testEchoPort, 1006, serverSeq+1, tcpFlagACK, 1024, nil))))
+	seg = readDataFrame(t, guest)
+	if seg.Seq != firstSeq || string(seg.Data) != firstData {
+		t.Fatalf("duplicate ACK retransmit = seq %d %q, want seq %d %q", seg.Seq, seg.Data, firstSeq, firstData)
+	}
+
+	// Slide the window: ACK each segment as it arrives, window 1024,
+	// until all 10000 bytes have been delivered in order.
+	total := len(firstData)
+	ack := firstSeq + uint32(len(firstData))
+	for total < 10000 {
+		writeFrame(t, guest, buildEthernet(brokerMAC, testGuestMAC, etherTypeIPv4,
+			buildIPv4(testGuestIP, testEchoIP, protoTCP, 13,
+				buildTCP(testGuestIP, testEchoIP, 40000, testEchoPort, 1006, ack, tcpFlagACK, 1024, nil))))
+		seg = readDataFrame(t, guest)
+		if len(seg.Data) > 1024 {
+			t.Fatalf("data segment %d bytes exceeds guest window 1024", len(seg.Data))
+		}
+		if seg.Seq != ack {
+			t.Fatalf("segment seq %d, want %d (hole in stream)", seg.Seq, ack)
+		}
+		if string(seg.Data) != string(bytes.Repeat([]byte("x"), len(seg.Data))) {
+			t.Fatal("segment payload corrupted")
+		}
+		total += len(seg.Data)
+		ack += uint32(len(seg.Data))
+	}
+	if total != 10000 {
+		t.Fatalf("delivered %d bytes, want 10000", total)
 	}
 }
 
@@ -322,9 +560,9 @@ func TestBrokerTCPViaGateway(t *testing.T) {
 			}
 			return nil
 		},
-		conns:   map[connKey]*guestConn{},
-		tcpSem:  make(chan struct{}, 512),
-		udpSem:  make(chan struct{}, 256),
+		conns:  map[connKey]*guestConn{},
+		tcpSem: make(chan struct{}, 512),
+		udpSem: make(chan struct{}, 256),
 		viaDialers: map[string]*TsnetClient{
 			"gw-test": newViaDialerForTest(proxyLn.Addr().String()),
 		},
@@ -352,9 +590,7 @@ func TestBrokerTCPViaGateway(t *testing.T) {
 	writeFrame(t, guestEnd, buildEthernet(brokerMAC, testGuestMAC, etherTypeIPv4,
 		buildIPv4(testGuestIP, testEchoIP, protoTCP, 11,
 			buildTCP(testGuestIP, testEchoIP, 40000, testEchoPort, 1001, seg.Seq+1, tcpFlagPSH|tcpFlagACK, 65535, []byte("hello")))))
-	f := readFrame(t, guestEnd)
-	pkt, _ = parseIPv4(f.Payload)
-	seg, _ = parseTCP(pkt.Src, pkt.Dst, pkt.Data)
+	seg = readDataFrame(t, guestEnd)
 	if string(seg.Data) != "hello" {
 		t.Fatalf("echoed data = %q, want %q (via gateway SOCKS5)", seg.Data, "hello")
 	}
@@ -508,6 +744,70 @@ func TestBrokerIngressGuestDataFlowsToHost(t *testing.T) {
 	seg, _ := parseTCP(p.Src, p.Dst, p.Data)
 	if seg.Flags&tcpFlagACK == 0 || seg.Ack != 9001+uint32(len(banner)) {
 		t.Fatalf("expected ACK ack=%d, got flags %#x ack=%d", 9001+uint32(len(banner)), seg.Flags, seg.Ack)
+	}
+}
+
+func TestBrokerIngressHostDataBeforeSynAck(t *testing.T) {
+	// The host client may send its banner before the guest's SYN-ACK
+	// lands. The relay must learn the guest's window from the SYN-ACK
+	// itself, or the buffered data deadlocks (guest waits for our
+	// ACK, we wait for a guest segment to learn the window).
+	b, guest := newTestBroker(t, nil, nil)
+	// serveIngress owns the listen socket; dial a (likely free) port.
+	hostPort := 18123
+	go b.serveIngress(Forward{Host: hostPort, Guest: 22, Proto: "tcp"})
+	var host net.Conn
+	for i := 0; i < 50; i++ {
+		var err error
+		host, err = net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(hostPort)), 100*time.Millisecond)
+		if err == nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if host == nil {
+		t.Fatal("could not connect to serveIngress listener")
+	}
+	defer host.Close()
+	// Host banner first (no SYN-ACK from the guest yet).
+	if _, err := host.Write([]byte("SSH-2.0-test\r\n")); err != nil {
+		t.Fatal(err)
+	}
+	// Broker's SYN to the guest: discover its source port.
+	f := readFrame(t, guest)
+	p, _ := parseIPv4(f.Payload)
+	seg, _ := parseTCP(p.Src, p.Dst, p.Data)
+	srcPort := seg.SrcPort
+	// Guest SYN-ACK advertising window 1024.
+	writeFrame(t, guest, buildEthernet(brokerMAC, testGuestMAC, etherTypeIPv4,
+		buildIPv4(guestIP, gatewayIP, protoTCP, 20,
+			buildTCP(guestIP, gatewayIP, 22, srcPort, 9000, seg.Seq+1, tcpFlagSYN|tcpFlagACK, 1024, nil))))
+	// Broker must ACK and deliver the buffered banner.
+	deadline := time.Now().Add(3 * time.Second)
+	_ = guest.SetReadDeadline(deadline)
+	var got []byte
+	for time.Now().Before(deadline) && len(got) < len("SSH-2.0-test\r\n") {
+		var prefix [4]byte
+		if _, err := io.ReadFull(guest, prefix[:]); err != nil {
+			t.Fatalf("read frame: %v (got %q)", err, got)
+		}
+		buf := make([]byte, binary.BigEndian.Uint32(prefix[:]))
+		if _, err := io.ReadFull(guest, buf); err != nil {
+			t.Fatalf("read frame body: %v", err)
+		}
+		ff, err := parseEthernet(buf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pp, _ := parseIPv4(ff.Payload)
+		ss, _ := parseTCP(pp.Src, pp.Dst, pp.Data)
+		if len(ss.Data) > 0 && (ss.SrcPort != srcPort || ss.DstPort != 22) {
+			t.Fatalf("data segment ports %d->%d, want %d->22 (ingress ports swapped)", ss.SrcPort, ss.DstPort, srcPort)
+		}
+		got = append(got, ss.Data...)
+	}
+	if string(got) != "SSH-2.0-test\r\n" {
+		t.Fatalf("guest received %q, want banner", got)
 	}
 }
 

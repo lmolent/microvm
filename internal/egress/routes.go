@@ -24,7 +24,7 @@ func ParseRoutes(entries []struct {
 }) (RouteTable, error) {
 	var rt RouteTable
 	for _, e := range entries {
-		if !strings.HasPrefix(e.Via, "headscale:") {
+		if !strings.HasPrefix(e.Via, "headscale:") || strings.TrimPrefix(e.Via, "headscale:") == "" {
 			return RouteTable{}, fmt.Errorf("egress_routes via %q: only headscale:<gateway VM name> is supported", e.Via)
 		}
 		r, err := ParseRule(e.Match)

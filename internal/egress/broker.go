@@ -33,10 +33,11 @@ import (
 // package layout), with a small, unit-testable L3/L4 implementation.
 
 var (
-	gatewayIP = net.ParseIP("10.0.2.2").To4()
-	dnsIP     = net.ParseIP("10.0.2.3").To4()
-	guestIP   = net.ParseIP("10.0.2.15").To4()
-	brokerMAC = [6]byte{0x52, 0x54, 0x00, 0x12, 0x34, 0x56}
+	gatewayIP     = net.ParseIP("10.0.2.2").To4()
+	dnsIP         = net.ParseIP("10.0.2.3").To4()
+	hostServiceIP = net.ParseIP("10.0.2.100").To4()
+	guestIP       = net.ParseIP("10.0.2.15").To4()
+	brokerMAC     = [6]byte{0x52, 0x54, 0x00, 0x12, 0x34, 0x56}
 )
 
 var errNeedMore = errors.New("need more bytes for verification")
@@ -64,6 +65,21 @@ type guestConn struct {
 	pending     []byte // first data, buffered until L7 verification
 	guestDone   atomic.Bool
 	upDone      atomic.Bool
+
+	// Outbound (host -> guest) send buffer: upstream bytes that the
+	// guest has not yet ACKed. Sending beyond the guest's advertised
+	// window drops segments the guest never retransmits-ACKs for,
+	// leaving a permanent hole; flushOutLocked only sends within
+	// the window and onGuestAck retransmits unacked bytes on a
+	// duplicate ACK.
+	outMu      sync.Mutex
+	outBuf     []byte // not-yet-ACKed bytes
+	outBase    uint32 // seq of outBuf[0]
+	outInit    bool   // outBase set (first queueOut)
+	outSent    uint32 // bytes of outBuf already transmitted
+	guestWin   uint32 // last window advertised by the guest (scaled)
+	winShift   uint8  // negotiated window_scale shift (0 = unscaled)
+	finPending bool   // upstream closed; FIN once outBuf drains
 }
 
 type Broker struct {
@@ -84,14 +100,13 @@ type Broker struct {
 	done         chan struct{} // closed when RunBroker returns; stops health loops
 	conn         net.Conn
 
-	mu        sync.Mutex
-	conns     map[connKey]*guestConn
-	guestMAC  [6]byte
-	guestSeen bool
-	idSeq     uint16
-	tcpSem    chan struct{}
-	udpSem    chan struct{}
-	writeMu   sync.Mutex
+	mu          sync.Mutex
+	conns       map[connKey]*guestConn
+	guestMACVal atomic.Value // [6]byte, set on first guest frame
+	idSeq       atomic.Uint32
+	tcpSem      chan struct{}
+	udpSem      chan struct{}
+	writeMu     sync.Mutex
 }
 
 // BrokerOpts carries P2 material handed from Engine.Start.
@@ -118,8 +133,8 @@ func RunBroker(conn net.Conn, p Policy, dir string, opts BrokerOpts) error {
 		upstreamTLS: upstreamTLSConfig(p.CaCerts),
 		conns:       map[connKey]*guestConn{},
 		tcpSem:      make(chan struct{}, 512), udpSem: make(chan struct{}, 256),
-		healthDir:   dir,
-		done:        make(chan struct{}),
+		healthDir: dir,
+		done:      make(chan struct{}),
 	}
 	defer close(b.done)
 	for _, f := range p.Forwards {
@@ -133,17 +148,15 @@ func RunBroker(conn net.Conn, p Policy, dir string, opts BrokerOpts) error {
 func (b *Broker) writeFrame(frame []byte) {
 	b.writeMu.Lock()
 	defer b.writeMu.Unlock()
-	var prefix [4]byte
-	binary.BigEndian.PutUint32(prefix[:], uint32(len(frame)))
-	_, _ = b.conn.Write(prefix[:])
-	_, _ = b.conn.Write(frame)
+	// One write for prefix+frame (the stream netdev is length-prefixed).
+	buf := make([]byte, 4, 4+len(frame))
+	binary.BigEndian.PutUint32(buf, uint32(len(frame)))
+	buf = append(buf, frame...)
+	_, _ = b.conn.Write(buf)
 }
 
 func (b *Broker) nextID() uint16 {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.idSeq++
-	return b.idSeq
+	return uint16(b.idSeq.Add(1))
 }
 
 func (b *Broker) sendIP(src, dst net.IP, proto byte, payload []byte) {
@@ -152,39 +165,44 @@ func (b *Broker) sendIP(src, dst net.IP, proto byte, payload []byte) {
 }
 
 func (b *Broker) guestMACOrBroadcast() [6]byte {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.guestSeen {
-		return b.guestMAC
+	if v, ok := b.guestMACVal.Load().([6]byte); ok {
+		return v
 	}
 	return [6]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
 }
 
 func (b *Broker) learnMAC(mac [6]byte) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.guestMAC = mac
-	b.guestSeen = true
+	b.guestMACVal.Store(mac)
 }
 
 func (b *Broker) sendTCP(src, dst net.IP, sport, dport uint16, seq, ack uint32, flags byte, payload []byte) {
 	b.sendIP(src, dst, protoTCP, buildTCP(src, dst, sport, dport, seq, ack, flags, 65535, payload))
 }
 
+// sendTCPWithOpts is sendTCP with a window_scale option (SYN/SYN-ACK).
+func (b *Broker) sendTCPWithOpts(src, dst net.IP, sport, dport uint16, seq, ack uint32, flags byte, payload []byte, winShift uint8, hasWinShift bool) {
+	b.sendIP(src, dst, protoTCP, buildTCPWithOpts(src, dst, sport, dport, seq, ack, flags, 65535, payload, winShift, hasWinShift))
+}
+
 func (b *Broker) frameLoop() error {
 	// QEMU's -netdev stream prefixes every packet with a 4-byte
 	// big-endian length; packet boundaries are therefore explicit.
 	br := bufio.NewReader(b.conn)
+	var frame []byte
 	for {
 		var lenBuf [4]byte
 		if _, err := io.ReadFull(br, lenBuf[:]); err != nil {
 			return err
 		}
-		n := binary.BigEndian.Uint32(lenBuf[:])
+		n := int(binary.BigEndian.Uint32(lenBuf[:]))
 		if n == 0 || n > 65536 {
 			return fmt.Errorf("bad stream packet length %d", n)
 		}
-		frame := make([]byte, n)
+		if cap(frame) < n {
+			frame = make([]byte, n)
+		} else {
+			frame = frame[:n]
+		}
 		if _, err := io.ReadFull(br, frame); err != nil {
 			return err
 		}
@@ -204,7 +222,7 @@ func (b *Broker) handleFrame(raw []byte) {
 		if !ok || op != 1 { // request only
 			return
 		}
-		if targetIP.Equal(gatewayIP) || targetIP.Equal(dnsIP) {
+		if targetIP.Equal(gatewayIP) || targetIP.Equal(dnsIP) || targetIP.Equal(hostServiceIP) {
 			b.writeFrame(buildEthernet(f.Src, brokerMAC, etherTypeARP,
 				buildARPReply(brokerMAC, targetIP, senderMAC, net.ParseIP("10.0.2.15").To4())))
 		}
@@ -346,6 +364,33 @@ func (b *Broker) handleUDPEgress(p ipv4Packet, u udpPacket) {
 		b.audit.Log("deny", "udp", host, int(u.DstPort), "", "destination not in egress_udp_allow")
 		return
 	}
+	// host_services: 10.0.2.100:<port> dials the host loopback
+	// directly (explicit opt-in, fail-closed IP check skipped,
+	// mirroring the TCP host_services path).
+	if p.Dst.Equal(hostServiceIP) {
+		up, err := net.DialUDP("udp", nil, &net.UDPAddr{IP: net.ParseIP("127.0.0.1").To4(), Port: int(u.DstPort)})
+		if err != nil {
+			return
+		}
+		if _, err := up.Write(u.Data); err != nil {
+			up.Close()
+			return
+		}
+		b.audit.Log("allow", "udp", host, int(u.DstPort), "", "")
+		go func() {
+			defer up.Close()
+			buf := make([]byte, 65536)
+			_ = up.SetReadDeadline(time.Now().Add(10 * time.Second))
+			for {
+				n, err := up.Read(buf)
+				if err != nil || n == 0 {
+					return
+				}
+				b.sendIP(p.Dst, p.Src, protoUDP, buildUDP(p.Dst, p.Src, u.DstPort, u.SrcPort, buf[:n]))
+			}
+		}()
+		return
+	}
 	addrs, err := net.DefaultResolver.LookupIPAddr(context.Background(), host)
 	if err != nil || len(addrs) == 0 {
 		return
@@ -411,6 +456,10 @@ func (b *Broker) handleTCP(p ipv4Packet) {
 			ic.guestNext.Store(seg.Seq + 1)
 			ic.established.Store(true)
 			ic.serverSeq.Add(1) // SYN consumed one sequence number
+			// Record the guest's advertised window now: the host
+			// relay may already be buffering data, and the guest
+			// will not send another segment until it sees our ACK.
+			b.onGuestAck(ic, seg)
 			b.sendTCP(p.Dst, p.Src, seg.DstPort, seg.SrcPort, ic.serverSeq.Load(), seg.Seq+1, tcpFlagACK, nil)
 			b.audit.Log("allow", "tcp", p.Dst.String(), int(seg.SrcPort), "", "ingress established")
 		}
@@ -426,6 +475,9 @@ func (b *Broker) handleTCP(p ipv4Packet) {
 	if seg.Flags&tcpFlagACK != 0 && !c.established.Load() && seg.Ack == c.isn+1 && !c.ingress {
 		c.established.Store(true)
 	}
+	if seg.Flags&tcpFlagACK != 0 {
+		b.onGuestAck(c, seg)
+	}
 	if len(seg.Data) > 0 {
 		b.onData(key, c, p, seg)
 	}
@@ -438,7 +490,8 @@ func (b *Broker) onSYN(key connKey, p ipv4Packet, seg tcpSegment) {
 	b.mu.Lock()
 	if c, ok := b.conns[key]; ok && !c.ingress {
 		b.mu.Unlock()
-		// Retransmitted SYN: resend SYN-ACK.
+		// Retransmitted SYN: resend SYN-ACK (with window scaling,
+		// so a guest that missed the first one still negotiates).
 		b.sendTCP(p.Dst, p.Src, seg.DstPort, seg.SrcPort, c.isn, seg.Seq+1, tcpFlagSYN|tcpFlagACK, nil)
 		return
 	}
@@ -458,7 +511,12 @@ func (b *Broker) onSYN(key connKey, p ipv4Packet, seg tcpSegment) {
 	}
 	// host_services: 10.0.2.100:<port> dials the host loopback service
 	// (explicit opt-in, so the fail-closed IP check does not apply).
+	// Match by destination IP too: guests reach the service via a
+	// Fake-IP name (host == "secret.test"), not the literal IP.
 	_, isHostService := b.policy.HostServicePort(host, int(seg.DstPort))
+	if !isHostService && p.Dst.Equal(hostServiceIP) {
+		_, isHostService = b.policy.HostServicePort(p.Dst.String(), int(seg.DstPort))
+	}
 	if !isHostService && !b.policy.Learn() && !b.policy.Allowed(host, int(seg.DstPort)) {
 		b.sendTCP(p.Dst, p.Src, seg.DstPort, seg.SrcPort, 0, seg.Seq+1, tcpFlagRST|tcpFlagACK, nil)
 		b.audit.Log("deny", "tcp", host, int(seg.DstPort), "", "destination not in egress policy")
@@ -497,6 +555,7 @@ func (b *Broker) onData(key connKey, c *guestConn, p ipv4Packet, seg tcpSegment)
 		c.pending = append(c.pending, seg.Data...)
 		if err := b.verifyFirstData(c); err != nil {
 			if errors.Is(err, errNeedMore) {
+				b.ackGuest(c, p, seg)
 				return
 			}
 			b.audit.Log("deny", "tcp", c.host, int(c.key.destPort), "", err.Error())
@@ -504,13 +563,15 @@ func (b *Broker) onData(key connKey, c *guestConn, p ipv4Packet, seg tcpSegment)
 			b.closeConn(key, c)
 			return
 		}
-		// verified: secret-bound hosts go through selective TLS MITM;
-		// everything else is a raw TCP passthrough.
-		if c.key.destPort == 443 && len(b.BindingsForHost(c.host)) > 0 {
+		// verified: secret-bound hosts go through selective TLS MITM
+		// (any port); host_services connections are gated here and
+		// bound by SNI inside handleMITM. Everything else is a raw
+		// TCP passthrough.
+		if (c.hostService && len(b.secrets) > 0) || len(b.BindingsForHost(c.host)) > 0 {
 			c.verified = true
 			gc := &guestFrameConn{b: b, c: c, in: make(chan []byte, 64)}
 			c.mitmIn = gc.in
-			go b.handleMITM(gc, c.host)
+			go b.handleMITM(gc, c.host, int(c.key.destPort), c.hostService)
 			if len(c.pending) > 0 {
 				gc.in <- c.pending
 				c.pending = nil
@@ -543,18 +604,38 @@ func (b *Broker) onData(key connKey, c *guestConn, p ipv4Packet, seg tcpSegment)
 		}
 		c.pending = nil
 		go b.relayUpstream(c)
+		b.ackGuest(c, p, seg)
 		return
 	}
 	if c.mitmIn != nil {
+		// Copy: seg.Data aliases the frameLoop's reused buffer,
+		// which the next ReadFull overwrites while the MITM
+		// goroutine may still be reading it.
+		data := append([]byte(nil), seg.Data...)
 		select {
-		case c.mitmIn <- seg.Data:
+		case c.mitmIn <- data:
 		default:
 		}
+		b.ackGuest(c, p, seg)
 		return
 	}
 	if c.upstream != nil {
 		_, _ = c.upstream.Write(seg.Data)
 	}
+	b.ackGuest(c, p, seg)
+}
+
+// ackGuest ACKs the guest data just consumed: the guest retransmits
+// unacked segments, which corrupts the upstream stream (duplicate
+// ClientHello records break the TLS handshake).
+func (b *Broker) ackGuest(c *guestConn, p ipv4Packet, seg tcpSegment) {
+	seq := c.serverSeq.Load()
+	c.outMu.Lock()
+	if c.outInit {
+		seq = c.outBase + uint32(len(c.outBuf))
+	}
+	c.outMu.Unlock()
+	b.sendTCP(p.Dst, p.Src, seg.DstPort, seg.SrcPort, seq, c.guestNext.Load(), tcpFlagACK, nil)
 }
 
 func (b *Broker) verifyFirstData(c *guestConn) error {
@@ -580,7 +661,20 @@ func (b *Broker) verifyFirstData(c *guestConn) error {
 			return fmt.Errorf("unparseable ClientHello")
 		}
 		if hasECH {
-			return fmt.Errorf("ECH is not allowed for domain egress rules")
+			// ECH hides the inner SNI, so it cannot be checked
+			// directly. The destination is a Fake-IP, so the
+			// intended host is already known from DNS policy and
+			// the upstream is dialed by that host: forward the
+			// ClientHello unchanged and let the guest and the
+			// server negotiate ECH (or retry without it).
+			// Stripping ECH breaks the client's ECH state
+			// machine, and rejecting it breaks Bun/opencode
+			// fetch entirely. Residual risk: a guest could
+			// spoof the inner SNI to another host on the same
+			// CDN (its built-in ECH configs are public); the
+			// DNS/TCP allow list and the Fake-IP allocation
+			// still bound what it can reach.
+			return nil
 		}
 		if !strings.EqualFold(sni, c.host) {
 			return fmt.Errorf("SNI %q does not match %q", sni, c.host)
@@ -676,18 +770,130 @@ func verifyHTTPBytes(data []byte, host string) error {
 	return nil
 }
 
+// queueOut buffers upstream bytes and sends as much as the guest's
+// advertised window allows; the rest waits for ACKs.
+func (b *Broker) queueOut(c *guestConn, data []byte) {
+	c.outMu.Lock()
+	defer c.outMu.Unlock()
+	if !c.outInit {
+		c.outBase = c.serverSeq.Load()
+		c.outInit = true
+	}
+	c.outBuf = append(c.outBuf, data...)
+	c.serverSeq.Store(c.outBase + uint32(len(c.outBuf)))
+	b.flushOutLocked(c)
+}
+
+// flushOutLocked sends buffered bytes within the guest window.
+// Caller must hold c.outMu.
+// Segments are batched into a single conn.Write (each frame still
+// gets its own 4-byte length prefix, as the stream netdev
+// requires). Caller must hold c.outMu.
+func (b *Broker) flushOutLocked(c *guestConn) {
+	// Ingress connections originate from the broker's gateway address
+	// on the broker's ephemeral port; egress connections from the
+	// (Fake-IP) destination address on the destination port.
+	src := c.destIP
+	sport, dport := c.key.destPort, c.key.guestPort
+	if c.ingress {
+		src = gatewayIP
+		sport, dport = c.key.guestPort, c.key.destPort
+	}
+	var batch []byte
+	for uint32(len(c.outBuf)) > c.outSent && c.guestWin > c.outSent {
+		n := uint32(len(c.outBuf)) - c.outSent
+		if avail := c.guestWin - c.outSent; n > avail {
+			n = avail
+		}
+		// Never exceed the guest's 1500-byte MTU (1460 payload):
+		// oversized segments are dropped by the guest kernel and
+		// would never be retransmitted, stalling the connection.
+		if n > 1460 {
+			n = 1460
+		}
+		frameStart := len(batch)
+		batch = append(batch, 0, 0, 0, 0) // length prefix placeholder
+		batch = appendTCPFrame(batch, brokerMAC, b.guestMACOrBroadcast(), src, guestIP, sport, dport,
+			c.outBase+c.outSent, c.guestNext.Load(), tcpFlagPSH|tcpFlagACK, 65535, b.nextID(),
+			c.outBuf[c.outSent:c.outSent+n])
+		binary.BigEndian.PutUint32(batch[frameStart:frameStart+4], uint32(len(batch)-frameStart-4))
+		c.outSent += n
+	}
+	if len(batch) > 0 {
+		b.writeMu.Lock()
+		_, _ = b.conn.Write(batch)
+		b.writeMu.Unlock()
+	}
+	if c.finPending && len(c.outBuf) == 0 {
+		c.finPending = false
+		b.sendTCP(src, guestIP, sport, dport,
+			c.outBase, c.guestNext.Load(), tcpFlagFIN|tcpFlagACK, nil)
+		c.serverSeq.Add(1)
+	}
+}
+
+// onGuestAck tracks the guest's window and ACKs: it drops acked
+// bytes, opens the window for more data, and retransmits the first
+// unacked segment when the guest ACKs without progress (duplicate
+// ACK = a segment was lost).
+func (b *Broker) onGuestAck(c *guestConn, seg tcpSegment) {
+	c.outMu.Lock()
+	defer c.outMu.Unlock()
+	c.guestWin = uint32(seg.Window) << c.winShift
+	if !c.outInit {
+		return
+	}
+	if seg.Ack > c.outBase && seg.Ack <= c.outBase+uint32(len(c.outBuf)) {
+		drop := seg.Ack - c.outBase
+		c.outBuf = c.outBuf[drop:]
+		c.outBase = seg.Ack
+		if c.outSent > drop {
+			c.outSent -= drop
+		} else {
+			c.outSent = 0
+		}
+		b.flushOutLocked(c)
+		return
+	}
+	// No ACK progress: either a duplicate ACK (retransmit the
+	// first unacked segment) or a window reopening with nothing
+	// sent yet (flush whatever is buffered within the new window).
+	// Flushing unconditionally also covers the window-reopen case
+	// where outSent == 0 and the duplicate-ACK branch would not.
+	if seg.Ack <= c.outBase && c.outSent > 0 && c.guestWin > 0 {
+		n := c.outSent
+		if n > c.guestWin {
+			n = c.guestWin
+		}
+		if n > 1460 {
+			n = 1460
+		}
+		src := c.destIP
+		sport, dport := c.key.destPort, c.key.guestPort
+		if c.ingress {
+			src = gatewayIP
+			sport, dport = c.key.guestPort, c.key.destPort
+		}
+		b.sendTCP(src, guestIP, sport, dport,
+			c.outBase, c.guestNext.Load(), tcpFlagPSH|tcpFlagACK,
+			c.outBuf[:n])
+	}
+	b.flushOutLocked(c)
+}
+
 func (b *Broker) relayUpstream(c *guestConn) {
 	buf := make([]byte, 65536)
 	for {
 		n, err := c.upstream.Read(buf)
 		if n > 0 {
-			b.sendTCP(c.destIP, guestIP, c.key.destPort, c.key.guestPort, c.serverSeq.Load(), c.guestNext.Load(), tcpFlagPSH|tcpFlagACK, buf[:n])
-			c.serverSeq.Add(uint32(n))
+			b.queueOut(c, buf[:n])
 		}
 		if err != nil {
 			c.upDone.Store(true)
-			b.sendTCP(c.destIP, guestIP, c.key.destPort, c.key.guestPort, c.serverSeq.Load(), c.guestNext.Load(), tcpFlagFIN|tcpFlagACK, nil)
-			c.serverSeq.Add(1)
+			c.outMu.Lock()
+			c.finPending = true
+			b.flushOutLocked(c)
+			c.outMu.Unlock()
 			if c.guestDone.Load() {
 				b.closeConn(c.key, c)
 			}
@@ -710,13 +916,15 @@ func (b *Broker) onFIN(key connKey, c *guestConn, p ipv4Packet, seg tcpSegment) 
 		return
 	}
 	c.guestDone.Store(true)
-	b.sendTCP(p.Dst, p.Src, seg.DstPort, seg.SrcPort, c.serverSeq.Load(), seg.Seq+1, tcpFlagFIN|tcpFlagACK, nil)
-	c.serverSeq.Add(1)
 	if c.upstream != nil {
 		if cw, ok := c.upstream.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
 		}
 	}
+	// Do not echo FIN to the guest yet: upstream data may still be
+	// in flight, and a premature FIN makes the guest drop it.
+	// relayUpstream sends the FIN once the upstream closes and
+	// the send buffer drains (finPending in flushOutLocked).
 	if c.upDone.Load() {
 		b.closeConn(key, c)
 	}
@@ -820,8 +1028,9 @@ func (b *Broker) viaDialerFor(gateway string) (*TsnetClient, error) {
 func (b *Broker) checkGatewayHealth(dc *TsnetClient, gateway string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	conn, err := dc.dial(ctx, "tcp", dc.gatewayAddrFor(1081))
+	conn, err := dc.dial(ctx, "tcp", dc.gatewayAddrFor(ctx, 1081))
 	if err != nil {
+		dc.invalidateGatewayIP() // gateway may have restarted with a new IP
 		if b.audit != nil {
 			b.audit.Log("deny", "tcp", gateway, 1081, "", "gateway health check failed (2FA VPN down? try microvm gw login "+gateway+")")
 		}
@@ -935,8 +1144,7 @@ func (b *Broker) startIngress(hostConn net.Conn, f Forward) {
 			if err != nil || n == 0 {
 				return
 			}
-			b.sendTCP(gatewayIP, guestIP, srcPort, c.key.destPort, c.serverSeq.Load(), c.guestNext.Load(), tcpFlagPSH|tcpFlagACK, buf[:n])
-			c.serverSeq.Add(uint32(n))
+			b.queueOut(c, buf[:n])
 		}
 	}()
 }

@@ -130,7 +130,7 @@ func TestHandleMITMViaGateway(t *testing.T) {
 	}
 	guest, brokerEnd := net.Pipe()
 	defer guest.Close()
-	go b.handleMITM(brokerEnd, host)
+	go b.handleMITM(brokerEnd, host, 443, false)
 
 	pool := x509.NewCertPool()
 	pool.AddCert(ca.cert)
@@ -192,7 +192,7 @@ func TestHandleMITMSubstitutesAndForwards(t *testing.T) {
 	}
 	guest, brokerEnd := net.Pipe()
 	defer guest.Close()
-	go b.handleMITM(brokerEnd, host)
+	go b.handleMITM(brokerEnd, host, 443, false)
 
 	pool := x509.NewCertPool()
 	pool.AddCert(ca.cert)

@@ -259,8 +259,15 @@ func validateEgress(name string, s *Spec) error {
 				return fmt.Errorf("VM %q: egress_secrets %s: on_mismatch must be block|passthrough", name, key)
 			}
 			for _, host := range sec.Hosts {
+				// Secret hosts may carry a port (e.g. secret.test:18443);
+				// check the effective policy at that port (default 443).
+				checkHost, checkPort := host, 443
+				if r, err := parseEgressRule(host); err == nil && r.hasPort {
+					checkPort = r.port
+					checkHost = r.host
+				}
 				// learn mode allows everything for observation.
-				if mode != "learn" && (egressRuleMatches(s.EgressDeny, host, 443) || !egressRuleMatches(allow, host, 443)) {
+				if mode != "learn" && (egressRuleMatches(s.EgressDeny, checkHost, checkPort) || !egressRuleMatches(allow, checkHost, checkPort)) {
 					return fmt.Errorf("VM %q: egress_secrets %s: host %s is not allowed by the effective egress policy", name, key, host)
 				}
 			}
@@ -276,11 +283,11 @@ func validateEgress(name string, s *Spec) error {
 	if len(s.EgressRoutes) > 0 && mode == "open" {
 		return fmt.Errorf("VM %q: egress_routes: requires egress: balanced, deny or learn (no broker runs with egress: open)", name)
 	}
-	if s.Via != nil && *s.Via != "" && !strings.HasPrefix(*s.Via, "headscale:") {
+	if s.Via != nil && *s.Via != "" && (!strings.HasPrefix(*s.Via, "headscale:") || strings.TrimPrefix(*s.Via, "headscale:") == "") {
 		return fmt.Errorf("VM %q: via %q: only headscale:<gateway VM name> is supported", name, *s.Via)
 	}
 	for _, r := range s.EgressRoutes {
-		if !strings.HasPrefix(r.Via, "headscale:") {
+		if !strings.HasPrefix(r.Via, "headscale:") || strings.TrimPrefix(r.Via, "headscale:") == "" {
 			return fmt.Errorf("VM %q: egress_routes via %q: only headscale:<gateway VM name> is supported", name, r.Via)
 		}
 		if _, err := parseEgressRule(r.Match); err != nil {

@@ -203,8 +203,15 @@ func (p *Policy) Allowed(host string, port int) bool {
 // DNSAllowed reports whether host may be resolved at all. DNS is
 // port-agnostic: the guest resolves first and connects second, so a
 // host permitted on any port (allow rule or route) must resolve.
+// Deny always wins, host-level: a denied host must not get a
+// Fake-IP at all (the TCP gate alone would still deny the SYN).
 // Port-level denial is enforced at the TCP SYN gate, not here.
 func (p *Policy) DNSAllowed(host string) bool {
+	for _, r := range p.Deny {
+		if ruleMatchesHost(r, host) {
+			return false
+		}
+	}
 	for _, r := range p.Allow {
 		if ruleMatchesHost(r, host) {
 			return true

@@ -28,27 +28,40 @@ const (
 	tcpFlagURG = 0x20
 )
 
-func checksum(data []byte) uint16 {
-	if len(data)%2 == 1 {
-		data = append(data, 0)
-	}
-	var sum uint32
-	for i := 0; i < len(data); i += 2 {
+// sumWords folds the big-endian 16-bit words of data into sum,
+// handling a trailing odd byte as a high byte.
+func sumWords(sum uint32, data []byte) uint32 {
+	for i := 0; i+1 < len(data); i += 2 {
 		sum += uint32(binary.BigEndian.Uint16(data[i:]))
 		if sum > 0xffff {
 			sum -= 0xffff
 		}
 	}
-	return ^uint16(sum)
+	if len(data)%2 == 1 {
+		sum += uint32(data[len(data)-1]) << 8
+		if sum > 0xffff {
+			sum -= 0xffff
+		}
+	}
+	return sum
+}
+
+func checksum(data []byte) uint16 {
+	return ^uint16(sumWords(0, data))
 }
 
 func tcpUDPChecksum(src, dst net.IP, proto byte, payload []byte) uint16 {
-	hdr := make([]byte, 12)
-	copy(hdr[0:4], src.To4())
-	copy(hdr[4:8], dst.To4())
-	hdr[9] = proto
-	binary.BigEndian.PutUint16(hdr[10:12], uint16(len(payload)))
-	return checksum(append(hdr, payload...))
+	// Pseudo-header folded in place; no allocation, no copy of the
+	// payload (this runs once per outgoing packet).
+	var sum uint32
+	sum = sumWords(sum, src.To4())
+	sum = sumWords(sum, dst.To4())
+	var tail [4]byte
+	tail[1] = proto
+	binary.BigEndian.PutUint16(tail[2:4], uint16(len(payload)))
+	sum = sumWords(sum, tail[:])
+	sum = sumWords(sum, payload)
+	return ^uint16(sum)
 }
 
 type ethernetFrame struct {
@@ -167,6 +180,12 @@ type tcpSegment struct {
 	Flags            byte
 	Window           uint16
 	Data             []byte
+	// WinShift/HasWinShift: window_scale option (kind 8) from the
+	// header options, when present. MSS: maximum segment size
+	// option (kind 2), 0 when absent.
+	WinShift    uint8
+	HasWinShift bool
+	MSS         int
 }
 
 func parseTCP(src, dst net.IP, b []byte) (tcpSegment, error) {
@@ -195,7 +214,95 @@ func parseTCP(src, dst net.IP, b []byte) (tcpSegment, error) {
 		}
 	}
 	s.Data = b[hlen:]
+	// Parse TCP options (kinds 2=MSS, 8=window_scale; 0=end, 1=nop).
+	for i := 20; i+1 < hlen; {
+		kind := b[i]
+		if kind == 0 {
+			break
+		}
+		if kind == 1 {
+			i++
+			continue
+		}
+		if i+2 > hlen {
+			break
+		}
+		l := int(b[i+1])
+		if l < 2 || i+l > hlen {
+			break
+		}
+		switch kind {
+		case 2: // maximum segment size
+			if l >= 4 {
+				s.MSS = int(binary.BigEndian.Uint16(b[i+2:]))
+			}
+		case 8: // window scale
+			if l >= 3 {
+				s.WinShift = b[i+2]
+				s.HasWinShift = true
+			}
+		}
+		i += l
+	}
 	return s, nil
+}
+
+// appendTCPFrame appends one Ethernet+IPv4+TCP frame for payload
+// to dst and returns the extended slice. One allocation for the
+// whole frame (headers are written in place, checksums computed
+// over the already-assembled bytes).
+func appendTCPFrame(dst []byte, srcMAC, dstMAC [6]byte, src, dstIP net.IP, sport, dport uint16, seq, ack uint32, flags byte, window uint16, id uint16, payload []byte) []byte {
+	// Ethernet header.
+	dst = append(dst, dstMAC[:]...)
+	dst = append(dst, srcMAC[:]...)
+	dst = binary.BigEndian.AppendUint16(dst, etherTypeIPv4)
+	// IPv4 header.
+	ipStart := len(dst)
+	dst = append(dst, 0x45, 0, 0, 0)
+	binary.BigEndian.PutUint16(dst[ipStart+2:ipStart+4], uint16(20+20+len(payload)))
+	dst = binary.BigEndian.AppendUint16(dst, id)
+	dst = append(dst, 0, 0) // flags + fragment offset
+	dst = append(dst, 64, protoTCP)
+	dst = append(dst, 0, 0) // checksum placeholder
+	dst = append(dst, src.To4()...)
+	dst = append(dst, dstIP.To4()...)
+	binary.BigEndian.PutUint16(dst[ipStart+10:ipStart+12], checksum(dst[ipStart:ipStart+20]))
+	// TCP header.
+	tcpStart := len(dst)
+	dst = binary.BigEndian.AppendUint16(dst, sport)
+	dst = binary.BigEndian.AppendUint16(dst, dport)
+	dst = binary.BigEndian.AppendUint32(dst, seq)
+	dst = binary.BigEndian.AppendUint32(dst, ack)
+	dst = append(dst, 0x50, flags)
+	dst = binary.BigEndian.AppendUint16(dst, window)
+	dst = append(dst, 0, 0) // checksum placeholder
+	dst = append(dst, 0, 0) // urgent pointer
+	dst = append(dst, payload...)
+	binary.BigEndian.PutUint16(dst[tcpStart+16:tcpStart+18], tcpUDPChecksum(src, dstIP, protoTCP, dst[tcpStart:]))
+	return dst
+}
+
+// buildTCPWithOpts builds a TCP segment, appending a window_scale
+// option when hasWinShift. The data-offset nibble covers the
+// options so the segment parses back with HasWinShift set.
+func buildTCPWithOpts(src, dst net.IP, sport, dport uint16, seq, ack uint32, flags byte, window uint16, payload []byte, winShift uint8, hasWinShift bool) []byte {
+	out := make([]byte, 20, 20+len(payload)+4)
+	binary.BigEndian.PutUint16(out[0:2], sport)
+	binary.BigEndian.PutUint16(out[2:4], dport)
+	binary.BigEndian.PutUint32(out[4:8], seq)
+	binary.BigEndian.PutUint32(out[8:12], ack)
+	out[12] = 0x50
+	out[13] = flags
+	binary.BigEndian.PutUint16(out[14:16], window)
+	// The initial 20 bytes already hold the checksum (16-17) and
+	// urgent pointer (18-19) placeholders; options follow them.
+	if hasWinShift {
+		out = append(out, 8, 3, winShift, 1) // window_scale + nop pad
+		out[12] = 0x60                       // data offset 6 (24-byte header)
+	}
+	out = append(out, payload...)
+	binary.BigEndian.PutUint16(out[16:18], tcpUDPChecksum(src, dst, protoTCP, out))
+	return out
 }
 
 func buildTCP(src, dst net.IP, sport, dport uint16, seq, ack uint32, flags byte, window uint16, payload []byte) []byte {
