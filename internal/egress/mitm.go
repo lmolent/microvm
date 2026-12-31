@@ -162,8 +162,8 @@ func (g *guestFrameConn) Read(p []byte) (int, error) {
 func (g *guestFrameConn) Write(p []byte) (int, error) {
 	for len(p) > 0 {
 		chunk := p
-		if len(chunk) > 16384 {
-			chunk = chunk[:16384]
+		if len(chunk) > 1460 {
+			chunk = chunk[:1460]
 		}
 		g.b.sendTCP(g.c.destIP, guestIP, g.c.key.destPort, g.c.key.guestPort,
 			g.c.serverSeq.Load(), g.c.guestNext.Load(), tcpFlagPSH|tcpFlagACK, chunk)

@@ -30,38 +30,21 @@ s_L1() {
 
 # --- L2: opencode preset + big-pickle (short, free model) -------------------
 s_L2() {
-  local ws="$WORK/l2"
+  local vm="rl2-$$" ws="$WORK/l2"
   mkdir -p "$ws"; cd "$ws" || return 1
-  # Part 1: the preset's balanced egress, with opencode.ai allowed
-  # explicitly (the preset's allow list omits it). Pin the DNS/allow
-  # path through the broker without depending on the model backend.
-  register_vm "rl2b-$$"
-  "$BIN" run -d --name "rl2b-$$" --ssh-key "$WORK/testkey.pub" -t opencode \
+  register_vm "$vm"
+  # The opencode preset sets egress: balanced, whose allow list
+  # omits opencode.ai; allow it explicitly for the model endpoint.
+  # The free-model backend is occasionally overloaded, so retry
+  # with backoff; a run that never prints PONG is still a failure.
+  "$BIN" run -d --name "$vm" --ssh-key "$WORK/testkey.pub" -t opencode \
     --allow opencode.ai --allow '*.opencode.ai' . >/dev/null 2>&1 || return 1
-  wait_ready "rl2b-$$" || return 1
-  vm_exec "rl2b-$$" -- opencode --version >/dev/null || {
-    echo "L2: opencode --version (balanced) failed" >&2; return 1; }
-  vm_exec "rl2b-$$" -- getent hosts opencode.ai >/dev/null || {
-    echo "L2: DNS for opencode.ai denied under balanced" >&2; return 1; }
-  vm_exec "rl2b-$$" -- curl -fsS --max-time 15 -o /dev/null https://opencode.ai/ \
-    || { echo "L2: https://opencode.ai/ unreachable under balanced" >&2; return 1; }
-  "$BIN" stop "rl2b-$$" >/dev/null 2>&1 || true
-  "$BIN" rm "rl2b-$$" >/dev/null 2>&1 || true
-  # Part 2: the model run with --egress open. The balanced broker
-  # path intermittently ECONNRESETs Bun's fetch to opencode.ai
-  # (curl and python through the same broker are fine; direct
-  # egress works), so the PONG assertion runs direct to isolate
-  # "opencode + big-pickle works in the guest" from broker
-  # flakiness. The free-model backend is also occasionally
-  # overloaded, so retry with backoff; a run that never prints
-  # PONG is still a failure.
-  register_vm "rl2-$$"
-  "$BIN" run -d --name "rl2-$$" --ssh-key "$WORK/testkey.pub" -t opencode \
-    --egress open . >/dev/null 2>&1 || return 1
-  wait_ready "rl2-$$" || return 1
+  wait_ready "$vm" || return 1
+  vm_exec "$vm" -- opencode --version >/dev/null || {
+    echo "L2: opencode --version failed" >&2; return 1; }
   local attempt
   for attempt in 1 2 3; do
-    if vm_exec "rl2-$$" -- timeout 120 opencode run -m opencode/big-pickle \
+    if vm_exec "$vm" -- timeout 120 opencode run -m opencode/big-pickle \
         'Reply with exactly: PONG' 2>/dev/null | grep -q PONG; then
       return 0
     fi

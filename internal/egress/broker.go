@@ -64,6 +64,20 @@ type guestConn struct {
 	pending     []byte // first data, buffered until L7 verification
 	guestDone   atomic.Bool
 	upDone      atomic.Bool
+
+	// Outbound (host -> guest) send buffer: upstream bytes that the
+	// guest has not yet ACKed. Sending beyond the guest's advertised
+	// window drops segments the guest never retransmits-ACKs for,
+	// leaving a permanent hole; flushOutLocked only sends within
+	// the window and onGuestAck retransmits unacked bytes on a
+	// duplicate ACK.
+	outMu      sync.Mutex
+	outBuf     []byte // not-yet-ACKed bytes
+	outBase    uint32 // seq of outBuf[0]
+	outInit    bool   // outBase set (first queueOut)
+	outSent    uint32 // bytes of outBuf already transmitted
+	guestWin   uint32 // last window advertised by the guest
+	finPending bool   // upstream closed; FIN once outBuf drains
 }
 
 type Broker struct {
@@ -411,6 +425,10 @@ func (b *Broker) handleTCP(p ipv4Packet) {
 			ic.guestNext.Store(seg.Seq + 1)
 			ic.established.Store(true)
 			ic.serverSeq.Add(1) // SYN consumed one sequence number
+			// Record the guest's advertised window now: the host
+			// relay may already be buffering data, and the guest
+			// will not send another segment until it sees our ACK.
+			b.onGuestAck(ic, seg)
 			b.sendTCP(p.Dst, p.Src, seg.DstPort, seg.SrcPort, ic.serverSeq.Load(), seg.Seq+1, tcpFlagACK, nil)
 			b.audit.Log("allow", "tcp", p.Dst.String(), int(seg.SrcPort), "", "ingress established")
 		}
@@ -425,6 +443,9 @@ func (b *Broker) handleTCP(p ipv4Packet) {
 	}
 	if seg.Flags&tcpFlagACK != 0 && !c.established.Load() && seg.Ack == c.isn+1 && !c.ingress {
 		c.established.Store(true)
+	}
+	if seg.Flags&tcpFlagACK != 0 {
+		b.onGuestAck(c, seg)
 	}
 	if len(seg.Data) > 0 {
 		b.onData(key, c, p, seg)
@@ -497,6 +518,7 @@ func (b *Broker) onData(key connKey, c *guestConn, p ipv4Packet, seg tcpSegment)
 		c.pending = append(c.pending, seg.Data...)
 		if err := b.verifyFirstData(c); err != nil {
 			if errors.Is(err, errNeedMore) {
+				b.ackGuest(c, p, seg)
 				return
 			}
 			b.audit.Log("deny", "tcp", c.host, int(c.key.destPort), "", err.Error())
@@ -543,6 +565,7 @@ func (b *Broker) onData(key connKey, c *guestConn, p ipv4Packet, seg tcpSegment)
 		}
 		c.pending = nil
 		go b.relayUpstream(c)
+		b.ackGuest(c, p, seg)
 		return
 	}
 	if c.mitmIn != nil {
@@ -550,11 +573,26 @@ func (b *Broker) onData(key connKey, c *guestConn, p ipv4Packet, seg tcpSegment)
 		case c.mitmIn <- seg.Data:
 		default:
 		}
+		b.ackGuest(c, p, seg)
 		return
 	}
 	if c.upstream != nil {
 		_, _ = c.upstream.Write(seg.Data)
 	}
+	b.ackGuest(c, p, seg)
+}
+
+// ackGuest ACKs the guest data just consumed: the guest retransmits
+// unacked segments, which corrupts the upstream stream (duplicate
+// ClientHello records break the TLS handshake).
+func (b *Broker) ackGuest(c *guestConn, p ipv4Packet, seg tcpSegment) {
+	seq := c.serverSeq.Load()
+	c.outMu.Lock()
+	if c.outInit {
+		seq = c.outBase + uint32(len(c.outBuf))
+	}
+	c.outMu.Unlock()
+	b.sendTCP(p.Dst, p.Src, seg.DstPort, seg.SrcPort, seq, c.guestNext.Load(), tcpFlagACK, nil)
 }
 
 func (b *Broker) verifyFirstData(c *guestConn) error {
@@ -580,7 +618,20 @@ func (b *Broker) verifyFirstData(c *guestConn) error {
 			return fmt.Errorf("unparseable ClientHello")
 		}
 		if hasECH {
-			return fmt.Errorf("ECH is not allowed for domain egress rules")
+			// ECH hides the inner SNI, so it cannot be checked
+			// directly. The destination is a Fake-IP, so the
+			// intended host is already known from DNS policy and
+			// the upstream is dialed by that host: forward the
+			// ClientHello unchanged and let the guest and the
+			// server negotiate ECH (or retry without it).
+			// Stripping ECH breaks the client's ECH state
+			// machine, and rejecting it breaks Bun/opencode
+			// fetch entirely. Residual risk: a guest could
+			// spoof the inner SNI to another host on the same
+			// CDN (its built-in ECH configs are public); the
+			// DNS/TCP allow list and the Fake-IP allocation
+			// still bound what it can reach.
+			return nil
 		}
 		if !strings.EqualFold(sni, c.host) {
 			return fmt.Errorf("SNI %q does not match %q", sni, c.host)
@@ -676,18 +727,113 @@ func verifyHTTPBytes(data []byte, host string) error {
 	return nil
 }
 
+// queueOut buffers upstream bytes and sends as much as the guest's
+// advertised window allows; the rest waits for ACKs.
+func (b *Broker) queueOut(c *guestConn, data []byte) {
+	c.outMu.Lock()
+	defer c.outMu.Unlock()
+	if !c.outInit {
+		c.outBase = c.serverSeq.Load()
+		c.outInit = true
+	}
+	c.outBuf = append(c.outBuf, data...)
+	c.serverSeq.Store(c.outBase + uint32(len(c.outBuf)))
+	b.flushOutLocked(c)
+}
+
+// flushOutLocked sends buffered bytes within the guest window.
+// Caller must hold c.outMu.
+func (b *Broker) flushOutLocked(c *guestConn) {
+	// Ingress connections originate from the broker's gateway address
+	// on the broker's ephemeral port; egress connections from the
+	// (Fake-IP) destination address on the destination port.
+	src := c.destIP
+	sport, dport := c.key.destPort, c.key.guestPort
+	if c.ingress {
+		src = gatewayIP
+		sport, dport = c.key.guestPort, c.key.destPort
+	}
+	for uint32(len(c.outBuf)) > c.outSent && c.guestWin > c.outSent {
+		n := uint32(len(c.outBuf)) - c.outSent
+		if avail := c.guestWin - c.outSent; n > avail {
+			n = avail
+		}
+		// Never exceed the guest's 1500-byte MTU (1460 payload):
+		// oversized segments are dropped by the guest kernel and
+		// would never be retransmitted, stalling the connection.
+		if n > 1460 {
+			n = 1460
+		}
+		b.sendTCP(src, guestIP, sport, dport,
+			c.outBase+c.outSent, c.guestNext.Load(), tcpFlagPSH|tcpFlagACK,
+			c.outBuf[c.outSent:c.outSent+n])
+		c.outSent += n
+	}
+	if c.finPending && len(c.outBuf) == 0 {
+		c.finPending = false
+		b.sendTCP(src, guestIP, sport, dport,
+			c.outBase, c.guestNext.Load(), tcpFlagFIN|tcpFlagACK, nil)
+		c.serverSeq.Add(1)
+	}
+}
+
+// onGuestAck tracks the guest's window and ACKs: it drops acked
+// bytes, opens the window for more data, and retransmits the first
+// unacked segment when the guest ACKs without progress (duplicate
+// ACK = a segment was lost).
+func (b *Broker) onGuestAck(c *guestConn, seg tcpSegment) {
+	c.outMu.Lock()
+	defer c.outMu.Unlock()
+	c.guestWin = uint32(seg.Window)
+	if !c.outInit {
+		return
+	}
+	if seg.Ack > c.outBase && seg.Ack <= c.outBase+uint32(len(c.outBuf)) {
+		drop := seg.Ack - c.outBase
+		c.outBuf = c.outBuf[drop:]
+		c.outBase = seg.Ack
+		if c.outSent > drop {
+			c.outSent -= drop
+		} else {
+			c.outSent = 0
+		}
+		b.flushOutLocked(c)
+		return
+	}
+	// Duplicate ACK: no progress, unacked data outstanding.
+	if seg.Ack <= c.outBase && c.outSent > 0 && c.guestWin > 0 {
+		n := c.outSent
+		if n > c.guestWin {
+			n = c.guestWin
+		}
+		if n > 1460 {
+			n = 1460
+		}
+		src := c.destIP
+		sport, dport := c.key.destPort, c.key.guestPort
+		if c.ingress {
+			src = gatewayIP
+			sport, dport = c.key.guestPort, c.key.destPort
+		}
+		b.sendTCP(src, guestIP, sport, dport,
+			c.outBase, c.guestNext.Load(), tcpFlagPSH|tcpFlagACK,
+			c.outBuf[:n])
+	}
+}
+
 func (b *Broker) relayUpstream(c *guestConn) {
 	buf := make([]byte, 65536)
 	for {
 		n, err := c.upstream.Read(buf)
 		if n > 0 {
-			b.sendTCP(c.destIP, guestIP, c.key.destPort, c.key.guestPort, c.serverSeq.Load(), c.guestNext.Load(), tcpFlagPSH|tcpFlagACK, buf[:n])
-			c.serverSeq.Add(uint32(n))
+			b.queueOut(c, buf[:n])
 		}
 		if err != nil {
 			c.upDone.Store(true)
-			b.sendTCP(c.destIP, guestIP, c.key.destPort, c.key.guestPort, c.serverSeq.Load(), c.guestNext.Load(), tcpFlagFIN|tcpFlagACK, nil)
-			c.serverSeq.Add(1)
+			c.outMu.Lock()
+			c.finPending = true
+			b.flushOutLocked(c)
+			c.outMu.Unlock()
 			if c.guestDone.Load() {
 				b.closeConn(c.key, c)
 			}
@@ -936,8 +1082,7 @@ func (b *Broker) startIngress(hostConn net.Conn, f Forward) {
 			if err != nil || n == 0 {
 				return
 			}
-			b.sendTCP(gatewayIP, guestIP, srcPort, c.key.destPort, c.serverSeq.Load(), c.guestNext.Load(), tcpFlagPSH|tcpFlagACK, buf[:n])
-			c.serverSeq.Add(uint32(n))
+			b.queueOut(c, buf[:n])
 		}
 	}()
 }
