@@ -33,10 +33,11 @@ import (
 // package layout), with a small, unit-testable L3/L4 implementation.
 
 var (
-	gatewayIP = net.ParseIP("10.0.2.2").To4()
-	dnsIP     = net.ParseIP("10.0.2.3").To4()
-	guestIP   = net.ParseIP("10.0.2.15").To4()
-	brokerMAC = [6]byte{0x52, 0x54, 0x00, 0x12, 0x34, 0x56}
+	gatewayIP      = net.ParseIP("10.0.2.2").To4()
+	dnsIP          = net.ParseIP("10.0.2.3").To4()
+	hostServiceIP  = net.ParseIP("10.0.2.100").To4()
+	guestIP        = net.ParseIP("10.0.2.15").To4()
+	brokerMAC      = [6]byte{0x52, 0x54, 0x00, 0x12, 0x34, 0x56}
 )
 
 var errNeedMore = errors.New("need more bytes for verification")
@@ -218,7 +219,7 @@ func (b *Broker) handleFrame(raw []byte) {
 		if !ok || op != 1 { // request only
 			return
 		}
-		if targetIP.Equal(gatewayIP) || targetIP.Equal(dnsIP) {
+		if targetIP.Equal(gatewayIP) || targetIP.Equal(dnsIP) || targetIP.Equal(hostServiceIP) {
 			b.writeFrame(buildEthernet(f.Src, brokerMAC, etherTypeARP,
 				buildARPReply(brokerMAC, targetIP, senderMAC, net.ParseIP("10.0.2.15").To4())))
 		}
