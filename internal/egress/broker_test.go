@@ -223,7 +223,7 @@ func buildDNSQuery(t *testing.T, name string, qtype uint16) []byte {
 }
 
 func TestBrokerWindowScalingNegotiated(t *testing.T) {
-	_, guest := newTestBroker(t, []string{"127.0.0.0/8:18080"}, nil)
+	br, guest := newTestBroker(t, []string{"127.0.0.0/8:18080"}, nil)
 	// Guest SYN offering window scale 14 (must clamp to 7).
 	syn := buildTCPWithOpts(testGuestIP, testEchoIP, 40000, testEchoPort, 1000, 0, tcpFlagSYN, 1024, nil, 14, true)
 	writeFrame(t, guest, buildEthernet(brokerMAC, testGuestMAC, etherTypeIPv4,
@@ -234,28 +234,31 @@ func TestBrokerWindowScalingNegotiated(t *testing.T) {
 	if !seg.HasWinShift || seg.WinShift != 7 {
 		t.Fatalf("SYN-ACK window scale = %v shift %d, want true/7 (clamped)", seg.HasWinShift, seg.WinShift)
 	}
-	// Scaled window: a guest ACK with raw window 1024 under shift
-	// 7 must open 1024<<7 of flight, not 1024 bytes.
-	br, guest2 := newTestBroker(t, nil, nil)
+	// The conn created by onSYN must carry the negotiated shift,
+	// and a guest ACK with raw window 1024 must open 1024<<7 of
+	// flight through the same conn (not a hand-built one).
+	key := connKey{guestPort: 40000, destIP: testEchoIP.String(), destPort: testEchoPort}
+	br.mu.Lock()
+	c, ok := br.conns[key]
+	br.mu.Unlock()
+	if !ok {
+		t.Fatal("onSYN did not register the conn")
+	}
+	if c.winShift != 7 {
+		t.Fatalf("conn winShift = %d, want 7", c.winShift)
+	}
 	go func() { // drain the guest end so flushOut writes do not block
 		buf := make([]byte, 65536)
 		for {
-			if _, err := guest2.Read(buf); err != nil {
+			if _, err := guest.Read(buf); err != nil {
 				return
 			}
 		}
 	}()
-	c := &guestConn{
-		key:    connKey{guestPort: 40001, destIP: testEchoIP.String(), destPort: testEchoPort},
-		destIP: testEchoIP, isn: 2000, winShift: 7,
-	}
-	c.serverSeq.Store(2001)
-	br.conns[c.key] = c
-	br.onGuestAck(c, tcpSegment{Flags: tcpFlagACK, Ack: 2001, Window: 1024})
+	br.onGuestAck(c, tcpSegment{Flags: tcpFlagACK, Ack: seg.Seq + 1, Window: 1024})
 	if c.guestWin != 1024<<7 {
 		t.Fatalf("guestWin = %d, want %d", c.guestWin, 1024<<7)
 	}
-	_ = guest2
 	// Queue 200 KiB: with scaling, flushOut sends >64 KiB at once.
 	data := make([]byte, 200*1024)
 	br.queueOut(c, data)
@@ -337,6 +340,51 @@ func TestBrokerTCPToCIDRServer(t *testing.T) {
 	seg = readDataFrame(t, guest)
 	if string(seg.Data) != "hello" {
 		t.Fatalf("echoed data = %q, want %q", seg.Data, "hello")
+	}
+}
+
+func TestFlushOutMACOrder(t *testing.T) {
+	br := &Broker{
+		policy:  &Policy{VM: "testvm"},
+		fakeIP:  NewFakeIPAllocator(),
+		checkIP: func(net.IP) error { return nil },
+		conns:   map[connKey]*guestConn{},
+	}
+	guest, brokerEnd := net.Pipe()
+	br.conn = brokerEnd
+	guestMAC := [6]byte{0x52, 0x54, 0x00, 0xaa, 0xbb, 0xcc}
+	br.learnMAC(guestMAC)
+	c := &guestConn{
+		key: connKey{guestPort: 40000, destIP: testEchoIP.String(), destPort: testEchoPort},
+		destIP: testEchoIP, isn: 1000,
+	}
+	c.serverSeq.Store(1001)
+	c.outInit = true
+	c.outBase = 1001
+	c.guestWin = 1 << 20
+	br.conns[c.key] = c
+	done := make(chan ethernetFrame, 1)
+	go func() {
+		var prefix [4]byte
+		_, _ = io.ReadFull(guest, prefix[:])
+		buf := make([]byte, binary.BigEndian.Uint32(prefix[:]))
+		_, _ = io.ReadFull(guest, buf)
+		f, err := parseEthernet(buf)
+		if err == nil {
+			done <- f
+		}
+	}()
+	br.queueOut(c, []byte("hello"))
+	select {
+	case f := <-done:
+		if f.Dst != guestMAC {
+			t.Fatalf("frame dst MAC = %v, want guest MAC %v", f.Dst, guestMAC)
+		}
+		if f.Src != brokerMAC {
+			t.Fatalf("frame src MAC = %v, want broker MAC %v", f.Src, brokerMAC)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("no frame received")
 	}
 }
 

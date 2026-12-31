@@ -102,7 +102,11 @@ def one():
         while left > 0:
             part = bytes(((i * 31 + 7) % 256) for i in range(min(65536, left)))
             s.sendall(part); left -= len(part)
-        resp = s.recv(3)
+        resp = b""
+        while len(resp) < 3:
+            d = s.recv(3 - len(resp))
+            if not d: break
+            resp += d
         el = time.monotonic() - t0
         s.close()
         return el if resp == b"OK\n" else None
@@ -272,13 +276,18 @@ for mode in D U; do
 done
 # TTFB (single stream)
 dvals=(); bvals=()
+ttfb_ok=1
 for _ in $(seq 1 "$BENCH_REPS"); do
-  r=$(measure bench-direct T "$HOST_IP" 1) || { echo "FAIL: direct TTFB"; FAIL=1; break; }
-  dvals+=("$(echo "$r" | sed -n 's/.*ttfb_ms=\([0-9.]*\).*/\1/p')")
-  r=$(measure bench-broker T 10.0.2.100 1) || { echo "FAIL: broker TTFB"; FAIL=1; break; }
-  bvals+=("$(echo "$r" | sed -n 's/.*ttfb_ms=\([0-9.]*\).*/\1/p')")
+  r=$(measure bench-direct T "$HOST_IP" 1) || { echo "FAIL: direct TTFB"; FAIL=1; ttfb_ok=0; break; }
+  dv=$(echo "$r" | sed -n 's/.*ttfb_ms=\([0-9.]*\).*/\1/p')
+  [ -n "$dv" ] || { echo "FAIL: direct TTFB (no RESULT)"; FAIL=1; ttfb_ok=0; break; }
+  dvals+=("$dv")
+  r=$(measure bench-broker T 10.0.2.100 1) || { echo "FAIL: broker TTFB"; FAIL=1; ttfb_ok=0; break; }
+  bv=$(echo "$r" | sed -n 's/.*ttfb_ms=\([0-9.]*\).*/\1/p')
+  [ -n "$bv" ] || { echo "FAIL: broker TTFB (no RESULT)"; FAIL=1; ttfb_ok=0; break; }
+  bvals+=("$bv")
 done
-if [ "${#dvals[@]}" -eq "$BENCH_REPS" ]; then
+if [ "$ttfb_ok" -eq 1 ] && [ "${#dvals[@]}" -eq "$BENCH_REPS" ] && [ "${#bvals[@]}" -eq "$BENCH_REPS" ]; then
   dm=$(median "${dvals[@]}"); bm=$(median "${bvals[@]}")
   ov=$(python3 -c "print(f'{100*(1 - $dm/$bm):.1f}')")
   printf '%-8s %-9s %-7s %12s %12s %8s%% %12s %12s\n' "ttfb" "T" "1" "-" "-" "$ov" "$dm" "$bm"

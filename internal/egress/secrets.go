@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 )
@@ -80,6 +81,12 @@ func (b *Broker) BindingsForHost(host string) []SecretBinding {
 	var out []SecretBinding
 	for _, s := range b.secrets {
 		for _, h := range s.Hosts {
+			// Host entries may carry a port ("secret.test:18443");
+			// binding is by host name, the port comes from the
+			// guest connection.
+			if name, _, err := net.SplitHostPort(h); err == nil {
+				h = name
+			}
 			if strings.EqualFold(h, host) {
 				out = append(out, s)
 				break
@@ -91,6 +98,9 @@ func (b *Broker) BindingsForHost(host string) []SecretBinding {
 
 func hostBound(s SecretBinding, host string) bool {
 	for _, h := range s.Hosts {
+		if name, _, err := net.SplitHostPort(h); err == nil {
+			h = name
+		}
 		if strings.EqualFold(h, host) {
 			return true
 		}

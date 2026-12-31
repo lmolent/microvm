@@ -364,6 +364,33 @@ func (b *Broker) handleUDPEgress(p ipv4Packet, u udpPacket) {
 		b.audit.Log("deny", "udp", host, int(u.DstPort), "", "destination not in egress_udp_allow")
 		return
 	}
+	// host_services: 10.0.2.100:<port> dials the host loopback
+	// directly (explicit opt-in, fail-closed IP check skipped,
+	// mirroring the TCP host_services path).
+	if p.Dst.Equal(hostServiceIP) {
+		up, err := net.DialUDP("udp", nil, &net.UDPAddr{IP: net.ParseIP("127.0.0.1").To4(), Port: int(u.DstPort)})
+		if err != nil {
+			return
+		}
+		if _, err := up.Write(u.Data); err != nil {
+			up.Close()
+			return
+		}
+		b.audit.Log("allow", "udp", host, int(u.DstPort), "", "")
+		go func() {
+			defer up.Close()
+			buf := make([]byte, 65536)
+			_ = up.SetReadDeadline(time.Now().Add(10 * time.Second))
+			for {
+				n, err := up.Read(buf)
+				if err != nil || n == 0 {
+					return
+				}
+				b.sendIP(p.Dst, p.Src, protoUDP, buildUDP(p.Dst, p.Src, u.DstPort, u.SrcPort, buf[:n]))
+			}
+		}()
+		return
+	}
 	addrs, err := net.DefaultResolver.LookupIPAddr(context.Background(), host)
 	if err != nil || len(addrs) == 0 {
 		return
@@ -469,8 +496,9 @@ func (b *Broker) onSYN(key connKey, p ipv4Packet, seg tcpSegment) {
 	b.mu.Lock()
 	if c, ok := b.conns[key]; ok && !c.ingress {
 		b.mu.Unlock()
-		// Retransmitted SYN: resend SYN-ACK.
-		b.sendTCP(p.Dst, p.Src, seg.DstPort, seg.SrcPort, c.isn, seg.Seq+1, tcpFlagSYN|tcpFlagACK, nil)
+		// Retransmitted SYN: resend SYN-ACK (with window scaling,
+		// so a guest that missed the first one still negotiates).
+		b.sendTCPWithOpts(p.Dst, p.Src, seg.DstPort, seg.SrcPort, c.isn, seg.Seq+1, tcpFlagSYN|tcpFlagACK, nil, c.winShift, c.winShift > 0)
 		return
 	}
 	b.mu.Unlock()
@@ -489,7 +517,12 @@ func (b *Broker) onSYN(key connKey, p ipv4Packet, seg tcpSegment) {
 	}
 	// host_services: 10.0.2.100:<port> dials the host loopback service
 	// (explicit opt-in, so the fail-closed IP check does not apply).
+	// Match by destination IP too: guests reach the service via a
+	// Fake-IP name (host == "secret.test"), not the literal IP.
 	_, isHostService := b.policy.HostServicePort(host, int(seg.DstPort))
+	if !isHostService && p.Dst.Equal(hostServiceIP) {
+		_, isHostService = b.policy.HostServicePort(p.Dst.String(), int(seg.DstPort))
+	}
 	if !isHostService && !b.policy.Learn() && !b.policy.Allowed(host, int(seg.DstPort)) {
 		b.sendTCP(p.Dst, p.Src, seg.DstPort, seg.SrcPort, 0, seg.Seq+1, tcpFlagRST|tcpFlagACK, nil)
 		b.audit.Log("deny", "tcp", host, int(seg.DstPort), "", "destination not in egress policy")
@@ -542,13 +575,15 @@ func (b *Broker) onData(key connKey, c *guestConn, p ipv4Packet, seg tcpSegment)
 			b.closeConn(key, c)
 			return
 		}
-		// verified: secret-bound hosts go through selective TLS MITM;
-		// everything else is a raw TCP passthrough.
-		if c.key.destPort == 443 && len(b.BindingsForHost(c.host)) > 0 {
+		// verified: secret-bound hosts go through selective TLS MITM
+		// (any port); host_services connections are gated here and
+		// bound by SNI inside handleMITM. Everything else is a raw
+		// TCP passthrough.
+		if (c.hostService && len(b.secrets) > 0) || len(b.BindingsForHost(c.host)) > 0 {
 			c.verified = true
 			gc := &guestFrameConn{b: b, c: c, in: make(chan []byte, 64)}
 			c.mitmIn = gc.in
-			go b.handleMITM(gc, c.host)
+			go b.handleMITM(gc, c.host, int(c.key.destPort), c.hostService)
 			if len(c.pending) > 0 {
 				gc.in <- c.pending
 				c.pending = nil
@@ -585,8 +620,12 @@ func (b *Broker) onData(key connKey, c *guestConn, p ipv4Packet, seg tcpSegment)
 		return
 	}
 	if c.mitmIn != nil {
+		// Copy: seg.Data aliases the frameLoop's reused buffer,
+		// which the next ReadFull overwrites while the MITM
+		// goroutine may still be reading it.
+		data := append([]byte(nil), seg.Data...)
 		select {
-		case c.mitmIn <- seg.Data:
+		case c.mitmIn <- data:
 		default:
 		}
 		b.ackGuest(c, p, seg)
@@ -759,7 +798,6 @@ func (b *Broker) queueOut(c *guestConn, data []byte) {
 
 // flushOutLocked sends buffered bytes within the guest window.
 // Caller must hold c.outMu.
-// flushOutLocked sends buffered bytes within the guest window.
 // Segments are batched into a single conn.Write (each frame still
 // gets its own 4-byte length prefix, as the stream netdev
 // requires). Caller must hold c.outMu.
@@ -787,7 +825,7 @@ func (b *Broker) flushOutLocked(c *guestConn) {
 		}
 		frameStart := len(batch)
 		batch = append(batch, 0, 0, 0, 0) // length prefix placeholder
-		batch = appendTCPFrame(batch, b.guestMACOrBroadcast(), brokerMAC, src, guestIP, sport, dport,
+		batch = appendTCPFrame(batch, brokerMAC, b.guestMACOrBroadcast(), src, guestIP, sport, dport,
 			c.outBase+c.outSent, c.guestNext.Load(), tcpFlagPSH|tcpFlagACK, 65535, b.nextID(),
 			c.outBuf[c.outSent:c.outSent+n])
 		binary.BigEndian.PutUint32(batch[frameStart:frameStart+4], uint32(len(batch)-frameStart-4))
@@ -890,13 +928,15 @@ func (b *Broker) onFIN(key connKey, c *guestConn, p ipv4Packet, seg tcpSegment) 
 		return
 	}
 	c.guestDone.Store(true)
-	b.sendTCP(p.Dst, p.Src, seg.DstPort, seg.SrcPort, c.serverSeq.Load(), seg.Seq+1, tcpFlagFIN|tcpFlagACK, nil)
-	c.serverSeq.Add(1)
 	if c.upstream != nil {
 		if cw, ok := c.upstream.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
 		}
 	}
+	// Do not echo FIN to the guest yet: upstream data may still be
+	// in flight, and a premature FIN makes the guest drop it.
+	// relayUpstream sends the FIN once the upstream closes and
+	// the send buffer drains (finPending in flushOutLocked).
 	if c.upDone.Load() {
 		b.closeConn(key, c)
 	}

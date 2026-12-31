@@ -21,23 +21,60 @@ stop_targets() {
 }
 
 # --- E1: MITM secret substitution --------------------------------------------
-# MITM is 443-only (validation and upstream dial both pin 443), and
-# the host cannot bind 443 unprivileged, so the secret-bound host is
-# httpbin.org (echoes request headers as JSON).
+# Local HTTPS server on 127.0.0.1:18443 (cert for secret.test),
+# reached via host_services; MITM dials the loopback directly.
 s_E1() {
-  local d="$WORK/mitm"
+  local d="$WORK/mitm" cap="$WORK/capture.txt"
   mkdir -p "$d"; cd "$d" || return 1
-  cat > microvm.yaml <<EOF
+  openssl req -x509 -newkey rsa:2048 -keyout "$WORK/server-key.pem" \
+    -out "$WORK/server-cert.pem" -days 1 -nodes -subj "/CN=secret.test" \
+    -addext "subjectAltName=DNS:secret.test" >/dev/null 2>&1 || return 1
+  cat > "$WORK/mitm-server.py" <<'PY'
+import http.server, ssl, sys
+cap = sys.argv[1]
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        with open(cap, "a") as f:
+            f.write(self.headers.get("Authorization", "<none>") + "\n")
+        body = b"ok"
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *a): pass
+srv = http.server.HTTPServer(("127.0.0.1", 18443), H)
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain(sys.argv[2], sys.argv[3])
+srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+srv.serve_forever()
+PY
+  python3 "$WORK/mitm-server.py" "$cap" "$WORK/server-cert.pem" "$WORK/server-key.pem" \
+    >"$WORK/mitm-server.log" 2>&1 &
+  TARGET_PIDS+=($!)
+  for _ in $(seq 1 20); do
+    curl -sk --max-time 2 -o /dev/null https://127.0.0.1:18443/ 2>/dev/null && break
+    sleep 0.2
+  done
+  # The VM lives in the global config: ca_certs and egress_secrets
+  # host entries are host-facing and stripped from project configs.
+  cat > "$XDG_CONFIG_HOME/microvm/config.yaml" <<EOF
 version: 1
 defaults:
   base: debian
+  ssh:
+    user: guest
+    port: auto
+    keys:
+      - $WORK/testkey.pub
 vms:
   mitm-vm:
     use: []
     egress: balanced
-    egress_allow: [httpbin.org]
+    host_services: [10.0.2.100:18443]
+    egress_allow: [secret.test:18443]
     egress_secrets:
-      TEST_TOKEN: [httpbin.org]
+      TEST_TOKEN: [secret.test:18443]
+    ca_certs: [$WORK/server-cert.pem]
     shared: $d
 EOF
   register_vm mitm-vm
@@ -46,23 +83,41 @@ EOF
   wait_ready mitm-vm || return 1
   # exec injects the placeholder as $TEST_TOKEN; the broker must
   # substitute the real secret before the request leaves the host.
-  local out
-  out=$(vm_exec mitm-vm -- sh -c 'curl -sk --max-time 20 -H "Authorization: $TEST_TOKEN" https://httpbin.org/headers' 2>/dev/null) || {
-    echo "E1: curl to httpbin failed" >&2; return 1; }
-  echo "$out" | grep -q "real-secret-value-123" || {
-    echo "E1: httpbin did not echo the real secret" >&2
-    echo "$out" >&2 | head -12
+  # Two requests, each on its own connection.
+  for _ in 1 2; do
+    # --resolve keeps the SNI secret.test while dialing the
+    # host_services address 10.0.2.100 (host loopback).
+    vm_exec mitm-vm -- sh -c 'curl -sk --max-time 15 --resolve secret.test:18443:10.0.2.100 -H "Authorization: $TEST_TOKEN" https://secret.test:18443/ | grep -q ok' || {
+      echo "E1: curl to secret.test failed" >&2; return 1; }
+  done
+  grep -c "real-secret-value-123" "$cap" | grep -q "^2$" || {
+    echo "E1: host server did not receive the real secret twice" >&2
+    cat "$cap" >&2 2>/dev/null || true
     return 1; }
-  if echo "$out" | grep -q "microvm_ph_"; then
-    echo "E1: placeholder leaked to httpbin" >&2; return 1
+  if grep -q "microvm_ph_" "$cap"; then
+    echo "E1: placeholder leaked to the host server" >&2; return 1
   fi
   return 0
 }
 
-# --- E2: UDP allow (NTP) and drop ----------------------------------------------
+# --- E2: UDP allow (echo) and drop ----------------------------------------------
+# Local UDP echo server on 127.0.0.1:19090, reached via
+# host_services (10.0.2.100), which dials the loopback directly.
 s_E2() {
   local d="$WORK/udp"
   mkdir -p "$d"; cd "$d" || return 1
+  cat > "$WORK/udp-echo.py" <<'PY'
+import socket
+srv = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", 19090))
+while True:
+    data, addr = srv.recvfrom(65536)
+    srv.sendto(b"echo:" + data, addr)
+PY
+  python3 "$WORK/udp-echo.py" >"$WORK/udp-echo.log" 2>&1 &
+  TARGET_PIDS+=($!)
+  sleep 0.5
   cat > microvm.yaml <<EOF
 version: 1
 defaults:
@@ -71,41 +126,32 @@ vms:
   udp-vm:
     use: []
     egress: balanced
-    # DNSAllowed consults egress_allow, so the name must be listed
-    # there for the guest to resolve it at all.
-    egress_allow: [pool.ntp.org]
+    host_services: [10.0.2.100:19090]
     egress_udp: true
-    egress_udp_allow: [pool.ntp.org:123]
+    egress_udp_allow: [10.0.2.100:19090]
     shared: $d
 EOF
   register_vm udp-vm
   "$BIN" run -d --name udp-vm . >/dev/null 2>&1 || return 1
   wait_ready udp-vm || return 1
-  # Allowed: NTP request to pool.ntp.org:123 must get a 48-byte reply.
   vm_exec udp-vm -- python3 -c "
-import socket, time
-pkt = bytes([0x23]) + bytes(47)
-for _ in range(3):
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(5)
-    s.sendto(pkt, ('pool.ntp.org', 123))
-    try:
-        d, _ = s.recvfrom(64)
-        assert len(d) == 48, len(d)
-        s.close(); break
-    except Exception:
-        s.close(); time.sleep(1)
-else:
-    raise SystemExit('no NTP reply')
-" || { echo "E2: allowed UDP (NTP) got no reply" >&2; return 1; }
-  # Disallowed: UDP to a non-allowed port must get no reply.
-  if vm_exec udp-vm -- timeout 4 python3 -c "
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(5)
+s.sendto(b'ping-123', ('10.0.2.100', 19090))
+d, _ = s.recvfrom(64)
+assert d == b'echo:ping-123', d
+" || { echo "E2: allowed UDP got no echo" >&2; return 1; }
+  # Disallowed: UDP to a non-allowed port must time out (not error).
+  vm_exec udp-vm -- python3 -c "
 import socket
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(3)
-s.sendto(bytes(48), ('pool.ntp.org', 9999))
-s.recvfrom(64)
-" 2>/dev/null; then
-    echo "E2: disallowed UDP port got a reply" >&2; return 1
-  fi
+s.sendto(b'ping-123', ('10.0.2.100', 19091))
+try:
+    s.recvfrom(64)
+    raise SystemExit('unexpected reply on disallowed port')
+except socket.timeout:
+    pass
+" || { echo "E2: disallowed UDP port did not time out as expected" >&2; return 1; }
   return 0
 }
 
@@ -139,8 +185,22 @@ s_E4() {
   head -c 10485760 /dev/zero | tr '\0' 'A' > "$ws/big.bin"
   local want
   want=$(sha256sum "$ws/big.bin" | cut -d' ' -f1)
+  # Broker mode: forwards are served by the broker's ingress path,
+  # not QEMU hostfwd.
+  cat > microvm.yaml <<EOF
+version: 1
+defaults:
+  base: debian
+vms:
+  $vm:
+    use: []
+    egress: balanced
+    forwards:
+      - "18099:18080"
+    shared: $ws
+EOF
   register_vm "$vm"
-  "$BIN" run -d --name "$vm" --ssh-key "$WORK/testkey.pub" -p 18099:18080 . >/dev/null 2>&1 || return 1
+  "$BIN" run -d --name "$vm" . >/dev/null 2>&1 || return 1
   wait_ready "$vm" || return 1
   vm_exec "$vm" -- sh -c 'nohup python3 -m http.server 18080 --bind 0.0.0.0 --directory "$PWD" >/tmp/http.log 2>&1 & sleep 1' || return 1
   curl -fsS --max-time 60 http://127.0.0.1:18099/big.bin -o "$WORK/big-dl.bin" || return 1
@@ -182,16 +242,27 @@ PY
     python3 -c "import socket; s=socket.create_connection(('$HOST_IP', 18095), timeout=2); s.close()" 2>/dev/null && break
     sleep 0.2
   done
+  # Broker mode via host_services: the stream server is on the
+  # host loopback, reached as 10.0.2.100 through the broker.
+  cat > microvm.yaml <<EOF
+version: 1
+defaults:
+  base: debian
+vms:
+  $vm:
+    use: []
+    egress: balanced
+    host_services: [10.0.2.100:18095]
+    shared: $ws
+EOF
   register_vm "$vm"
-  # Direct (slirp) mode: the stream server is on the host LAN IP,
-  # which the broker's fail-closed IP table would block.
-  "$BIN" run -d --name "$vm" --ssh-key "$WORK/testkey.pub" --egress open . >/dev/null 2>&1 || return 1
+  "$BIN" run -d --name "$vm" . >/dev/null 2>&1 || return 1
   wait_ready "$vm" || return 1
   # Guest sends the request, half-closes its write side, and must
   # still receive all 10 chunks in order.
   vm_exec "$vm" -- python3 -c "
 import socket
-s = socket.create_connection(('$HOST_IP', 18095), timeout=20)
+s = socket.create_connection(('10.0.2.100', 18095), timeout=20)
 s.sendall(b'GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n')
 s.shutdown(socket.SHUT_WR)
 data = b''

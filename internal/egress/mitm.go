@@ -37,11 +37,15 @@ func upstreamTLSConfig(paths []string) *tls.Config {
 // host: it signs a leaf with the per-VM CA, substitutes placeholders
 // in HTTP headers, and forwards the request over a real TLS connection
 // to the upstream. Non-HTTP traffic on a bound host is dropped.
-func (b *Broker) handleMITM(guest net.Conn, host string) {
+func (b *Broker) handleMITM(guest net.Conn, host string, port int, hostService bool) {
 	if b.ca == nil {
 		guest.Close()
 		return
 	}
+	// Secret bindings are keyed by the ClientHello SNI, which is
+	// the only reliable host identity when the connection was
+	// reached via a host_services IP (destIP 10.0.2.100).
+	sni := host
 	tlsConn := tls.Server(guest, &tls.Config{
 		// Go does not send SNI for IP-literal hosts; fall back to the
 		// host the connection was verified against.
@@ -49,6 +53,7 @@ func (b *Broker) handleMITM(guest net.Conn, host string) {
 			if hello.ServerName == "" {
 				hello.ServerName = host
 			}
+			sni = hello.ServerName
 			return b.ca.GetCertificate(hello)
 		},
 		MinVersion: tls.VersionTLS12,
@@ -66,15 +71,15 @@ func (b *Broker) handleMITM(guest net.Conn, host string) {
 			return
 		}
 		if req.URL == nil || req.URL.Host == "" {
-			req.URL.Host = host
+			req.URL.Host = sni
 		}
-		bindings := b.BindingsForHost(host)
-		if !SubstituteHeaders(req, host, bindings) {
-			b.audit.Log("secret_leak_blocked", "tcp", host, 443, "", "placeholder for another host")
+		bindings := b.BindingsForHost(sni)
+		if !SubstituteHeaders(req, sni, bindings) {
+			b.audit.Log("secret_leak_blocked", "tcp", sni, port, "", "placeholder for another host")
 			return
 		}
 		if b.oauth != nil {
-			for _, ob := range b.oauth.BindingsForHost(host) {
+			for _, ob := range b.oauth.BindingsForHost(sni) {
 				tok, err := b.oauth.AccessToken(context.Background(), ob.Name)
 				if err != nil {
 					b.audit.Log("deny", "tcp", host, 443, "", "oauth refresh: "+err.Error())
@@ -91,14 +96,26 @@ func (b *Broker) handleMITM(guest net.Conn, host string) {
 				b.audit.Log("secret_injected", "tcp", host, 443, "", "oauth "+ob.Name)
 			}
 		}
-		upstreamCfg := &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}
+		upstreamCfg := &tls.Config{ServerName: sni, MinVersion: tls.VersionTLS12}
 		if b.upstreamTLS != nil {
 			upstreamCfg = b.upstreamTLS.Clone()
-			upstreamCfg.ServerName = host
+			upstreamCfg.ServerName = sni
 		}
 		// Routed secret-bound hosts dial through the gateway (tsnet ->
-		// SOCKS5); unrouted hosts dial directly from the host.
-		raw, err := b.dialRouted(host, b.upstreamPortOr443())
+		// SOCKS5); unrouted hosts dial directly from the host. The
+		// destination port comes from the guest connection (the
+		// upstreamPort test hook wins when set).
+		if b.upstreamPort != 0 {
+			port = b.upstreamPort
+		}
+		var raw net.Conn
+		if hostService {
+			// host_services: dial the host loopback directly,
+			// skipping the fail-closed IP check (explicit opt-in).
+			raw, err = b.dialUpstreamChecked("127.0.0.1", port, false)
+		} else {
+			raw, err = b.dialRouted(sni, port)
+		}
 		if err != nil {
 			b.audit.Log("deny", "tcp", host, 443, "", "upstream dial: "+err.Error())
 			return
@@ -188,9 +205,3 @@ func (g *guestFrameConn) SetDeadline(t time.Time) error      { return nil }
 func (g *guestFrameConn) SetReadDeadline(t time.Time) error  { return nil }
 func (g *guestFrameConn) SetWriteDeadline(t time.Time) error { return nil }
 
-func (b *Broker) upstreamPortOr443() int {
-	if b.upstreamPort != 0 {
-		return b.upstreamPort
-	}
-	return 443
-}

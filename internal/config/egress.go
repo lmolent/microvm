@@ -259,8 +259,15 @@ func validateEgress(name string, s *Spec) error {
 				return fmt.Errorf("VM %q: egress_secrets %s: on_mismatch must be block|passthrough", name, key)
 			}
 			for _, host := range sec.Hosts {
+				// Secret hosts may carry a port (e.g. secret.test:18443);
+				// check the effective policy at that port (default 443).
+				checkHost, checkPort := host, 443
+				if r, err := parseEgressRule(host); err == nil && r.hasPort {
+					checkPort = r.port
+					checkHost = r.host
+				}
 				// learn mode allows everything for observation.
-				if mode != "learn" && (egressRuleMatches(s.EgressDeny, host, 443) || !egressRuleMatches(allow, host, 443)) {
+				if mode != "learn" && (egressRuleMatches(s.EgressDeny, checkHost, checkPort) || !egressRuleMatches(allow, checkHost, checkPort)) {
 					return fmt.Errorf("VM %q: egress_secrets %s: host %s is not allowed by the effective egress policy", name, key, host)
 				}
 			}
