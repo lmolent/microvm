@@ -246,7 +246,7 @@ func TestBrokerWindowScalingNegotiated(t *testing.T) {
 		}
 	}()
 	c := &guestConn{
-		key: connKey{guestPort: 40001, destIP: testEchoIP.String(), destPort: testEchoPort},
+		key:    connKey{guestPort: 40001, destIP: testEchoIP.String(), destPort: testEchoPort},
 		destIP: testEchoIP, isn: 2000, winShift: 7,
 	}
 	c.serverSeq.Store(2001)
@@ -350,7 +350,7 @@ func BenchmarkFlushOut(b *testing.B) {
 	guest, brokerEnd := net.Pipe()
 	br.conn = brokerEnd
 	c := &guestConn{
-		key: connKey{guestPort: 40000, destIP: testEchoIP.String(), destPort: testEchoPort},
+		key:    connKey{guestPort: 40000, destIP: testEchoIP.String(), destPort: testEchoPort},
 		destIP: testEchoIP, isn: 1000,
 	}
 	c.serverSeq.Store(1001)

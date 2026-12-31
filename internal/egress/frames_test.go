@@ -38,7 +38,7 @@ func TestParseTCPWindowScaleOption(t *testing.T) {
 	hdr = append(hdr, 0x80, tcpFlagSYN) // data offset 8 (32-byte header)
 	hdr = binary.BigEndian.AppendUint16(hdr, 64240)
 	hdr = append(hdr, 0, 0, 0, 0)
-	hdr = append(hdr, 2, 4, 0x05, 0xb4) // MSS 1460
+	hdr = append(hdr, 2, 4, 0x05, 0xb4)       // MSS 1460
 	hdr = append(hdr, 8, 3, 5, 1, 1, 1, 1, 1) // window_scale 5 + nop padding to 32
 	binary.BigEndian.PutUint16(hdr[16:18], tcpUDPChecksum(net.ParseIP("10.0.2.15").To4(), net.ParseIP("10.0.2.2").To4(), protoTCP, hdr))
 	parsed, err = parseTCP(net.ParseIP("10.0.2.15").To4(), net.ParseIP("10.0.2.2").To4(), hdr)
