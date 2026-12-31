@@ -93,7 +93,7 @@ def one():
         el = time.monotonic() - t0
         exp = hashlib.sha256(b"".join(bytes(((i * 31 + 7) % 256) for i in range(65536)) for _ in range((nbytes + 65535) // 65536))[:nbytes]).hexdigest()
         if got != nbytes or h.hexdigest() != exp:
-            print(f"RESULT bad bytes={got} expect={nbytes}"); s.close(); return None
+            print(f"RESULT bad bytes={got} expect={nbytes}"); s.close(); sys.exit(1)
         s.close(); return el
     if mode == "U":
         s.sendall(b"U" + nbytes.to_bytes(8, "big"))
@@ -127,11 +127,15 @@ def ttfb():
     return times[len(times) // 2]
 if mode == "T":
     el = one()
-    print(f"RESULT ttfb_ms={el * 1000:.1f}" if el is not None else "RESULT bad")
+    if el is None:
+        print("RESULT bad"); sys.exit(1)
+    print(f"RESULT ttfb_ms={el * 1000:.1f}")
 else:
     if streams == 1:
         el = one()
-        print(f"RESULT bytes={nbytes} elapsed={el} mbs={nbytes / el / 1048576:.2f}" if el else "RESULT bad")
+        if not el:
+            print("RESULT bad"); sys.exit(1)
+        print(f"RESULT bytes={nbytes} elapsed={el} mbs={nbytes / el / 1048576:.2f}")
     else:
         # Threads: socket I/O blocks, so this gives true parallelism
         # without multiprocessing (unavailable in the busybox guest).
@@ -199,16 +203,38 @@ measure() {
     return 0
   fi
   # Parallel streams as separate guest processes (threads serialize
-  # on the GIL in the guest Python client).
-  local start end pids="" ok=1
+  # on the GIL in the guest Python client). Raw ssh via vm_ssh:
+  # parallel `exec` calls fight over the shared ssh.ctl mux socket.
+  local start end pids="" ok=1 i
   start=$(date +%s%N)
-  for _ in $(seq 1 "$streams"); do
-    vm_exec "$vm" -- python3 /tmp/bench-client.py "$mode" "$addr" "$PORT" "$BENCH_BYTES" 1 >/dev/null 2>&1 &
+  for i in $(seq 1 "$streams"); do
+    vm_ssh "$vm" "python3 /tmp/bench-client.py $mode $addr $PORT $BENCH_BYTES 1" \
+      >"$WORK/bench-stream-$i.log" 2>&1 &
     pids="$pids $!"
+    sleep 0.2 # stagger: simultaneous ssh connects fight the hostfwd accept queue
   done
-  for p in $pids; do wait "$p" || ok=0; done
+  local p
+  for p in $pids; do
+    if ! wait "$p"; then
+      # sshd MaxStartups may drop a concurrent connect; retry once.
+      ok=0
+      echo "stream job $p failed; retrying" >&2
+    fi
+  done
+  if [ "$ok" -ne 1 ]; then
+    # One retry pass over the streams whose log has no RESULT.
+    for i in $(seq 1 "$streams"); do
+      grep -q "^RESULT" "$WORK/bench-stream-$i.log" 2>/dev/null && continue
+      vm_ssh "$vm" "python3 /tmp/bench-client.py $mode $addr $PORT $BENCH_BYTES 1" \
+        >"$WORK/bench-stream-$i.log" 2>&1 || ok=0
+      grep -q "^RESULT" "$WORK/bench-stream-$i.log" 2>/dev/null || ok=0
+    done
+  fi
   end=$(date +%s%N)
-  [ "$ok" -eq 1 ] || return 1
+  if [ "$ok" -ne 1 ]; then
+    for i in $(seq 1 "$streams"); do echo "--- stream $i ---" >&2; cat "$WORK/bench-stream-$i.log" >&2 2>/dev/null; done
+    return 1
+  fi
   python3 -c "
 import sys
 el = ($end - $start) / 1e9
@@ -224,14 +250,18 @@ FAIL=0
 printf '%-8s %-9s %-7s %12s %12s %9s %12s %12s\n' "cell" "direction" "streams" "direct" "broker" "overhead" "ttfb-direct" "ttfb-broker"
 for mode in D U; do
   for streams in 1 4; do
-    dvals=(); bvals=()
+    dvals=(); bvals=(); cell_ok=1
     for _ in $(seq 1 "$BENCH_REPS"); do
-      r=$(measure bench-direct "$mode" "$HOST_IP" "$streams") || { echo "FAIL: direct $mode x$streams"; FAIL=1; break; }
-      dvals+=("$(echo "$r" | sed -n 's/.*mbs=\([0-9.]*\).*/\1/p')")
-      r=$(measure bench-broker "$mode" 10.0.2.100 "$streams") || { echo "FAIL: broker $mode x$streams"; FAIL=1; break; }
-      bvals+=("$(echo "$r" | sed -n 's/.*mbs=\([0-9.]*\).*/\1/p')")
+      r=$(measure bench-direct "$mode" "$HOST_IP" "$streams") || { echo "FAIL: direct $mode x$streams"; FAIL=1; cell_ok=0; break; }
+      dv=$(echo "$r" | sed -n 's/.*mbs=\([0-9.]*\).*/\1/p')
+      [ -n "$dv" ] || { echo "FAIL: direct $mode x$streams (no RESULT)"; FAIL=1; cell_ok=0; break; }
+      dvals+=("$dv")
+      r=$(measure bench-broker "$mode" 10.0.2.100 "$streams") || { echo "FAIL: broker $mode x$streams"; FAIL=1; cell_ok=0; break; }
+      bv=$(echo "$r" | sed -n 's/.*mbs=\([0-9.]*\).*/\1/p')
+      [ -n "$bv" ] || { echo "FAIL: broker $mode x$streams (no RESULT)"; FAIL=1; cell_ok=0; break; }
+      bvals+=("$bv")
     done
-    [ "${#dvals[@]}" -eq "$BENCH_REPS" ] || continue
+    [ "$cell_ok" -eq 1 ] && [ "${#dvals[@]}" -eq "$BENCH_REPS" ] && [ "${#bvals[@]}" -eq "$BENCH_REPS" ] || continue
     dm=$(median "${dvals[@]}"); bm=$(median "${bvals[@]}")
     ov=$(python3 -c "print(f'{100*(1 - $bm/$dm):.1f}')")
     dir=$([ "$mode" = D ] && echo download || echo upload)

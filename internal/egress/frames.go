@@ -294,9 +294,11 @@ func buildTCPWithOpts(src, dst net.IP, sport, dport uint16, seq, ack uint32, fla
 	out[12] = 0x50
 	out[13] = flags
 	binary.BigEndian.PutUint16(out[14:16], window)
+	// The initial 20 bytes already hold the checksum (16-17) and
+	// urgent pointer (18-19) placeholders; options follow them.
 	if hasWinShift {
 		out = append(out, 8, 3, winShift, 1) // window_scale + nop pad
-		out[12] = 0x60                        // data offset 6 (24-byte header)
+		out[12] = 0x60                       // data offset 6 (24-byte header)
 	}
 	out = append(out, payload...)
 	binary.BigEndian.PutUint16(out[16:18], tcpUDPChecksum(src, dst, protoTCP, out))
