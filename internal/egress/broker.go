@@ -453,12 +453,6 @@ func (b *Broker) handleTCP(p ipv4Packet) {
 		ic, ok := b.conns[ingKey]
 		b.mu.Unlock()
 		if ok && ic.ingress && !ic.established.Load() {
-			if seg.HasWinShift && seg.WinShift > 0 {
-				ic.winShift = seg.WinShift
-				if ic.winShift > 7 {
-					ic.winShift = 7
-				}
-			}
 			ic.guestNext.Store(seg.Seq + 1)
 			ic.established.Store(true)
 			ic.serverSeq.Add(1) // SYN consumed one sequence number
@@ -498,7 +492,7 @@ func (b *Broker) onSYN(key connKey, p ipv4Packet, seg tcpSegment) {
 		b.mu.Unlock()
 		// Retransmitted SYN: resend SYN-ACK (with window scaling,
 		// so a guest that missed the first one still negotiates).
-		b.sendTCPWithOpts(p.Dst, p.Src, seg.DstPort, seg.SrcPort, c.isn, seg.Seq+1, tcpFlagSYN|tcpFlagACK, nil, c.winShift, c.winShift > 0)
+		b.sendTCP(p.Dst, p.Src, seg.DstPort, seg.SrcPort, c.isn, seg.Seq+1, tcpFlagSYN|tcpFlagACK, nil)
 		return
 	}
 	b.mu.Unlock()
@@ -532,18 +526,12 @@ func (b *Broker) onSYN(key connKey, p ipv4Packet, seg tcpSegment) {
 		key: key, host: host, destIP: p.Dst, hostService: isHostService,
 		isn: uint32(time.Now().UnixNano()&0xffffffff) | 1,
 	}
-	if seg.HasWinShift && seg.WinShift > 0 {
-		c.winShift = seg.WinShift
-		if c.winShift > 7 {
-			c.winShift = 7
-		}
-	}
 	c.guestNext.Store(seg.Seq + 1)
 	c.serverSeq.Store(c.isn)
 	b.mu.Lock()
 	b.conns[key] = c
 	b.mu.Unlock()
-	b.sendTCPWithOpts(p.Dst, p.Src, seg.DstPort, seg.SrcPort, c.isn, seg.Seq+1, tcpFlagSYN|tcpFlagACK, nil, c.winShift, c.winShift > 0)
+	b.sendTCP(p.Dst, p.Src, seg.DstPort, seg.SrcPort, c.isn, seg.Seq+1, tcpFlagSYN|tcpFlagACK, nil)
 	c.serverSeq.Add(1) // SYN consumed one sequence number
 }
 
@@ -1142,7 +1130,7 @@ func (b *Broker) startIngress(hostConn net.Conn, f Forward) {
 	b.mu.Lock()
 	b.conns[key] = c
 	b.mu.Unlock()
-	b.sendTCPWithOpts(gatewayIP, guestIP, srcPort, c.key.destPort, c.isn, 0, tcpFlagSYN, nil, 7, true)
+	b.sendTCP(gatewayIP, guestIP, srcPort, c.key.destPort, c.isn, 0, tcpFlagSYN, nil)
 	// host -> guest relay: the client may send its banner/KEXINIT
 	// before the SYN-ACK lands, so wait for establishment first
 	// (data read in the meantime is buffered by the kernel).

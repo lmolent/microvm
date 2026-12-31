@@ -222,21 +222,24 @@ func buildDNSQuery(t *testing.T, name string, qtype uint16) []byte {
 	return data
 }
 
-func TestBrokerWindowScalingNegotiated(t *testing.T) {
+func TestBrokerWindowScalingNotNegotiated(t *testing.T) {
+	// The broker deliberately does not negotiate window scaling:
+	// blasting a scaled window into the guest's receive buffer
+	// stalls transfers, while the unscaled 64 KiB window is
+	// plenty at local RTTs. A guest SYN offering a scale must
+	// get a plain SYN-ACK and unscaled window handling.
 	br, guest := newTestBroker(t, []string{"127.0.0.0/8:18080"}, nil)
-	// Guest SYN offering window scale 14 (must clamp to 7).
 	syn := buildTCPWithOpts(testGuestIP, testEchoIP, 40000, testEchoPort, 1000, 0, tcpFlagSYN, 1024, nil, 14, true)
 	writeFrame(t, guest, buildEthernet(brokerMAC, testGuestMAC, etherTypeIPv4,
 		buildIPv4(testGuestIP, testEchoIP, protoTCP, 10, syn)))
 	synAck := readFrame(t, guest)
 	p, _ := parseIPv4(synAck.Payload)
 	seg, _ := parseTCP(p.Src, p.Dst, p.Data)
-	if !seg.HasWinShift || seg.WinShift != 7 {
-		t.Fatalf("SYN-ACK window scale = %v shift %d, want true/7 (clamped)", seg.HasWinShift, seg.WinShift)
+	if seg.HasWinShift {
+		t.Fatalf("SYN-ACK offered window scale (shift %d), want none", seg.WinShift)
 	}
-	// The conn created by onSYN must carry the negotiated shift,
-	// and a guest ACK with raw window 1024 must open 1024<<7 of
-	// flight through the same conn (not a hand-built one).
+	// The conn created by onSYN must not scale the guest window:
+	// a raw window of 1024 stays 1024.
 	key := connKey{guestPort: 40000, destIP: testEchoIP.String(), destPort: testEchoPort}
 	br.mu.Lock()
 	c, ok := br.conns[key]
@@ -244,29 +247,12 @@ func TestBrokerWindowScalingNegotiated(t *testing.T) {
 	if !ok {
 		t.Fatal("onSYN did not register the conn")
 	}
-	if c.winShift != 7 {
-		t.Fatalf("conn winShift = %d, want 7", c.winShift)
+	if c.winShift != 0 {
+		t.Fatalf("conn winShift = %d, want 0 (no scaling)", c.winShift)
 	}
-	go func() { // drain the guest end so flushOut writes do not block
-		buf := make([]byte, 65536)
-		for {
-			if _, err := guest.Read(buf); err != nil {
-				return
-			}
-		}
-	}()
 	br.onGuestAck(c, tcpSegment{Flags: tcpFlagACK, Ack: seg.Seq + 1, Window: 1024})
-	if c.guestWin != 1024<<7 {
-		t.Fatalf("guestWin = %d, want %d", c.guestWin, 1024<<7)
-	}
-	// Queue 200 KiB: with scaling, flushOut sends >64 KiB at once.
-	data := make([]byte, 200*1024)
-	br.queueOut(c, data)
-	c.outMu.Lock()
-	sent := c.outSent
-	c.outMu.Unlock()
-	if sent <= 64*1024 {
-		t.Fatalf("outSent = %d, want >64 KiB with window scaling", sent)
+	if c.guestWin != 1024 {
+		t.Fatalf("guestWin = %d, want 1024 (unscaled)", c.guestWin)
 	}
 }
 
@@ -355,7 +341,7 @@ func TestFlushOutMACOrder(t *testing.T) {
 	guestMAC := [6]byte{0x52, 0x54, 0x00, 0xaa, 0xbb, 0xcc}
 	br.learnMAC(guestMAC)
 	c := &guestConn{
-		key: connKey{guestPort: 40000, destIP: testEchoIP.String(), destPort: testEchoPort},
+		key:    connKey{guestPort: 40000, destIP: testEchoIP.String(), destPort: testEchoPort},
 		destIP: testEchoIP, isn: 1000,
 	}
 	c.serverSeq.Store(1001)
