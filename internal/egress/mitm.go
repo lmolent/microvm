@@ -204,4 +204,3 @@ func (g *guestFrameConn) RemoteAddr() net.Addr {
 func (g *guestFrameConn) SetDeadline(t time.Time) error      { return nil }
 func (g *guestFrameConn) SetReadDeadline(t time.Time) error  { return nil }
 func (g *guestFrameConn) SetWriteDeadline(t time.Time) error { return nil }
-

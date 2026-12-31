@@ -202,7 +202,10 @@ measure() {
   local out
   "$BIN" cp "$WORK/client.py" "$vm:/tmp/bench-client.py" >/dev/null 2>&1 || return 1
   if [ "$streams" -eq 1 ]; then
-    out=$(vm_exec "$vm" -- python3 /tmp/bench-client.py "$mode" "$addr" "$PORT" "$BENCH_BYTES" 1 2>/dev/null) || return 1
+    out=$(vm_exec "$vm" -- python3 /tmp/bench-client.py "$mode" "$addr" "$PORT" "$BENCH_BYTES" 1 2>"$WORK/bench-single-$vm.err") || {
+      echo "measure $vm $mode x1 failed; client output:" >&2
+      cat "$WORK/bench-single-$vm.err" >&2
+      return 1; }
     echo "$out" | sed -n 's/^RESULT //p'
     return 0
   fi
