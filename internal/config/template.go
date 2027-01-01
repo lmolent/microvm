@@ -148,4 +148,20 @@ vms:
     #     vpn_conf: ~/wg0.conf
     # Hidden commands: 'microvm ssh key', 'microvm ssh config-install',
     # 'microvm patch <vm> [--apply]' (clone-mode workspace diff).
+
+# groups: named run profiles, global config only (project groups: are
+# ignored). Applied when a VM sets group: or is started with
+# microvm run --group <name> . — the auth key comes from the secret
+# store (microvm secret set --group <name> TS_AUTHKEY), never from
+# here. Manage with: microvm group add/ls/show/rm.
+groups:
+  zakaznik1:                       # tailscale group (open egress)
+    egress: open
+    vpn:
+      tailscale:
+        login_server: https://headscale.example
+        accept_routes: true
+  corp:                            # broker group via a gateway VM
+    egress: balanced
+    via: headscale:gw-1
 `
