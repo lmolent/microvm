@@ -17,6 +17,35 @@ import (
 	"net"
 )
 
+func TestBootstrapKeyContentsPreservesStagedKeys(t *testing.T) {
+	boot := t.TempDir()
+	if err := os.WriteFile(filepath.Join(boot, "cli-1700000000.pub"), []byte("ssh-ed25519 STAGED\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(boot, "key0.pub"), []byte("ssh-ed25519 DUP\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := bootstrapKeyContents(boot, []string{"ssh-ed25519 CONFIGURED", "ssh-ed25519 DUP"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"ssh-ed25519 CONFIGURED", "ssh-ed25519 DUP", "ssh-ed25519 STAGED"}
+	if !slices.Equal(got, want) {
+		t.Errorf("bootstrapKeyContents = %v, want %v", got, want)
+	}
+}
+
+func TestBootstrapKeyContentsNoStagedDir(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "absent")
+	got, err := bootstrapKeyContents(missing, []string{"ssh-ed25519 ONLY"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(got, []string{"ssh-ed25519 ONLY"}) {
+		t.Errorf("bootstrapKeyContents = %v, want only configured keys", got)
+	}
+}
+
 func TestResolveTsAuthkeyScopeOrder(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("TS_AUTHKEY", "")

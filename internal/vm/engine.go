@@ -749,3 +749,34 @@ func hasPubKeys(dir string) bool {
 	m, _ := filepath.Glob(filepath.Join(dir, "*.pub"))
 	return len(m) > 0
 }
+
+// bootstrapKeyContents returns the pubkey contents to write into the
+// bootstrap share: the configured keys first, then any keys staged earlier
+// by `ssh key add` (sorted by filename, deduplicated by content). A missing
+// staged dir yields just the configured keys; a read failure is an error.
+func bootstrapKeyContents(bootDir string, keys []string) ([]string, error) {
+	out := make([]string, len(keys))
+	copy(out, keys)
+	seen := make(map[string]bool, len(keys))
+	for _, k := range keys {
+		seen[strings.TrimSpace(k)] = true
+	}
+	staged, err := filepath.Glob(filepath.Join(bootDir, "*.pub"))
+	if err != nil {
+		return nil, err
+	}
+	sort.Strings(staged)
+	for _, f := range staged {
+		b, rerr := os.ReadFile(f)
+		if rerr != nil {
+			return nil, fmt.Errorf("staged ssh key %s: %w", f, rerr)
+		}
+		k := strings.TrimSpace(string(b))
+		if k == "" || seen[k] {
+			continue
+		}
+		seen[k] = true
+		out = append(out, k)
+	}
+	return out, nil
+}

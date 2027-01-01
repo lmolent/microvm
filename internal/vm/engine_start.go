@@ -25,6 +25,7 @@ import (
 	"microvm/internal/qemu"
 	"microvm/internal/recipe"
 	"microvm/internal/secrets"
+	"microvm/internal/sshkey"
 	"microvm/internal/virtiofs"
 )
 
@@ -180,21 +181,16 @@ func (e *Engine) prepareArtifacts(w *startWork) error {
 		return err
 	}
 
-	// SSH keys: auto-detect ~/.ssh/*.pub when none are configured.
+	// SSH keys: microvm's own global keypair when none are configured
+	// (explicit --ssh-key / ssh.keys win). The private key never leaves the
+	// host; only the .pub is injected via the hostbootstrap share.
 	keys := vm.SSH.Keys
 	if len(keys) == 0 {
-		if home, herr := os.UserHomeDir(); herr == nil {
-			if entries, rerr := os.ReadDir(filepath.Join(home, ".ssh")); rerr == nil {
-				for _, en := range entries {
-					if strings.HasSuffix(en.Name(), ".pub") {
-						keys = append(keys, filepath.Join(home, ".ssh", en.Name()))
-					}
-				}
-			}
+		_, pub, kerr := sshkey.Ensure()
+		if kerr != nil {
+			return kerr
 		}
-		if len(keys) == 0 {
-			fmt.Fprintf(os.Stderr, "warning: no ssh public key found — pass --ssh-key <pub> for ssh access\n")
-		}
+		keys = []string{pub}
 	}
 	// bootstrap writes key *contents* into keyN.pub files
 	keyContents, err := sshKeyContents(keys)
@@ -403,12 +399,17 @@ func (e *Engine) stageMounts(w *startWork) (err error) {
 	}
 	bootDir := paths.BootstrapDir(name)
 	if hasPubKeys(bootDir) || len(keys) > 0 {
-		// refresh bootstrap keys
+		// refresh bootstrap keys: configured keys plus whatever `ssh key add`
+		// staged earlier (read before the directory is recreated).
+		final, kerr := bootstrapKeyContents(bootDir, keys)
+		if kerr != nil {
+			return kerr
+		}
 		os.RemoveAll(bootDir)
 		if err := os.MkdirAll(bootDir, 0o755); err != nil {
 			return err
 		}
-		for i, k := range keys {
+		for i, k := range final {
 			os.WriteFile(filepath.Join(bootDir, fmt.Sprintf("key%d.pub", i)), []byte(k+"\n"), 0o644) //nolint:errcheck
 		}
 		shares = append(shares, qemu.Share{HostPath: bootDir, Tag: "hostbootstrap"})
