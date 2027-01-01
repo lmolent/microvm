@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"microvm/internal/paths"
@@ -54,12 +55,35 @@ func Ensure() (priv, pub string, err error) {
 }
 
 // EffectiveKeys returns the pubkey refs to inject into a guest: the
-// configured keys when there are any, otherwise microvm's own global key.
+// configured keys when there are any, otherwise microvm's own global key
+// plus the user's ~/.ssh/*.pub keys (sorted, so the order is stable).
 func EffectiveKeys(keys []string) []string {
 	if len(keys) == 0 {
-		return []string{paths.MicrovmKeyPath() + ".pub"}
+		return append([]string{paths.MicrovmKeyPath() + ".pub"}, UserPubKeys()...)
 	}
 	return keys
+}
+
+// UserPubKeys returns the user's ~/.ssh/*.pub paths, sorted. A missing or
+// unreadable ~/.ssh yields no keys (the global key still applies).
+func UserPubKeys() []string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil
+	}
+	sshDir := filepath.Join(home, ".ssh")
+	entries, err := os.ReadDir(sshDir)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, en := range entries {
+		if strings.HasSuffix(en.Name(), ".pub") {
+			out = append(out, filepath.Join(sshDir, en.Name()))
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 // Identities maps pubkey refs to the private key paths an ssh client should

@@ -181,17 +181,17 @@ func (e *Engine) prepareArtifacts(w *startWork) error {
 		return err
 	}
 
-	// SSH keys: microvm's own global keypair when none are configured
-	// (explicit --ssh-key / ssh.keys win). The private key never leaves the
-	// host; only the .pub is injected via the hostbootstrap share.
+	// SSH keys: explicit keys win; otherwise microvm's own global keypair
+	// (generated on first use — the private key never leaves the host) plus
+	// the user's ~/.ssh/*.pub keys. Only .pub contents are injected via the
+	// hostbootstrap share.
 	keys := vm.SSH.Keys
 	if len(keys) == 0 {
-		_, pub, kerr := sshkey.Ensure()
-		if kerr != nil {
+		if _, _, kerr := sshkey.Ensure(); kerr != nil {
 			return kerr
 		}
-		keys = []string{pub}
 	}
+	keys = sshkey.EffectiveKeys(keys)
 	// bootstrap writes key *contents* into keyN.pub files
 	keyContents, err := sshKeyContents(keys)
 	if err != nil {

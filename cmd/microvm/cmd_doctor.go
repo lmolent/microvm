@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -74,6 +75,9 @@ func runDoctor() error {
 	} else {
 		fmt.Printf("  %-16s %s (generated on first start)\n", "ssh key", key)
 	}
+	home, _ := os.UserHomeDir()
+	pub, _ := filepath.Glob(filepath.Join(home, ".ssh", "*.pub"))
+	fmt.Printf("  %-16s %d user key(s) in ~/.ssh/*.pub (injected alongside the microvm key)\n", "ssh pubkeys", len(pub))
 	if _, err := os.Stat(paths.CacheDir()); err != nil {
 		fmt.Printf("  %-16s %s (will be created)\n", "cache", paths.CacheDir())
 	} else {

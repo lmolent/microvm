@@ -61,9 +61,10 @@ the mise registry proposal lives in `docs/mise-registry/microvm.toml`.
 ## Quick start
 
 Zero-config — no config files needed. `microvm run .` opens a sandbox with
-your current directory mounted at the same path inside the guest. microvm
-generates and manages its own SSH keypair (`~/.config/microvm/id_ed25519`)
-on first start — your own keys are never read; pass `-i <pub>` to use one:
+your current directory mounted at the same path inside the guest. SSH access
+works out of the box: microvm generates its own keypair
+(`~/.config/microvm/id_ed25519`) on first start and injects it together with
+your `~/.ssh/*.pub` keys. Pass `-i <pub>` to use only one of your own:
 
 ```bash
 cd ~/my-project
@@ -637,12 +638,13 @@ The guest uses QEMU user-mode networking by default (outbound NAT);
 ## SSH
 
 Authentication uses a keypair microvm generates once, host-side, at
-`~/.config/microvm/id_ed25519` (private key `0600`, never leaves the host;
-only the `.pub` reaches guests via the boot-time key share). Explicit keys
-win: `-i/--ssh-key <pub>` on `run`, `ssh.keys:` in config, or
-`microvm ssh key add <vm> <file>`. To rotate: delete the keypair and restart
-the VMs (the new `.pub` is injected at boot). Your own `~/.ssh` keys and
-`~/.ssh/config` are never read or written.
+`~/.config/microvm/id_ed25519` (private key `0600`, never leaves the host).
+By default every guest also trusts your `~/.ssh/*.pub` keys — only the
+`.pub` files are read and injected via the boot-time key share; your
+`~/.ssh/config` is never read or written. To restrict a VM to specific keys
+(use only these): `-i/--ssh-key <pub>` on `run`, `ssh.keys:` in config, or
+`microvm ssh key add <vm> <file>`. To rotate microvm's key: delete the
+keypair and restart the VMs (the new `.pub` is injected at boot).
 
 Aliases live in a generated `~/.config/microvm/ssh_config` (VM as `vm-<name>`).
 All `microvm ssh/exec/cp/gui` calls use that file directly (`ssh -F`), so

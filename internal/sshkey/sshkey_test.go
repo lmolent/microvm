@@ -113,12 +113,42 @@ func TestEnsureFailsWithoutSSHKeygen(t *testing.T) {
 
 func TestEffectiveKeys(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	t.Setenv("HOME", t.TempDir())
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	// No user keys: just the global one.
 	got := EffectiveKeys(nil)
 	want := paths.MicrovmKeyPath() + ".pub"
 	if len(got) != 1 || got[0] != want {
 		t.Errorf("EffectiveKeys(nil) = %v, want [%s]", got, want)
 	}
+	// User pubkeys present: global first, then the user's, sorted.
+	sshDir := filepath.Join(home, ".ssh")
+	if err := os.MkdirAll(sshDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []string{"z_rsa.pub", "a_ed25519.pub"} {
+		if err := os.WriteFile(filepath.Join(sshDir, n), []byte("ssh-ed25519 AAAA\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(sshDir, "id_rsa"), []byte("PRIVATE"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got = EffectiveKeys(nil)
+	wantAll := []string{
+		want,
+		filepath.Join(sshDir, "a_ed25519.pub"),
+		filepath.Join(sshDir, "z_rsa.pub"),
+	}
+	if len(got) != len(wantAll) {
+		t.Fatalf("EffectiveKeys(nil) = %v, want %v", got, wantAll)
+	}
+	for i := range wantAll {
+		if got[i] != wantAll[i] {
+			t.Errorf("EffectiveKeys(nil)[%d] = %s, want %s", i, got[i], wantAll[i])
+		}
+	}
+	// Explicit keys still win alone.
 	explicit := []string{"/home/lm/.ssh/id_ed25519.pub", "ssh-ed25519 AAAA inline"}
 	got = EffectiveKeys(explicit)
 	if len(got) != 2 || got[0] != explicit[0] || got[1] != explicit[1] {

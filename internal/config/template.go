@@ -115,7 +115,7 @@ defaults:
   ssh:
     user: guest
     port: auto                   # auto = assigned from pool 2200+ at start
-    # keys: []                   # pubkey paths (microvm's own keypair used if empty)
+    # keys: []                   # pubkey paths (default: microvm keypair + ~/.ssh/*.pub)
 
 # Named VMs. Reference them by name: microvm run|stop|logs|ssh <name>
 vms:
