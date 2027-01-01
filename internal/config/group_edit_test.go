@@ -137,6 +137,75 @@ func TestEditGroupRejectsInvalidCombos(t *testing.T) {
 	}
 }
 
+func TestEditGroupMergedStateConflicts(t *testing.T) {
+	// Upserting against an existing group must validate the merged
+	// state, not just the flags in this invocation.
+	tsGroup := `
+groups:
+  g:
+    vpn:
+      tailscale:
+        login_server: http://old.example:8080
+`
+	viaGroup := `
+groups:
+  g:
+    egress: balanced
+    via: headscale:gw-1
+`
+	openGroup := `
+groups:
+  g:
+    egress: open
+`
+	cases := []struct {
+		name  string
+		start string
+		patch GroupPatch
+	}{
+		{"via onto tailscale group", tsGroup, GroupPatch{Via: strPtrTest("headscale:gw-1")}},
+		{"login-server onto via group", viaGroup, GroupPatch{LoginServer: strPtrTest("https://ts.example")}},
+		{"egress open onto via group", viaGroup, GroupPatch{Egress: strPtrTest("open")}},
+		{"via onto egress-open group", openGroup, GroupPatch{Via: strPtrTest("headscale:gw-1")}},
+		{"egress deny onto tailscale group", tsGroup, GroupPatch{Egress: strPtrTest("deny")}},
+	}
+	for _, tc := range cases {
+		p := writeConfig(t, "config.yaml", tc.start)
+		before, _ := os.ReadFile(p)
+		if err := EditGroup(p, "g", tc.patch); err == nil {
+			t.Fatalf("%s: expected error, got nil", tc.name)
+		}
+		after, _ := os.ReadFile(p)
+		if string(after) != string(before) {
+			t.Fatalf("%s: file modified on rejected edit:\n%s", tc.name, after)
+		}
+	}
+	// Compatible upserts still work: egress open onto a tailscale
+	// group, and via onto a group with no network state.
+	p := writeConfig(t, "config.yaml", tsGroup)
+	if err := EditGroup(p, "g", GroupPatch{Egress: strPtrTest("open")}); err != nil {
+		t.Fatalf("egress open onto tailscale group: %v", err)
+	}
+	p = writeConfig(t, "config.yaml", "vms:\n  x: {}\n")
+	if err := EditGroup(p, "g", GroupPatch{Via: strPtrTest("headscale:gw-1")}); err != nil {
+		t.Fatalf("via onto fresh group: %v", err)
+	}
+}
+
+func TestEditGroupRejectsNonMappingRoot(t *testing.T) {
+	for _, start := range []string{"null\n", "just a string\n", "- one\n- two\n"} {
+		p := writeConfig(t, "config.yaml", start)
+		before, _ := os.ReadFile(p)
+		if err := EditGroup(p, "g", GroupPatch{Egress: strPtrTest("open")}); err == nil {
+			t.Fatalf("start %q: expected error, got nil", start)
+		}
+		after, _ := os.ReadFile(p)
+		if string(after) != string(before) {
+			t.Fatalf("start %q: file modified on rejected edit", start)
+		}
+	}
+}
+
 func TestRemoveGroupAndEmptyGroupsKey(t *testing.T) {
 	p := writeConfig(t, "config.yaml", `
 groups:

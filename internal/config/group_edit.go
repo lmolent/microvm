@@ -45,6 +45,9 @@ func EditGroup(path, name string, patch GroupPatch) error {
 	if err != nil {
 		return err
 	}
+	if err := validateMergedGroup(doc, name, patch); err != nil {
+		return err
+	}
 	groups := ensureMapping(doc.Content[0], "groups")
 	group := ensureMapping(groups, name)
 	if patch.Egress != nil {
@@ -63,6 +66,58 @@ func EditGroup(path, name string, patch GroupPatch) error {
 		}
 	}
 	return writeDoc(path, doc)
+}
+
+// validateMergedGroup checks the state the group would have after
+// applying patch to the existing group node (if any) — upserting
+// must not write a profile that Merge would reject.
+func validateMergedGroup(doc *yaml.Node, name string, patch GroupPatch) error {
+	var existing *yaml.Node
+	if groups, ok := findMappingEntry(doc.Content[0], "groups"); ok && groups.Kind == yaml.MappingNode {
+		if g, ok := findMappingEntry(groups, name); ok && g.Kind == yaml.MappingNode {
+			existing = g
+		}
+	}
+	effVia, effEgress := patch.Via, patch.Egress
+	hasVPN := patch.LoginServer != nil || patch.AcceptRoutes != nil
+	if existing != nil {
+		if effVia == nil {
+			if v, ok := getScalar(existing, "via"); ok {
+				effVia = &v
+			}
+		}
+		if effEgress == nil {
+			if v, ok := getScalar(existing, "egress"); ok {
+				effEgress = &v
+			}
+		}
+		if vpn, ok := findMappingEntry(existing, "vpn"); ok && vpn.Kind == yaml.MappingNode {
+			for _, kind := range []string{"openconnect", "wg", "tailscale", "ocserv"} {
+				if _, ok := findMappingEntry(vpn, kind); ok {
+					hasVPN = true
+					break
+				}
+			}
+		}
+	}
+	if effVia != nil && hasVPN {
+		return fmt.Errorf("group %q: via: and a VPN conflict: a group carries either a tailscale VPN or a broker via, not both", name)
+	}
+	if effVia != nil && effEgress != nil && *effEgress == "open" {
+		return fmt.Errorf("group %q: via: requires a broker egress (balanced|deny|learn), not open", name)
+	}
+	if hasVPN && effEgress != nil && *effEgress != "open" {
+		return fmt.Errorf("group %q: VPN conflicts with egress: %s (VPN and egress are mutually exclusive trust domains)", name, *effEgress)
+	}
+	return nil
+}
+
+func getScalar(mapping *yaml.Node, key string) (string, bool) {
+	v, ok := findMappingEntry(mapping, key)
+	if !ok || v.Kind != yaml.ScalarNode {
+		return "", false
+	}
+	return v.Value, true
 }
 
 func validateGroupPatch(p GroupPatch) error {
@@ -163,6 +218,9 @@ func readDoc(path string) (*yaml.Node, error) {
 				{Kind: yaml.MappingNode, Tag: "!!map"},
 			},
 		}, nil
+	}
+	if doc.Content[0].Kind != yaml.MappingNode {
+		return nil, fmt.Errorf("%s: config root must be a mapping, got YAML kind %d", path, int(doc.Content[0].Kind))
 	}
 	return &doc, nil
 }
