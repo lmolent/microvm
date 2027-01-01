@@ -430,6 +430,55 @@ if [ -x /usr/local/sbin/microvm-net-start ]; then
   /usr/local/sbin/microvm-net-start >/dev/console 2>&1
 fi
 
+# --- docker compose autostart (microvm.compose=<file>) -----------------------
+# busybox init has no service manager, so the compose preset relies on this
+# hook: start dockerd (rootful — the guest is KVM-isolated), wait for the
+# daemon, then `docker compose up -d`. Runs in the background: a first
+# image pull can take minutes and must never gate MICROVM_READY/SSH.
+# The file is resolved against the shared workspace (WS_DEST) unless
+# absolute; missing file or missing docker just logs a warning.
+for _a in $(busybox cat /proc/cmdline 2>/dev/null); do
+  case "$_a" in microvm.compose=*) _COMPOSE=${_a#microvm.compose=} ;; esac
+done
+if [ -n "${_COMPOSE:-}" ] && command -v docker >/dev/null 2>&1; then
+  (
+    case "$_COMPOSE" in
+      /*) _cf="$_COMPOSE" ;;
+      *)  _cf="$WS_DEST/$_COMPOSE" ;;
+    esac
+    if [ ! -f "$_cf" ]; then
+      echo "[init] compose: $_cf not found; skipping autostart"
+      exit 0
+    fi
+    # wait for an eth0 address (udhcpc above is -q, so usually present)
+    _i=0
+    while [ "$_i" -lt 20 ]; do
+      busybox ip -4 addr show dev eth0 2>/dev/null | busybox grep -q 'inet ' && break
+      busybox sleep 0.5; _i=$((_i + 1))
+    done
+    if command -v dockerd >/dev/null 2>&1; then
+      mkdir -p /var/log
+      # busybox init mounts no cgroup hierarchy, and dockerd refuses to
+      # start without the devices cgroup: mount the unified (v2)
+      # hierarchy first and use the cgroupfs driver (no systemd here).
+      mkdir -p /sys/fs/cgroup
+      busybox mount -t cgroup2 cgroup2 /sys/fs/cgroup 2>/dev/null || true
+      dockerd >/var/log/dockerd.log 2>&1 &
+    fi
+    _i=0
+    while [ "$_i" -lt 60 ]; do
+      docker info >/dev/null 2>&1 && break
+      busybox sleep 0.5; _i=$((_i + 1))
+    done
+    if docker info >/dev/null 2>&1; then
+      echo "[init] compose: docker compose up -d ($_cf)"
+      docker compose -f "$_cf" up -d
+    else
+      echo "[init] WARNING: dockerd not ready; compose not started (see /var/log/dockerd.log)"
+    fi
+  ) &
+fi
+
 # --- idle watchdog (idle_timeout: power off with no SSH session) ---
 for _a in $(busybox cat /proc/cmdline 2>/dev/null); do
   case "$_a" in microvm.idle_timeout=*) _IT=${_a#microvm.idle_timeout=} ;; esac

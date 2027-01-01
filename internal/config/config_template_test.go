@@ -184,7 +184,7 @@ func TestUseResetClearsProjectDefaultsUse(t *testing.T) {
 
 func TestBuiltinTemplatesAvailable(t *testing.T) {
 	l := &Loaded{}
-	for _, name := range []string{"default", "dev", "dev-essentials", "git", "opencode", "agy"} {
+	for _, name := range []string{"default", "dev", "dev-essentials", "git", "opencode", "agy", "compose"} {
 		if _, ok := l.FindTemplate(name); !ok {
 			t.Fatalf("builtin template %q not found", name)
 		}
@@ -195,6 +195,68 @@ func TestBuiltinTemplatesAvailable(t *testing.T) {
 	t2, ok := l.FindTemplate("opencode")
 	if !ok || t2.Command == nil || *t2.Command != "custom" {
 		t.Fatalf("user override not honored: %+v %v", t2, ok)
+	}
+}
+
+func TestBuiltinComposePreset(t *testing.T) {
+	l := &Loaded{}
+	c, ok := l.FindTemplate("compose")
+	if !ok {
+		t.Fatal("builtin template \"compose\" not found")
+	}
+	if c.Base != "ubuntu" {
+		t.Fatalf("compose base = %q, want ubuntu (Docker's apt repo has a resolute build)", c.Base)
+	}
+	if c.Compose == nil || *c.Compose != "compose.yaml" {
+		t.Fatalf("compose autostart = %v, want compose.yaml", c.Compose)
+	}
+	if c.Egress == nil || *c.Egress != "balanced" {
+		t.Fatalf("compose egress = %v, want balanced (registry pulls)", c.Egress)
+	}
+	if len(c.Mise.Tools) != 0 {
+		t.Fatalf("compose mise = %v, want none (docker + compose plugin come from Docker's apt repo)", c.Mise)
+	}
+	if !strings.Contains(c.Run, "download.docker.com") || !strings.Contains(c.Run, "docker-compose-plugin") {
+		t.Fatalf("compose run: must add Docker's apt repo and install docker-compose-plugin:\n%s", c.Run)
+	}
+}
+
+func TestMergeComposePreset(t *testing.T) {
+	global := writeConfig(t, "config.yaml", `
+vms:
+  stack:
+    use: [compose]
+    forwards: ["18080:8080"]
+`)
+	vm, err := loadLoaded(t, global).Merge("stack")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vm.Compose != "compose.yaml" {
+		t.Fatalf("vm.Compose = %q, want compose.yaml (inherited from compose preset)", vm.Compose)
+	}
+	if vm.Base != "ubuntu" || vm.Egress != "balanced" {
+		t.Fatalf("vm = base %q egress %q, want ubuntu/balanced", vm.Base, vm.Egress)
+	}
+	found := false
+	for _, st := range vm.BuildSteps {
+		if strings.Contains(st.Spec.Run, "docker-compose-plugin") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("build steps = %+v, want a step installing docker-compose-plugin", vm.BuildSteps)
+	}
+}
+
+func TestComposeValidation(t *testing.T) {
+	for _, bad := range []string{"", "has space.yaml", "line\nbreak"} {
+		if err := validate("v", &Spec{Base: "debian", Compose: &bad}); err == nil {
+			t.Fatalf("compose %q: expected validation error", bad)
+		}
+	}
+	if err := validate("v", &Spec{Base: "debian", Compose: strPtr("compose.yaml")}); err != nil {
+		t.Fatalf("compose.yaml: %v", err)
 	}
 }
 

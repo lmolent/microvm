@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"net"
+	"strings"
 	"time"
 )
 
@@ -88,6 +89,13 @@ func validate(name string, s *Spec) error {
 	if s.IdleTimeout != nil {
 		if d, err := time.ParseDuration(*s.IdleTimeout); err != nil || d <= 0 {
 			return fmt.Errorf("VM %q: idle_timeout %q must be a positive duration (e.g. 15m)", name, *s.IdleTimeout)
+		}
+	}
+	if s.Compose != nil {
+		// Passed verbatim on the kernel cmdline (microvm.compose=), so it
+		// must be a single whitespace-free guest path.
+		if *s.Compose == "" || strings.ContainsAny(*s.Compose, " \t\r\n") {
+			return fmt.Errorf("VM %q: compose %q must be a whitespace-free guest path (e.g. compose.yaml)", name, *s.Compose)
 		}
 	}
 	if s.VPN != nil && s.VPN.OpenConnect != nil && !s.VPN.OpenConnect.empty() {

@@ -234,7 +234,7 @@ func TestBalancedPresetPinnedHosts(t *testing.T) {
 	if !ok {
 		t.Fatal("balanced egress preset missing")
 	}
-	for _, want := range []string{"api.anthropic.com", "api.openai.com", "github.com", "registry.npmjs.org", "pypi.org", "proxy.golang.org", "deb.debian.org", "dl-cdn.alpinelinux.org", "registry-1.docker.io", "mise.jdx.dev"} {
+	for _, want := range []string{"api.anthropic.com", "api.openai.com", "github.com", "registry.npmjs.org", "pypi.org", "proxy.golang.org", "deb.debian.org", "dl-cdn.alpinelinux.org", "registry-1.docker.io", "production.cloudflare.docker.com", "mise.jdx.dev"} {
 		found := false
 		for _, r := range allow {
 			if r == want {

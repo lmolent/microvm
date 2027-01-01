@@ -86,6 +86,35 @@ func TestInitBusyboxHostnameFromCmdline(t *testing.T) {
 	}
 }
 
+func TestInitBusyboxComposeAutostart(t *testing.T) {
+	script := readInitBusybox(t)
+	for _, want := range []string{
+		`microvm.compose=*)`,
+		`mount -t cgroup2`,
+		`docker compose -f`,
+		`docker info`,
+		`command -v docker`,
+	} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("init-busybox.sh missing %q (compose autostart block)", want)
+		}
+	}
+	// The autostart must run in the background and never gate boot readiness:
+	// a slow first image pull must not delay MICROVM_READY / SSH.
+	hookIdx := strings.Index(script, `microvm.compose=*)`)
+	readyIdx := strings.Index(script, `echo "MICROVM_READY`)
+	if hookIdx < 0 || readyIdx < 0 || hookIdx > readyIdx {
+		t.Fatalf("compose autostart (idx %d) must precede the MICROVM_READY echo (idx %d)", hookIdx, readyIdx)
+	}
+	engine, err := os.ReadFile("engine_start.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(engine), `microvm.compose=`) {
+		t.Fatal("buildCmdline must pass microvm.compose= when compose: is set")
+	}
+}
+
 func TestInitBusyboxStartsQemuGa(t *testing.T) {
 	script := readInitBusybox(t)
 	for _, want := range []string{

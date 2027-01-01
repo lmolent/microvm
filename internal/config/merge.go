@@ -569,6 +569,9 @@ func (l *Loaded) Merge(name string) (*VM, error) {
 	if spec.IdleTimeout != nil {
 		vm.IdleTimeout = *spec.IdleTimeout
 	}
+	if spec.Compose != nil {
+		vm.Compose = *spec.Compose
+	}
 	if spec.VPN != nil {
 		vm.Gateway = spec.VPN.OpenConnect
 		vm.Tailscale = spec.VPN.Tailscale
@@ -925,6 +928,9 @@ func mergeSpec(dst *Spec, src Spec) {
 	}
 	if src.IdleTimeout != nil {
 		dst.IdleTimeout = src.IdleTimeout
+	}
+	if src.Compose != nil {
+		dst.Compose = src.Compose
 	}
 	if len(src.CaCerts) > 0 {
 		dst.CaCerts = append(dst.CaCerts, src.CaCerts...)
