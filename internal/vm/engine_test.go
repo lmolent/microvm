@@ -10,8 +10,8 @@ import (
 	"testing"
 
 	"microvm/internal/config"
-	"net"
 	"microvm/internal/secrets"
+	"net"
 )
 
 func TestResolveTsAuthkeyScopeOrder(t *testing.T) {
