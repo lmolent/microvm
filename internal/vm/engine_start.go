@@ -867,6 +867,11 @@ func (e *Engine) buildCmdline(w *startWork) (string, error) {
 		}
 		appendCmd += " microvm.compose=" + vm.Compose
 	}
+	if vm.K3s {
+		// Busybox-init autostart (init starts `k3s server` in the
+		// background). Bare flag, no value: nothing to inject.
+		appendCmd += " microvm.k3s=1"
+	}
 	for _, mp := range mountParams {
 		// extra workspace: TAG,TARGET,rw|ro (init mounts the 9p share)
 		appendCmd += " microvm.mount=" + mp

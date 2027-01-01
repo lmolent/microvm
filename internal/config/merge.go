@@ -583,6 +583,9 @@ func (l *Loaded) Merge(name string) (*VM, error) {
 	if spec.Compose != nil {
 		vm.Compose = *spec.Compose
 	}
+	if spec.K3s != nil {
+		vm.K3s = *spec.K3s
+	}
 	if spec.VPN != nil {
 		vm.Gateway = spec.VPN.OpenConnect
 		vm.Tailscale = spec.VPN.Tailscale
@@ -960,6 +963,9 @@ func mergeSpec(dst *Spec, src Spec) {
 	}
 	if src.Compose != nil {
 		dst.Compose = src.Compose
+	}
+	if src.K3s != nil {
+		dst.K3s = src.K3s
 	}
 	if len(src.CaCerts) > 0 {
 		dst.CaCerts = append(dst.CaCerts, src.CaCerts...)

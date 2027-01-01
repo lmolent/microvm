@@ -257,6 +257,9 @@ func templateView(t config.Spec) map[string]any {
 	if t.Compose != nil {
 		put("compose", *t.Compose)
 	}
+	if t.K3s != nil {
+		put("k3s", *t.K3s)
+	}
 	return v
 }
 

@@ -68,6 +68,34 @@ templates:
         microvm-pkg docker iptables
       fi
 
+  k3s:
+    # Single-node Kubernetes (k3s) on the busybox-init Debian base — no
+    # systemd: init-busybox.sh already does DHCP, sshd and hostbootstrap
+    # SSH keys, and autostarts `k3s server` (rootful, guest is
+    # KVM-isolated) on `k3s: true` via the microvm.k3s=1 cmdline flag,
+    # exactly like the compose preset's dockerd hook. The guest kernel
+    # carries the container block (namespaces, cgroups v2, overlayfs,
+    # bridge, BPF) built in, so no modules are needed.
+    # mise installs k3s + kubectl into /opt/mise; the run: step symlinks
+    # the real binaries into /usr/local/bin (init's PATH has no
+    # /opt/mise/shims, and sessions exec kubectl there). Token and
+    # kubeconfig are generated on first boot in the per-VM overlay,
+    # never baked into the shared recipe layer. Prebuild with
+    # `microvm template build k3s`; keep the VM config-defined so the
+    # containerd store survives stops.
+    base: debian
+    egress: balanced
+    cpus: 2
+    mem: 3G
+    disk: 40G
+    k3s: true
+    forwards: ["6443:6443"]
+    packages: [curl, ca-certificates, iptables, conntrack, socat]
+    mise: [k3s@1.37.4+k3s1, kubectl@1.37.4]
+    run: |
+      ln -sf "$(mise which k3s)" /usr/local/bin/k3s
+      ln -sf "$(mise which kubectl)" /usr/local/bin/kubectl
+
   dev-essentials:
     use: [dev]
 

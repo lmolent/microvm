@@ -479,6 +479,32 @@ if [ -n "${_COMPOSE:-}" ] && command -v docker >/dev/null 2>&1; then
   ) &
 fi
 
+# --- k3s autostart (microvm.k3s=1) -----------------------------------------
+# busybox init has no service manager, so the k3s preset relies on this
+# hook: mount the unified cgroup hierarchy (busybox init mounts none;
+# containerd/kubelet refuse without it) and start `k3s server` in the
+# background. First boot pulls system images, so this must never gate
+# MICROVM_READY/SSH. Data lives in the per-VM overlay (/var/lib/rancher),
+# so a config-defined VM restarts from cached images.
+for _a in $(busybox cat /proc/cmdline 2>/dev/null); do
+  case "$_a" in microvm.k3s=1) _K3S=1 ;; esac
+done
+if [ -n "${_K3S:-}" ] && command -v k3s >/dev/null 2>&1; then
+  _i=0
+  while [ "$_i" -lt 20 ]; do
+    busybox ip -4 addr show dev eth0 2>/dev/null | busybox grep -q 'inet ' && break
+    busybox sleep 0.5; _i=$((_i + 1))
+  done
+  mkdir -p /sys/fs/cgroup /var/log
+  busybox mount -t cgroup2 cgroup2 /sys/fs/cgroup 2>/dev/null || true
+  k3s server >/var/log/k3s.log 2>&1 &
+  echo "[init] k3s server starting (see /var/log/k3s.log)"
+else
+  if [ -n "${_K3S:-}" ]; then
+    echo "[init] WARNING: microvm.k3s=1 but k3s binary not found"
+  fi
+fi
+
 # --- idle watchdog (idle_timeout: power off with no SSH session) ---
 for _a in $(busybox cat /proc/cmdline 2>/dev/null); do
   case "$_a" in microvm.idle_timeout=*) _IT=${_a#microvm.idle_timeout=} ;; esac

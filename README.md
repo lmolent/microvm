@@ -499,6 +499,36 @@ config-defined VM (not `--rm`) for persistence. Containers share the guest
 kernel — host isolation comes from KVM, containers inside one VM do not
 isolate from each other.
 
+#### Single-node Kubernetes (k3s)
+
+The built-in `k3s` preset boots a Debian guest with k3s + kubectl
+installed via mise (pinned, checksum-verified by the aqua backend) and
+autostarts `k3s server` from busybox init — no systemd. The guest
+kernel carries the container block (namespaces, cgroups v2, overlayfs,
+bridge, BPF) built in, so no modules are needed; the host needs nothing
+but QEMU. The API is forwarded on `127.0.0.1:6443`. Prebuild once with
+`microvm template build k3s`; first boot pulls system images into the
+per-VM overlay, later boots reuse the containerd store — keep the VM
+config-defined (not `--rm`) for persistence:
+
+```yaml
+vms:
+  cluster:
+    use: [k3s]               # 2 CPUs / 3G / 40G, API forwarded on 6443
+```
+
+```bash
+microvm template build k3s        # prebuild the recipe (minutes, once)
+microvm run -d --name cluster .   # first boot pulls k3s system images
+microvm exec cluster -- sudo kubectl get nodes   # node Ready
+```
+
+Fetch the kubeconfig with
+`microvm exec cluster -- sudo cat /etc/rancher/k3s/k3s.yaml` and point
+`server:` at `https://127.0.0.1:6443`. Live test: `scripts/e2e-k3s.sh`.
+Pods share the guest kernel — host isolation comes from KVM, pods in
+one VM do not isolate from each other.
+
 > **agy models in opencode (first run):** the `opencode-agy-auth` plugin
 > registers `google-agy-acp/*` models only after the provider is
 > connected once. In a fresh guest, run any `opencode` command first

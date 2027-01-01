@@ -192,6 +192,9 @@ func printDryRunPlan(e *vm.Engine, vmName string, spec config.Spec, merged *conf
 	if merged.Compose != "" {
 		fmt.Println("  compose: " + merged.Compose)
 	}
+	if merged.K3s {
+		fmt.Println("  k3s: true")
+	}
 	if merged.GUI {
 		fmt.Println("  gui: true")
 	}

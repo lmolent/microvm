@@ -99,6 +99,7 @@ type Spec struct {
 	GuestSudo      *bool                   `yaml:"guest_sudo"`       // default true; false drops /etc/sudoers.d/90-microvm at boot
 	IdleTimeout    *string                 `yaml:"idle_timeout"`     // e.g. "15m": power off after this long with no SSH session
 	Compose        *string                 `yaml:"compose"`          // guest compose file (workspace-relative or absolute) autostarted at boot via dockerd + docker compose up -d
+	K3s            *bool                   `yaml:"k3s"`             // true = autostart `k3s server` at boot (busybox init; preset k3s installs the binaries)
 	SlirpSubnet    *string                 `yaml:"slirp_subnet"`     // user-net /24 (e.g. 172.20.5.0/24); default = hash-derived 172.16/12
 	CaCerts        []string                `yaml:"ca_certs"`         // host PEM files trusted upstream + delivered to guest
 	OAuth          map[string]OAuthSpec    `yaml:"oauth"`            // host-side OAuth refresh bindings (refresh token stays host-side)
@@ -720,6 +721,7 @@ type VM struct {
 	GuestSudo      bool   // default true
 	IdleTimeout    string // e.g. "15m" ("" = never idle-poweroff)
 	Compose        string // guest compose file autostarted at boot ("" = none)
+	K3s            bool   // autostart `k3s server` at boot (busybox init)
 	Gateway        *GatewaySpec
 	SlirpSubnet    string // user-net /24 ("" = hash-derived default)
 	CaCerts        []string

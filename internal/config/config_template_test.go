@@ -258,7 +258,7 @@ func TestUseResetClearsProjectDefaultsUse(t *testing.T) {
 
 func TestBuiltinTemplatesAvailable(t *testing.T) {
 	l := &Loaded{}
-	for _, name := range []string{"default", "dev", "dev-essentials", "git", "opencode", "agy", "compose"} {
+	for _, name := range []string{"default", "dev", "dev-essentials", "git", "opencode", "agy", "compose", "k3s"} {
 		if _, ok := l.FindTemplate(name); !ok {
 			t.Fatalf("builtin template %q not found", name)
 		}
@@ -320,6 +320,70 @@ vms:
 	}
 	if !found {
 		t.Fatalf("build steps = %+v, want a step installing docker-compose-plugin", vm.BuildSteps)
+	}
+}
+
+func TestBuiltinK3sPreset(t *testing.T) {
+	l := &Loaded{}
+	c, ok := l.FindTemplate("k3s")
+	if !ok {
+		t.Fatal("builtin template \"k3s\" not found")
+	}
+	// Busybox-init Debian, not a systemd base: init-busybox.sh already
+	// handles DHCP, sshd and hostbootstrap keys, and autostarts k3s.
+	if c.Base != "debian" {
+		t.Fatalf("k3s base = %q, want debian (busybox init)", c.Base)
+	}
+	if c.K3s == nil || !*c.K3s {
+		t.Fatalf("k3s k3s = %v, want true (busybox-init autostart)", c.K3s)
+	}
+	if c.Mise.Tools["k3s"] != "1.37.4+k3s1" || c.Mise.Tools["kubectl"] != "1.37.4" {
+		t.Fatalf("k3s mise = %v, want pinned k3s@1.37.4+k3s1 + kubectl@1.37.4", c.Mise.Tools)
+	}
+	if !strings.Contains(c.Run, "mise which k3s") || !strings.Contains(c.Run, "/usr/local/bin/k3s") ||
+		!strings.Contains(c.Run, "mise which kubectl") || !strings.Contains(c.Run, "/usr/local/bin/kubectl") {
+		t.Fatalf("k3s run: must symlink the mise binaries into /usr/local/bin:\n%s", c.Run)
+	}
+	if strings.Contains(c.Run, "systemctl") || strings.Contains(c.Run, "systemd") {
+		t.Fatalf("k3s run: must not use systemd (busybox init autostarts k3s):\n%s", c.Run)
+	}
+	for _, want := range []string{"iptables", "conntrack"} {
+		if !containsString(c.Packages, want) {
+			t.Fatalf("k3s packages = %v, want %q (k3s needs iptables/conntrack)", c.Packages, want)
+		}
+	}
+	if c.Egress == nil || *c.Egress != "balanced" {
+		t.Fatalf("k3s egress = %v, want balanced (system image pulls)", c.Egress)
+	}
+	if len(c.Forwards) != 1 || c.Forwards[0].Host != 6443 || c.Forwards[0].Guest != 6443 {
+		t.Fatalf("k3s forwards = %+v, want 6443:6443 (Kubernetes API)", c.Forwards)
+	}
+	if c.CPUs == nil || *c.CPUs != 2 {
+		t.Fatalf("k3s cpus = %v, want 2", c.CPUs)
+	}
+}
+
+func TestMergeK3sPreset(t *testing.T) {
+	global := writeConfig(t, "config.yaml", `
+vms:
+  cluster:
+    use: [k3s]
+`)
+	vm, err := loadLoaded(t, global).Merge("cluster")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vm.Base != "debian" || vm.Egress != "balanced" || vm.CPUs != 2 || !vm.K3s {
+		t.Fatalf("vm = base %q egress %q cpus %d k3s %v, want debian/balanced/2/true", vm.Base, vm.Egress, vm.CPUs, vm.K3s)
+	}
+	found := false
+	for _, st := range vm.BuildSteps {
+		if st.Spec.Mise["k3s"] == "1.37.4+k3s1" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("build steps = %+v, want a step installing k3s via mise", vm.BuildSteps)
 	}
 }
 

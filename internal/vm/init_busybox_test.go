@@ -115,6 +115,34 @@ func TestInitBusyboxComposeAutostart(t *testing.T) {
 	}
 }
 
+func TestInitBusyboxK3sAutostart(t *testing.T) {
+	script := readInitBusybox(t)
+	for _, want := range []string{
+		`microvm.k3s=1)`,
+		`mount -t cgroup2`,
+		`k3s server >/var/log/k3s.log 2>&1 &`,
+		`command -v k3s`,
+	} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("init-busybox.sh missing %q (k3s autostart block)", want)
+		}
+	}
+	// Backgrounded: first system-image pull can take minutes and must
+	// never gate MICROVM_READY / SSH.
+	hookIdx := strings.Index(script, `microvm.k3s=1)`)
+	readyIdx := strings.Index(script, `echo "MICROVM_READY`)
+	if hookIdx < 0 || readyIdx < 0 || hookIdx > readyIdx {
+		t.Fatalf("k3s autostart (idx %d) must precede the MICROVM_READY echo (idx %d)", hookIdx, readyIdx)
+	}
+	engine, err := os.ReadFile("engine_start.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(engine), `microvm.k3s=1`) {
+		t.Fatal("buildCmdline must pass microvm.k3s=1 when k3s: is set")
+	}
+}
+
 func TestInitBusyboxStartsQemuGa(t *testing.T) {
 	script := readInitBusybox(t)
 	for _, want := range []string{
