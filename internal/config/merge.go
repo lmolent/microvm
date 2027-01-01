@@ -387,6 +387,28 @@ func (l *Loaded) Merge(name string) (*VM, error) {
 			return nil, err
 		}
 	}
+	// Group profile (global only): when the merged-so-far VM has a
+	// group (from defaults, flat config, or a VM spec), merge the
+	// group's Spec underneath the VM specs below. Effective group
+	// priority: VM specs (Adhoc, Global, Project; last wins) over
+	// project defaults over global defaults.
+	if groupName := effectiveGroup(l, name); groupName != "" {
+		var g Spec
+		var ok bool
+		if l.Global != nil {
+			g, ok = l.Global.Groups[groupName]
+		}
+		if !ok {
+			return nil, fmt.Errorf("VM %q: unknown group %q (not defined in the global config)", name, groupName)
+		}
+		var groupStep recipe.Spec
+		if err := l.applyRecipe(&spec, g, &groupStep, done, stack); err != nil {
+			return nil, err
+		}
+		if !buildStepEmpty(groupStep) {
+			steps = append(steps, BuildStep{Kind: "group", Name: groupName, Spec: groupStep})
+		}
+	}
 	for _, f := range []*File{l.Adhoc, l.Global, l.Project} {
 		if f == nil {
 			continue
@@ -612,6 +634,134 @@ func baseOf(p string) string {
 	return p
 }
 
+// mergeVPNConfig merges src into dst kind by kind, field-wise
+// within a kind, so a layer setting only `tailscale` does not
+// wipe a `wg` set by an earlier layer (and vice versa).
+func mergeVPNConfig(dst **VPNConfig, src *VPNConfig) {
+	if *dst == nil {
+		*dst = &VPNConfig{}
+	}
+	if src.OpenConnect != nil {
+		if (*dst).OpenConnect == nil {
+			cp := *src.OpenConnect
+			(*dst).OpenConnect = &cp
+		} else {
+			mergeGatewaySpec((*dst).OpenConnect, src.OpenConnect)
+		}
+	}
+	if src.WG != nil {
+		if (*dst).WG == nil {
+			cp := *src.WG
+			(*dst).WG = &cp
+		} else if src.WG.VpnConf != nil {
+			(*dst).WG.VpnConf = src.WG.VpnConf
+		}
+	}
+	if src.Tailscale != nil {
+		if (*dst).Tailscale == nil {
+			cp := *src.Tailscale
+			(*dst).Tailscale = &cp
+		} else {
+			mergeTailscaleSpec((*dst).Tailscale, src.Tailscale)
+		}
+	}
+	if src.OCServ != nil && (*dst).OCServ == nil {
+		(*dst).OCServ = src.OCServ
+	}
+}
+
+func mergeTailscaleSpec(dst, src *TailscaleSpec) {
+	if src.LoginServer != "" {
+		dst.LoginServer = src.LoginServer
+	}
+	if src.AcceptRoutes != nil {
+		dst.AcceptRoutes = src.AcceptRoutes
+	}
+	if src.ExitNode != "" {
+		dst.ExitNode = src.ExitNode
+	}
+	if len(src.AdvertiseRoutes) > 0 {
+		dst.AdvertiseRoutes = src.AdvertiseRoutes
+	}
+	if src.AdvertiseExitNode != nil {
+		dst.AdvertiseExitNode = src.AdvertiseExitNode
+	}
+}
+
+func mergeGatewaySpec(dst, src *GatewaySpec) {
+	if src.Protocol != "" {
+		dst.Protocol = src.Protocol
+	}
+	if src.Iface != "" {
+		dst.Iface = src.Iface
+	}
+	if src.Server != "" {
+		dst.Server = src.Server
+	}
+	if src.User != "" {
+		dst.User = src.User
+	}
+	if src.AuthGroup != "" {
+		dst.AuthGroup = src.AuthGroup
+	}
+	if src.OS != "" {
+		dst.OS = src.OS
+	}
+	if src.TokenMode != "" {
+		dst.TokenMode = src.TokenMode
+	}
+	if src.Stokenrc != "" {
+		dst.Stokenrc = src.Stokenrc
+	}
+	if src.CSDWrapper != "" {
+		dst.CSDWrapper = src.CSDWrapper
+	}
+	if src.Auth != "" {
+		dst.Auth = src.Auth
+	}
+	if len(src.ServerCerts) > 0 {
+		dst.ServerCerts = src.ServerCerts
+	}
+	if len(src.ServerCertPins) > 0 {
+		dst.ServerCertPins = src.ServerCertPins
+	}
+	if len(src.Routes) > 0 {
+		dst.Routes = src.Routes
+	}
+	if src.ReconnectTimeout != 0 {
+		dst.ReconnectTimeout = src.ReconnectTimeout
+	}
+	if src.ForceDPD != nil {
+		dst.ForceDPD = src.ForceDPD
+	}
+	if src.PasswordStdin {
+		dst.PasswordStdin = true
+	}
+}
+
+// effectiveGroup resolves the group a VM would carry after
+// defaults and VM specs merge: VM specs win (Adhoc, then
+// Global, then Project; last non-empty wins), over project
+// defaults, over global defaults.
+func effectiveGroup(l *Loaded, name string) string {
+	group := ""
+	if l.Global != nil && l.Global.Defaults.Group != nil {
+		group = *l.Global.Defaults.Group
+	}
+	if l.Project != nil && l.Project.Defaults.Group != nil {
+		group = *l.Project.Defaults.Group
+	}
+	for _, f := range []*File{l.Adhoc, l.Global, l.Project} {
+		if f == nil {
+			continue
+		}
+		if vm, ok := f.VMs[name]; ok && vm.Group != nil && *vm.Group != "" {
+			group = *vm.Group
+		}
+	}
+	return group
+}
+
 func mergeSpec(dst *Spec, src Spec) {
 	if src.Template != "" {
 		dst.Template = src.Template
@@ -688,7 +838,7 @@ func mergeSpec(dst *Spec, src Spec) {
 		dst.SSH.Keys = append(dst.SSH.Keys, src.SSH.Keys...)
 	}
 	if src.VPN != nil {
-		dst.VPN = src.VPN
+		mergeVPNConfig(&dst.VPN, src.VPN)
 	}
 	if src.SlirpSubnet != nil {
 		dst.SlirpSubnet = src.SlirpSubnet

@@ -150,7 +150,7 @@ func decodeFlat(data []byte) (Spec, bool, error) {
 	if top.Kind != yaml.MappingNode {
 		return Spec{}, false, nil
 	}
-	sections := map[string]bool{"version": true, "defaults": true, "vms": true, "templates": true, "artifacts_url": true, "profiles": true}
+	sections := map[string]bool{"version": true, "defaults": true, "vms": true, "templates": true, "artifacts_url": true, "profiles": true, "groups": true}
 	flat := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
 	any := false
 	for i := 0; i+1 < len(top.Content); i += 2 {
