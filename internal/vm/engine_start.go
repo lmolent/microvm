@@ -971,16 +971,17 @@ func (e *Engine) launchAndWaitQMP(w *startWork, appendCmd string, opt StartOptio
 	if launch.SerialSock != "" {
 		os.Remove(launch.SerialSock)
 	}
-	if err := qemu.Run(launch); err != nil {
-		if w.portHold != nil {
-			_ = w.portHold.Close()
-			w.portHold = nil
-		}
-		return nil, e.diagFailure(launch, err)
-	}
+	// Release the port reservation only now, immediately before
+	// QEMU binds the hostfwd rule: the holder would block QEMU's
+	// own bind, and holding it through staging (seconds) is what
+	// made the claim race lose. The remaining window is the exec
+	// spawn itself.
 	if w.portHold != nil {
 		_ = w.portHold.Close()
 		w.portHold = nil
+	}
+	if err := qemu.Run(launch); err != nil {
+		return nil, e.diagFailure(launch, err)
 	}
 	launched = true
 
