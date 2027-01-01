@@ -245,6 +245,60 @@ groups:
 	}
 }
 
+func TestDefaultGroupProjectOverGlobal(t *testing.T) {
+	str := func(s string) *string { return &s }
+	cases := []struct {
+		name   string
+		loaded *Loaded
+		want   string
+	}{
+		{"none", &Loaded{}, ""},
+		{"global only", &Loaded{Global: &File{Defaults: Spec{Group: str("global")}}}, "global"},
+		{"project only", &Loaded{Project: &File{Defaults: Spec{Group: str("personal")}}}, "personal"},
+		{"project over global", &Loaded{
+			Global:  &File{Defaults: Spec{Group: str("global")}},
+			Project: &File{Defaults: Spec{Group: str("personal")}},
+		}, "personal"},
+		{"project empty does not clear global", &Loaded{
+			Global:  &File{Defaults: Spec{Group: str("global")}},
+			Project: &File{Defaults: Spec{Group: str("")}},
+		}, "global"},
+	}
+	for _, tc := range cases {
+		if got := DefaultGroup(tc.loaded); got != tc.want {
+			t.Errorf("%s: DefaultGroup = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestAdhocGroupSurvivesLoadFromOtherDir(t *testing.T) {
+	// An adhoc VM whose group was baked into spec.yaml at creation must
+	// keep it when loaded from a directory with no project config
+	// (the `microvm ls` / reconnect-from-anywhere case).
+	home := isolateHome(t)
+	writeFileAt(t, filepath.Join(home, ".config", "microvm", "config.yaml"), "groups:\n  personal:\n    egress: open\n")
+	dir := filepath.Join(home, "okd")
+	ws := dir
+	group := "personal"
+	if err := SaveVMState("okd", Spec{Shared: &ws, SharedAtHost: boolPtr(true), Group: &group}); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := Load(filepath.Join(home, "elsewhere"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Project != nil {
+		t.Fatalf("Project = %s, want nil for a dir without microvm.yaml", loaded.Project.Path)
+	}
+	vm, err := loaded.Merge("okd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vm.Group != "personal" {
+		t.Fatalf("vm.Group = %q, want personal (persisted in adhoc spec)", vm.Group)
+	}
+}
+
 func TestProjectGroupsDropped(t *testing.T) {
 	home := isolateHome(t)
 	writeFileAt(t, filepath.Join(home, ".config", "microvm", "config.yaml"), "vms:\n  x: {}\n")

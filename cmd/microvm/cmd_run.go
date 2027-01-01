@@ -248,6 +248,25 @@ func groupFlagError(e *vm.Engine, name string, useGroup bool) error {
 	return nil
 }
 
+// adhocGroupForRun returns the group to persist in a new adhoc spec:
+// an explicit --group wins; otherwise the group inherited from
+// defaults (project over global, e.g. a flat `group:` in the
+// project microvm.yaml). Persisting it keeps `ls`/reconnect from
+// outside the project directory showing the same group — the
+// project config is only found by searching upward from the cwd.
+// nil when no group applies.
+func adhocGroupForRun(e *vm.Engine, rf *runFlags, flagSet map[string]bool) *string {
+	if flagSet["group"] {
+		return strPtr(rf.group)
+	}
+	if e != nil && e.Loaded != nil {
+		if g := config.DefaultGroup(e.Loaded); g != "" {
+			return strPtr(g)
+		}
+	}
+	return nil
+}
+
 // applyRunNetworkFlags stores the --vpn/--egress pair on a new adhoc
 // spec. The stored pair is explicit: an explicit --egress stores an
 // empty VPNConfig (Merge clears the group/defaults VPN), and an
@@ -497,8 +516,8 @@ func runRun(posArgs, cmdArgs []string, rf *runFlags, flagSet map[string]bool) er
 		if rf.from != "" {
 			spec.From = rf.from
 		}
-		if flagSet["group"] {
-			spec.Group = strPtr(rf.group)
+		if g := adhocGroupForRun(e, rf, flagSet); g != nil {
+			spec.Group = g
 		}
 		var allMounts []config.Mount
 		allMounts = append(allMounts, extraMounts...)

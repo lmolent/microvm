@@ -753,6 +753,24 @@ func mergeGatewaySpec(dst, src *GatewaySpec) {
 	}
 }
 
+// DefaultGroup returns the group inherited from defaults alone:
+// project defaults over global defaults, "" when neither sets one.
+// `run` persists this into a new adhoc spec so the group survives
+// commands run from outside the project directory.
+func DefaultGroup(l *Loaded) string {
+	if l == nil {
+		return ""
+	}
+	group := ""
+	if l.Global != nil && l.Global.Defaults.Group != nil && *l.Global.Defaults.Group != "" {
+		group = *l.Global.Defaults.Group
+	}
+	if l.Project != nil && l.Project.Defaults.Group != nil && *l.Project.Defaults.Group != "" {
+		group = *l.Project.Defaults.Group
+	}
+	return group
+}
+
 // effectiveGroup resolves the group a VM would carry after
 // defaults and VM specs merge: VM specs win (Adhoc, then
 // Global, then Project; last non-empty wins), over project

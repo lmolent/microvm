@@ -516,7 +516,7 @@ func runList(jsonFlag bool, outFmt string, all bool) error {
 	}
 	fmt.Printf("%-18s %-9s %-6s %-30s %-10s %-12s %s\n", "NAME", "STATUS", "PORT", "WORKSPACE", "SOURCE", "GROUP", "GW")
 	for _, r := range rows {
-		fmt.Printf("%-18s %-9s %-6s %-30s %-10s %-12s %s\n", r.name, r.status, r.port, r.workspace, r.src, r.group, r.gw)
+		fmt.Printf("%-18s %-9s %-6s %-30s %-10s %-12s %s\n", r.name, r.status, r.port, r.workspace, r.src, or(r.group, "-"), r.gw)
 	}
 	if term.IsTerminal(int(os.Stdout.Fd())) {
 		fmt.Printf("\nenter one from anywhere:  microvm run --name <name> .   (or: microvm ssh <name> -- <cmd>)\n")

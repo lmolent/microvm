@@ -112,6 +112,28 @@ func TestApplyRunNetworkFlagsPairReplacement(t *testing.T) {
 	}
 }
 
+func TestAdhocGroupForRunBakesDefaultsGroup(t *testing.T) {
+	// A flat project `group: personal` (or global defaults.group) must be
+	// persisted into the new adhoc spec: spec.yaml is the only record that
+	// survives `microvm ls` / reconnect from outside the project dir.
+	e := &vm.Engine{Loaded: &config.Loaded{
+		Global:  &config.File{Groups: map[string]config.Spec{"personal": {}}},
+		Project: &config.File{Defaults: config.Spec{Group: strPtr("personal")}},
+	}}
+	if got := adhocGroupForRun(e, &runFlags{}, map[string]bool{}); got == nil || *got != "personal" {
+		t.Fatalf("adhocGroupForRun = %v, want *string(personal)", got)
+	}
+	// An explicit --group wins over the defaults.
+	if got := adhocGroupForRun(e, &runFlags{group: "other"}, map[string]bool{"group": true}); got == nil || *got != "other" {
+		t.Fatalf("adhocGroupForRun with --group = %v, want *string(other)", got)
+	}
+	// No flag and no defaults group: nothing to persist.
+	e2 := &vm.Engine{Loaded: &config.Loaded{Global: &config.File{}}}
+	if got := adhocGroupForRun(e2, &runFlags{}, map[string]bool{}); got != nil {
+		t.Fatalf("adhocGroupForRun with no group source = %v, want nil", *got)
+	}
+}
+
 func TestListShowsGroup(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(t.TempDir(), "xdg"))
