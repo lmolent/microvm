@@ -91,6 +91,14 @@ func validate(name string, s *Spec) error {
 			return fmt.Errorf("VM %q: idle_timeout %q must be a positive duration (e.g. 15m)", name, *s.IdleTimeout)
 		}
 	}
+	if s.K3sManifests != nil {
+		// Passed verbatim on the kernel cmdline
+		// (microvm.k3s_manifests=), so it must be a single
+		// whitespace-free guest path.
+		if *s.K3sManifests == "" || strings.ContainsAny(*s.K3sManifests, " \t\r\n") {
+			return fmt.Errorf("VM %q: k3s_manifests %q must be a whitespace-free guest path (e.g. k8s/ or k8s/app.yaml)", name, *s.K3sManifests)
+		}
+	}
 	if s.Compose != nil {
 		// Passed verbatim on the kernel cmdline (microvm.compose=), so it
 		// must be a single whitespace-free guest path.

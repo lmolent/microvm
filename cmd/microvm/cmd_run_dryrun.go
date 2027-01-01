@@ -195,6 +195,9 @@ func printDryRunPlan(e *vm.Engine, vmName string, spec config.Spec, merged *conf
 	if merged.K3s {
 		fmt.Println("  k3s: true")
 	}
+	if merged.K3sManifests != "" {
+		fmt.Println("  k3s_manifests: " + merged.K3sManifests)
+	}
 	if merged.GUI {
 		fmt.Println("  gui: true")
 	}

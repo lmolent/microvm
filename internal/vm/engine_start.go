@@ -872,6 +872,16 @@ func (e *Engine) buildCmdline(w *startWork) (string, error) {
 		// background). Bare flag, no value: nothing to inject.
 		appendCmd += " microvm.k3s=1"
 	}
+	if vm.K3sManifests != "" {
+		// YAML file/dir for busybox-init autostart (init applies it
+		// with kubectl once the API is Ready). Validated
+		// whitespace-free at config load; re-check here so a cmdline
+		// can never be word-split into injected params.
+		if strings.ContainsAny(vm.K3sManifests, " \t\r\n") {
+			return "", fmt.Errorf("VM %q: k3s_manifests %q must be whitespace-free", name, vm.K3sManifests)
+		}
+		appendCmd += " microvm.k3s_manifests=" + vm.K3sManifests
+	}
 	for _, mp := range mountParams {
 		// extra workspace: TAG,TARGET,rw|ro (init mounts the 9p share)
 		appendCmd += " microvm.mount=" + mp

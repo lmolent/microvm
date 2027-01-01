@@ -120,7 +120,7 @@ func TestInitBusyboxK3sAutostart(t *testing.T) {
 	for _, want := range []string{
 		`microvm.k3s=1)`,
 		`mount -t cgroup2`,
-		`k3s server >/var/log/k3s.log 2>&1 &`,
+		`k3s server --disable=servicelb >/var/log/k3s.log 2>&1 &`,
 		`command -v k3s`,
 	} {
 		if !strings.Contains(script, want) {
@@ -140,6 +140,34 @@ func TestInitBusyboxK3sAutostart(t *testing.T) {
 	}
 	if !strings.Contains(string(engine), `microvm.k3s=1`) {
 		t.Fatal("buildCmdline must pass microvm.k3s=1 when k3s: is set")
+	}
+}
+
+func TestInitBusyboxK3sManifestsAutostart(t *testing.T) {
+	script := readInitBusybox(t)
+	for _, want := range []string{
+		`microvm.k3s_manifests=*)`,
+		`kubectl --kubeconfig=/etc/rancher/k3s/k3s.yaml apply -f`,
+		`kubectl --kubeconfig=/etc/rancher/k3s/k3s.yaml get nodes`,
+		`command -v kubectl`,
+	} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("init-busybox.sh missing %q (k3s manifests autostart block)", want)
+		}
+	}
+	// Backgrounded and after the k3s server start: applying manifests
+	// must never gate MICROVM_READY / SSH.
+	hookIdx := strings.Index(script, `microvm.k3s_manifests=*)`)
+	readyIdx := strings.Index(script, `echo "MICROVM_READY`)
+	if hookIdx < 0 || readyIdx < 0 || hookIdx > readyIdx {
+		t.Fatalf("k3s manifests autostart (idx %d) must precede the MICROVM_READY echo (idx %d)", hookIdx, readyIdx)
+	}
+	engine, err := os.ReadFile("engine_start.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(engine), `microvm.k3s_manifests=`) {
+		t.Fatal("buildCmdline must pass microvm.k3s_manifests= when k3s_manifests: is set")
 	}
 }
 

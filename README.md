@@ -520,12 +520,29 @@ vms:
 ```bash
 microvm template build k3s        # prebuild the recipe (minutes, once)
 microvm run -d --name cluster .   # first boot pulls k3s system images
-microvm exec cluster -- sudo kubectl get nodes   # node Ready
+microvm exec cluster -- sudo kubectl --kubeconfig=/etc/rancher/k3s/k3s.yaml get nodes   # node Ready
 ```
 
 Fetch the kubeconfig with
 `microvm exec cluster -- sudo cat /etc/rancher/k3s/k3s.yaml` and point
 `server:` at `https://127.0.0.1:6443`. Live test: `scripts/e2e-k3s.sh`.
+
+Preseed apps from the workspace — `k3s_manifests:` (a YAML file or
+directory, workspace-relative) is applied with `kubectl apply` once the
+API is Ready, on every boot, so the cluster converges on the manifests
+in your repo:
+
+```yaml
+vms:
+  cluster:
+    use: [k3s]
+    k3s_manifests: k8s   # ./k8s/*.yaml in the shared workspace
+```
+
+`LoadBalancer` services stay `Pending` in this preset
+(`--disable=servicelb`: klipper-lb needs `lsmod`, which cannot work
+with `CONFIG_MODULES=n`); reach services via `forwards:` and
+NodePort/ClusterIP instead.
 Pods share the guest kernel — host isolation comes from KVM, pods in
 one VM do not isolate from each other.
 

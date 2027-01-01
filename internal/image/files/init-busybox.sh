@@ -497,12 +497,51 @@ if [ -n "${_K3S:-}" ] && command -v k3s >/dev/null 2>&1; then
   done
   mkdir -p /sys/fs/cgroup /var/log
   busybox mount -t cgroup2 cgroup2 /sys/fs/cgroup 2>/dev/null || true
-  k3s server >/var/log/k3s.log 2>&1 &
+  # --disable=servicelb: klipper-lb detects iptables mode via `lsmod`,
+  # which cannot work with CONFIG_MODULES=n (no /proc/modules), so it
+  # falls back to legacy iptables and crash-loops. LoadBalancer
+  # services stay Pending in this preset; reach the API/ingress via
+  # `forwards:` instead.
+  k3s server --disable=servicelb >/var/log/k3s.log 2>&1 &
   echo "[init] k3s server starting (see /var/log/k3s.log)"
 else
   if [ -n "${_K3S:-}" ]; then
     echo "[init] WARNING: microvm.k3s=1 but k3s binary not found"
   fi
+fi
+
+# --- k3s manifests autostart (microvm.k3s_manifests=<file|dir>) -------------
+# Preseeded k8s apps: once the API reports a Ready node, apply the
+# workspace-relative (or absolute) YAML file/dir. Runs in the
+# background: a first boot may still be pulling system images, and
+# this must never gate MICROVM_READY/SSH. `kubectl apply` is
+# idempotent, so every boot converges on the workspace manifests.
+for _a in $(busybox cat /proc/cmdline 2>/dev/null); do
+  case "$_a" in microvm.k3s_manifests=*) _K3S_MANIFESTS=${_a#microvm.k3s_manifests=} ;; esac
+done
+if [ -n "${_K3S_MANIFESTS:-}" ] && command -v kubectl >/dev/null 2>&1; then
+  (
+    case "$_K3S_MANIFESTS" in
+      /*) _mf="$_K3S_MANIFESTS" ;;
+      *)  _mf="$WS_DEST/$_K3S_MANIFESTS" ;;
+    esac
+    if [ ! -e "$_mf" ]; then
+      echo "[init] k3s-manifests: $_mf not found; skipping autostart"
+      exit 0
+    fi
+    _i=0
+    while [ "$_i" -lt 60 ]; do
+      kubectl --kubeconfig=/etc/rancher/k3s/k3s.yaml get nodes --no-headers 2>/dev/null | busybox grep -q ' Ready' && break
+      busybox sleep 5; _i=$((_i + 1))
+    done
+    if kubectl --kubeconfig=/etc/rancher/k3s/k3s.yaml get nodes --no-headers 2>/dev/null | busybox grep -q ' Ready'; then
+      echo "[init] k3s-manifests: kubectl apply -f $_mf"
+      kubectl --kubeconfig=/etc/rancher/k3s/k3s.yaml apply -f "$_mf" || \
+        echo "[init] WARNING: kubectl apply -f $_mf failed"
+    else
+      echo "[init] WARNING: API not Ready after 5m; manifests not applied ($_mf)"
+    fi
+  ) &
 fi
 
 # --- idle watchdog (idle_timeout: power off with no SSH session) ---

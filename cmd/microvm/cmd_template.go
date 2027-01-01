@@ -260,6 +260,9 @@ func templateView(t config.Spec) map[string]any {
 	if t.K3s != nil {
 		put("k3s", *t.K3s)
 	}
+	if t.K3sManifests != nil {
+		put("k3s_manifests", *t.K3sManifests)
+	}
 	return v
 }
 

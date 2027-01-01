@@ -466,6 +466,7 @@ func specKeys() map[string]bool {
 		"env_file": true, "group": true, "allow_sensitive": true,
 		"gui": true, "window_color": true, "apps": true, "group_apps": true, "audio_capture": true,
 		"egress": true, "egress_allow": true, "egress_deny": true, "egress_udp": true, "egress_udp_allow": true, "egress_secrets": true, "guest_sudo": true, "host_services": true, "idle_timeout": true, "slirp_subnet": true, "ca_certs": true, "oauth": true, "via": true, "egress_routes": true,
+		"compose": true, "k3s": true, "k3s_manifests": true,
 	}
 }
 

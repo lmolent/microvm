@@ -387,6 +387,53 @@ vms:
 	}
 }
 
+func TestMergeK3sManifests(t *testing.T) {
+	global := writeConfig(t, "config.yaml", `
+vms:
+  cluster:
+    use: [k3s]
+    k3s_manifests: k8s/
+`)
+	vm, err := loadLoaded(t, global).Merge("cluster")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !vm.K3s || vm.K3sManifests != "k8s/" {
+		t.Fatalf("vm = k3s %v k3s_manifests %q, want true/\"k8s/\" (preset + VM manifests)", vm.K3s, vm.K3sManifests)
+	}
+}
+
+func TestK3sManifestsValidation(t *testing.T) {
+	for _, bad := range []string{"", "has space.yaml", "line\nbreak"} {
+		if err := validate("v", &Spec{Base: "debian", K3sManifests: &bad}); err == nil {
+			t.Fatalf("k3s_manifests %q: expected validation error", bad)
+		}
+	}
+	if err := validate("v", &Spec{Base: "debian", K3sManifests: strPtr("k8s/")}); err != nil {
+		t.Fatalf("k8s/: %v", err)
+	}
+}
+
+func TestK3sKeysNotUnknown(t *testing.T) {
+	p := writeConfig(t, "config.yaml", `
+vms:
+  cluster:
+    use: [k3s]
+    k3s: true
+    k3s_manifests: k8s/
+    compose: compose.yaml
+`)
+	f, err := loadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, w := range f.Warnings {
+		if strings.HasPrefix(w, "unknown key") {
+			t.Errorf("schema key reported as unknown: %s", w)
+		}
+	}
+}
+
 func TestComposeValidation(t *testing.T) {
 	for _, bad := range []string{"", "has space.yaml", "line\nbreak"} {
 		if err := validate("v", &Spec{Base: "debian", Compose: &bad}); err == nil {

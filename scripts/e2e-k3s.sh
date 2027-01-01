@@ -36,8 +36,31 @@ defaults:
 vms:
   $VM:
     use: [k3s]
+    k3s_manifests: k8s
     shared: $WORK/work
 EOF
+mkdir -p "$WORK/work/k8s"
+cat > "$WORK/work/k8s/nginx.yaml" <<'YAML'
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nginx
+  labels:
+    app: nginx
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: nginx
+  template:
+    metadata:
+      labels:
+        app: nginx
+    spec:
+      containers:
+        - name: nginx
+          image: nginx:1.27
+YAML
 cd "$WORK"
 
 echo "== kernel (cache hit expected)"
@@ -52,19 +75,18 @@ echo "== start $VM"
 
 echo "== wait for k3s node Ready"
 for _ in $(seq 1 240); do
-  if "$BIN" exec "$VM" -- sudo kubectl get nodes --no-headers 2>/dev/null | grep -q ' Ready'; then
+  if "$BIN" exec "$VM" -- sudo kubectl --kubeconfig=/etc/rancher/k3s/k3s.yaml get nodes --no-headers 2>/dev/null | grep -q ' Ready'; then
     echo "OK: node Ready"
     break
   fi
   sleep 5
 done
-"$BIN" exec "$VM" -- sudo kubectl get nodes --no-headers | grep -q ' Ready' \
+"$BIN" exec "$VM" -- sudo kubectl --kubeconfig=/etc/rancher/k3s/k3s.yaml get nodes --no-headers | grep -q ' Ready' \
   || { echo "FAIL: k3s node not Ready"; "$BIN" exec "$VM" -- sudo tail -40 /var/log/k3s.log || true; "$BIN" logs "$VM" 2>/dev/null | tail -40 || true; exit 1; }
 
-echo "== deploy nginx"
-"$BIN" exec "$VM" -- sudo kubectl create deployment nginx --image=nginx:1.27 --replicas=1 >/dev/null
+echo "== preseeded nginx (k3s_manifests: k8s, no manual kubectl)"
 for _ in $(seq 1 60); do
-  if "$BIN" exec "$VM" -- sudo kubectl get pods -l app=nginx --no-headers 2>/dev/null | grep -q ' Running'; then
+  if "$BIN" exec "$VM" -- sudo kubectl --kubeconfig=/etc/rancher/k3s/k3s.yaml get pods -l app=nginx --no-headers 2>/dev/null | grep -q ' Running'; then
     echo "OK: nginx pod Running"
     echo "== E2E K3S PASS"
     exit 0
@@ -72,5 +94,5 @@ for _ in $(seq 1 60); do
   sleep 5
 done
 echo "FAIL: nginx pod not Running"
-"$BIN" exec "$VM" -- sudo kubectl get pods -l app=nginx || true
+"$BIN" exec "$VM" -- sudo kubectl --kubeconfig=/etc/rancher/k3s/k3s.yaml get pods -l app=nginx || true
 exit 1
