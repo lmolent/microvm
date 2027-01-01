@@ -16,6 +16,20 @@ import (
 func TestResolveTsAuthkeyScopeOrder(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("TS_AUTHKEY", "")
+	// Keyring state is process-global; clear TS_AUTHKEY from every
+	// scope so a previous test's entries cannot leak in.
+	clearKeys := func() {
+		for _, sc := range []secrets.Scope{{Kind: "group", Name: "zakaznik1"}, {Kind: "vm", Name: "work"}, {Kind: "vm", Name: "other"}, {}} {
+			if err := secrets.Delete(sc, "TS_AUTHKEY"); err != nil && !strings.Contains(err.Error(), "not found") {
+				t.Fatalf("clear TS_AUTHKEY in scope %+v: %v", sc, err)
+			}
+		}
+		if _, _, ok := secrets.Lookup("TS_AUTHKEY", []secrets.Scope{{Kind: "group", Name: "zakaznik1"}, {Kind: "vm", Name: "work"}, {Kind: "vm", Name: "other"}, {}}); ok {
+			t.Fatal("TS_AUTHKEY still resolvable after clear")
+		}
+	}
+	clearKeys()
+	t.Cleanup(clearKeys)
 	if err := secrets.Set(secrets.Scope{Kind: "group", Name: "zakaznik1"}, "TS_AUTHKEY", "group-key"); err != nil {
 		t.Fatal(err)
 	}
@@ -36,8 +50,9 @@ func TestResolveTsAuthkeyScopeOrder(t *testing.T) {
 		t.Fatalf("vm+global: resolveTsAuthkey = %q, want vm-key", got)
 	}
 	// Host env beats the deprecated config field (isolated store:
-	// the secrets above would otherwise win).
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	// the secrets above would otherwise win, incl. keyring entries
+	// that survive an XDG_CONFIG_HOME change).
+	clearKeys()
 	t.Setenv("TS_AUTHKEY", "env-key")
 	w = &startWork{name: "other", vm: &config.VM{TsAuthkey: "config-key"}}
 	if got := resolveTsAuthkey(w); got != "env-key" {
