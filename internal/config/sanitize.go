@@ -103,6 +103,10 @@ func sanitizeProjectFile(f *File) {
 		f.Profiles = nil
 		f.Warnings = append(f.Warnings, "project: ignored profiles (global-only field)")
 	}
+	if len(f.Groups) > 0 {
+		f.Groups = nil
+		f.Warnings = append(f.Warnings, "project: ignored groups (global-only field)")
+	}
 	drop("defaults", &f.Defaults)
 	for name := range f.Templates {
 		t := f.Templates[name]

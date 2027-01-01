@@ -637,6 +637,7 @@ type File struct {
 	Defaults  Spec
 	VMs       map[string]Spec
 	Templates map[string]Spec // named environment presets (name → preset)
+	Groups    map[string]Spec `yaml:"groups"` // named run profiles (global only)
 	// ArtifactsURL is the base URL of prebuilt artifacts (GitHub Releases of
 	// the microvm-artifacts repo). On a kernel/image cache miss, "auto" mode
 	// downloads from <ArtifactsURL>/k-<version>-<hash12>/bzImage and

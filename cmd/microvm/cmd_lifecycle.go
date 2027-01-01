@@ -8,7 +8,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -21,50 +20,8 @@ import (
 	"microvm/internal/egress"
 	"microvm/internal/paths"
 	"microvm/internal/qemu"
-	"microvm/internal/secrets"
 	"microvm/internal/vm"
 )
-
-func injectTsAuthkey(e *vm.Engine, name string) {
-	if e == nil || e.Loaded == nil {
-		return
-	}
-	v, err := e.Loaded.Merge(name)
-	if err != nil || !slices.Contains(v.VPN, "tailscale") || v.TsAuthkey != "" {
-		return
-	}
-	scopes := []secrets.Scope{{Kind: "vm", Name: name}}
-	if v.Group != "" {
-		scopes = append(scopes, secrets.Scope{Kind: "group", Name: v.Group})
-	}
-	scopes = append(scopes, secrets.Scope{})
-	val, _, ok := secrets.Lookup("TS_AUTHKEY", scopes)
-	if !ok || val == "" {
-		return
-	}
-	// Prefer the VM's own entry; a VM defined only via `defaults:`
-	// (no `vms:` entry) gets the key on the highest-priority defaults
-	// that Merge applies (project over global), so the merged spec
-	// picks it up on the next Start.
-	injected := false
-	for _, f := range []*config.File{e.Loaded.Adhoc, e.Loaded.Global, e.Loaded.Project} {
-		if f != nil {
-			if sp, ok := f.VMs[name]; ok {
-				sp.TsAuthkey = strPtr(val)
-				f.VMs[name] = sp
-				injected = true
-			}
-		}
-	}
-	if injected {
-		return
-	}
-	if e.Loaded.Project != nil {
-		e.Loaded.Project.Defaults.TsAuthkey = strPtr(val)
-	} else if e.Loaded.Global != nil {
-		e.Loaded.Global.Defaults.TsAuthkey = strPtr(val)
-	}
-}
 
 func newStopCmd() *cobra.Command {
 	return &cobra.Command{
@@ -451,14 +408,14 @@ func runList(jsonFlag bool, outFmt string, all bool) error {
 		return nil
 	}
 	type row struct {
-		name, status, port, workspace, src, gw string
-		running                                bool
-		pid                                    int
-		template                               string
-		cpus                                   int
-		mem, maxMem                            int64
-		vpn                                    []string
-		init                                   string
+		name, status, port, workspace, src, gw, group string
+		running                                       bool
+		pid                                           int
+		template                                      string
+		cpus                                          int
+		mem, maxMem                                   int64
+		vpn                                           []string
+		init                                          string
 	}
 	var rows []row
 	failed := 0
@@ -506,8 +463,8 @@ func runList(jsonFlag bool, outFmt string, all bool) error {
 			failed++
 		} else if f != nil {
 			r.workspace = or(f.Shared, "-")
-			r.template, r.cpus, r.mem, r.maxMem, r.vpn, r.init =
-				f.Template, f.CPUs, f.Mem, f.MaxMem, f.VPN, f.Init
+			r.template, r.cpus, r.mem, r.maxMem, r.vpn, r.init, r.group =
+				f.Template, f.CPUs, f.Mem, f.MaxMem, f.VPN, f.Init, f.Group
 			if health, herr := egress.ReadGatewayHealth(filepath.Join(paths.VMStateDir(n), "egress")); herr == nil {
 				r.gw = gwStatusFor(f, health)
 			} else {
@@ -538,6 +495,7 @@ func runList(jsonFlag bool, outFmt string, all bool) error {
 			VPN       []string `json:"vpn,omitempty" yaml:"vpn,omitempty"`
 			Init      string   `json:"init,omitempty" yaml:"init,omitempty"`
 			GW        string   `json:"gw,omitempty" yaml:"gw,omitempty"`
+			Group     string   `json:"group,omitempty" yaml:"group,omitempty"`
 		}
 		out := make([]jsonRow, 0, len(rows))
 		for _, r := range rows {
@@ -545,7 +503,7 @@ func runList(jsonFlag bool, outFmt string, all bool) error {
 				Name: r.name, Status: r.status, Port: r.port,
 				Workspace: r.workspace, Source: r.src, PID: r.pid,
 				Template: r.template, CPUs: r.cpus, Mem: r.mem,
-				MaxMem: r.maxMem, VPN: r.vpn, Init: r.init, GW: r.gw,
+				MaxMem: r.maxMem, VPN: r.vpn, Init: r.init, GW: r.gw, Group: r.group,
 			})
 		}
 		if err := printStructured(format, out); err != nil {
@@ -556,9 +514,9 @@ func runList(jsonFlag bool, outFmt string, all bool) error {
 		}
 		return nil
 	}
-	fmt.Printf("%-18s %-9s %-6s %-30s %-10s %s\n", "NAME", "STATUS", "PORT", "WORKSPACE", "SOURCE", "GW")
+	fmt.Printf("%-18s %-9s %-6s %-30s %-10s %-12s %s\n", "NAME", "STATUS", "PORT", "WORKSPACE", "SOURCE", "GROUP", "GW")
 	for _, r := range rows {
-		fmt.Printf("%-18s %-9s %-6s %-30s %-10s %s\n", r.name, r.status, r.port, r.workspace, r.src, r.gw)
+		fmt.Printf("%-18s %-9s %-6s %-30s %-10s %-12s %s\n", r.name, r.status, r.port, r.workspace, r.src, r.group, r.gw)
 	}
 	if term.IsTerminal(int(os.Stdout.Fd())) {
 		fmt.Printf("\nenter one from anywhere:  microvm run --name <name> .   (or: microvm ssh <name> -- <cmd>)\n")

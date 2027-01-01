@@ -352,11 +352,6 @@ func requireVM(args []string) (string, error) {
 	return args[0], nil
 }
 
-// injectTsAuthkey fills a tailscale auth key from the secret store
-// (TS_AUTHKEY, VM > group > global) into the loaded specs for name, so
-// Engine.Start delivers it without the key ever appearing on a command
-// line. No-op when the VM is not tailscale or no secret is stored.
-
 func printStructured(format string, data any) error {
 	switch format {
 	case "text", "":
