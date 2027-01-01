@@ -58,6 +58,7 @@ type startWork struct {
 	vsockCID    int
 	launched    bool
 	egressSock  string
+	portHold    net.Listener // bound SSH-port reservation (slirp path only)
 }
 
 func (w *startWork) releaseAllocClaims() {
@@ -316,12 +317,26 @@ func (e *Engine) stageMounts(w *startWork) (err error) {
 			return fmt.Errorf("VM %q: ssh port %d already in use on host", name, sshPort)
 		}
 		forwards = append(forwards, qemu.PortForward{Proto: "tcp", Host: sshPort, Guest: 22})
-	} else {
+	} else if vm.Egress != "" && vm.Egress != "open" {
+		// Broker VMs bind the SSH port in setupNetwork (the broker
+		// holds it); no reservation needed here.
 		p, err := allocLockedPort(name, 2200, usedPorts)
 		if err != nil {
 			return err
 		}
 		sshPort = p
+		allocClaims = append(allocClaims, filepath.Join(paths.StateDir(), ".alloc", "ports", strconv.Itoa(p)))
+		forwards = append(forwards, qemu.PortForward{Proto: "tcp", Host: p, Guest: 22})
+	} else {
+		// Slirp path: reserve the port with a bound listener held
+		// until QEMU launches, so no other process can take it in
+		// between allocation and the hostfwd bind.
+		ln, p, err := reserveSSHPort(name, 2200, usedPorts)
+		if err != nil {
+			return err
+		}
+		sshPort = p
+		w.portHold = ln
 		allocClaims = append(allocClaims, filepath.Join(paths.StateDir(), ".alloc", "ports", strconv.Itoa(p)))
 		forwards = append(forwards, qemu.PortForward{Proto: "tcp", Host: p, Guest: 22})
 	}
@@ -957,7 +972,15 @@ func (e *Engine) launchAndWaitQMP(w *startWork, appendCmd string, opt StartOptio
 		os.Remove(launch.SerialSock)
 	}
 	if err := qemu.Run(launch); err != nil {
+		if w.portHold != nil {
+			_ = w.portHold.Close()
+			w.portHold = nil
+		}
 		return nil, e.diagFailure(launch, err)
+	}
+	if w.portHold != nil {
+		_ = w.portHold.Close()
+		w.portHold = nil
 	}
 	launched = true
 

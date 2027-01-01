@@ -575,6 +575,30 @@ func allocLockedPort(name string, start int, used map[int]bool) (int, error) {
 	return port, nil
 }
 
+// reserveSSHPort claims an auto-allocated SSH port and binds a
+// listener on it, holding the bind until the caller closes the
+// listener (after QEMU launch). The bound listener is the real
+// reservation: between allocLockedPort's claim and QEMU's
+// hostfwd bind another process could take the port, but a held
+// listener makes that impossible. A bind failure releases the
+// claim and retries with the next port.
+func reserveSSHPort(name string, start int, used map[int]bool) (net.Listener, int, error) {
+	for attempt := 0; attempt < 5; attempt++ {
+		p, err := allocLockedPort(name, start, used)
+		if err != nil {
+			return nil, 0, err
+		}
+		ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", p))
+		if err == nil {
+			return ln, p, nil
+		}
+		// Port taken between claim and bind: drop the claim and
+		// try the next one.
+		_ = os.Remove(filepath.Join(paths.StateDir(), ".alloc", "ports", strconv.Itoa(p)))
+	}
+	return nil, 0, fmt.Errorf("no bindable SSH port in range %d-%d", start, start+200)
+}
+
 // allocLockedVsockCID allocates a free vsock CID and reserves it with a
 // claim file under withStateLock.
 func allocLockedVsockCID(name string) (int, error) {

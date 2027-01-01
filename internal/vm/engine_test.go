@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"microvm/internal/config"
+	"net"
 	"microvm/internal/secrets"
 )
 
@@ -64,6 +65,31 @@ func TestResolveTsAuthkeyScopeOrder(t *testing.T) {
 	if got := resolveTsAuthkey(w); got != "config-key" {
 		t.Fatalf("config only: resolveTsAuthkey = %q, want config-key", got)
 	}
+}
+
+func TestReserveSSHPortHoldsPort(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	ln, port, err := reserveSSHPort("hold-test", 23000, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if port < 23000 || port >= 23200 {
+		t.Fatalf("reserved port %d outside 23000-23200", port)
+	}
+	// The held listener must block a second bind on the same port.
+	if l2, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port)); err == nil {
+		l2.Close()
+		t.Fatal("second bind on reserved port succeeded, want failure")
+	}
+	if err := ln.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// After release, the port is bindable again.
+	l2, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	if err != nil {
+		t.Fatalf("bind after release failed: %v", err)
+	}
+	l2.Close()
 }
 
 func TestQEMUInstName(t *testing.T) {
