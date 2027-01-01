@@ -61,8 +61,9 @@ the mise registry proposal lives in `docs/mise-registry/microvm.toml`.
 ## Quick start
 
 Zero-config — no config files needed. `microvm run .` opens a sandbox with
-your current directory mounted at the same path inside the guest. SSH keys
-are auto-detected from `~/.ssh/*.pub`:
+your current directory mounted at the same path inside the guest. microvm
+generates and manages its own SSH keypair (`~/.config/microvm/id_ed25519`)
+on first start — your own keys are never read; pass `-i <pub>` to use one:
 
 ```bash
 cd ~/my-project
@@ -319,7 +320,7 @@ defaults:
   vpn: none                      # none | wg | tailscale | openconnect (stacks a built-in VPN recipe)
   ssh:
     user: guest
-    port: auto                   # auto-assign from 2200+; keys auto-detected from ~/.ssh/*.pub
+    port: auto                   # auto-assign from 2200+; keys default to microvm's own keypair
 
 vms:
   devbox: { }                    # inherits defaults
@@ -635,8 +636,18 @@ The guest uses QEMU user-mode networking by default (outbound NAT);
 
 ## SSH
 
+Authentication uses a keypair microvm generates once, host-side, at
+`~/.config/microvm/id_ed25519` (private key `0600`, never leaves the host;
+only the `.pub` reaches guests via the boot-time key share). Explicit keys
+win: `-i/--ssh-key <pub>` on `run`, `ssh.keys:` in config, or
+`microvm ssh key add <vm> <file>`. To rotate: delete the keypair and restart
+the VMs (the new `.pub` is injected at boot). Your own `~/.ssh` keys and
+`~/.ssh/config` are never read or written.
+
 Aliases live in a generated `~/.config/microvm/ssh_config` (VM as `vm-<name>`).
-Nothing touches your `~/.ssh/config` until you run it yourself:
+All `microvm ssh/exec/cp/gui` calls use that file directly (`ssh -F`), so
+they never consult your `~/.ssh/config`. Nothing touches it until you run
+`microvm ssh config-install` yourself (only needed for bare `ssh vm-<name>`):
 
 ```bash
 microvm ssh config-install     # adds a marker-delimited Include line
