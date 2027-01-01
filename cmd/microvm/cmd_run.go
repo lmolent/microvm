@@ -99,7 +99,7 @@ type runFlags struct {
 	name, group, tmpl, base, from, vpn, wgConf, initMode, memS, maxMemS, sshKey, sshUser, shared, workdir string
 	egress                                                                                                string
 	cpus                                                                                                  int
-	detach, wait, create, clone, autostart, rm, allowSensitive, timeFlag, keep                            bool
+	detach, wait, create, clone, autostart, rm, allowSensitive, timeFlag, keep, dryRun                    bool
 	fwdFlags                                                                                              forwardList
 	envFlags, envFiles                                                                                    envList
 	mountFlags                                                                                            mountList
@@ -123,7 +123,8 @@ that was already running is left running (you joined it). -d never stops it.`,
   microvm run . console
   microvm run -d --name srv .
   microvm run --rm --name tmp .
-  microvm run --name x -- make build`,
+  microvm run --name x -- make build
+  microvm run --dry-run dev`,
 		Args: cobra.ArbitraryArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			flagSet := map[string]bool{}
@@ -168,6 +169,7 @@ that was already running is left running (you joined it). -d never stops it.`,
 	cmd.Flags().StringVar(&rf.egress, "egress", "", "host egress policy: open|balanced|deny (default open; broker lands in P1)")
 	cmd.Flags().StringArrayVar(&rf.allowFlags, "allow", nil, "egress allow rule host[:port] or CIDR[:port] (repeatable)")
 	cmd.Flags().StringArrayVar(&rf.denyFlags, "deny", nil, "egress deny rule host[:port] or CIDR[:port] (repeatable, wins over --allow)")
+	cmd.Flags().BoolVar(&rf.dryRun, "dry-run", false, "show how a new VM would be assembled (groups, templates, VPN, egress) without starting or writing anything")
 	return cmd
 }
 
@@ -343,11 +345,15 @@ func runRun(posArgs, cmdArgs []string, rf *runFlags, flagSet map[string]bool) er
 	if err != nil {
 		return err
 	}
+	wouldCreate := false
 	if fi, serr := os.Stat(ws); serr != nil {
 		if !rf.create {
 			return fmt.Errorf("workspace %s does not exist (pass --create to create it)", ws)
 		}
-		if err := os.MkdirAll(ws, 0o755); err != nil {
+		if rf.dryRun {
+			// Report the creation; never actually make the dir.
+			wouldCreate = true
+		} else if err := os.MkdirAll(ws, 0o755); err != nil {
 			return fmt.Errorf("create workspace %s: %w", ws, err)
 		}
 	} else if !fi.IsDir() {
@@ -411,6 +417,9 @@ func runRun(posArgs, cmdArgs []string, rf *runFlags, flagSet map[string]bool) er
 	st := vm.LoadState(vmName)
 	wasRunning := st != nil && st.Running()
 	exists := vmDefined(e, vmName) || st != nil
+	if rf.dryRun && exists {
+		return usageErr("--dry-run is only for new VMs: %q already exists", vmName)
+	}
 
 	if !exists {
 		// create: build the spec, persist it, inject in-memory for this start.
@@ -562,9 +571,13 @@ func runRun(posArgs, cmdArgs []string, rf *runFlags, flagSet map[string]bool) er
 			e.Loaded.Adhoc = &config.File{Path: "(ad-hoc run)", VMs: map[string]config.Spec{}}
 		}
 		e.Loaded.Adhoc.VMs[vmName] = spec
-		if _, verr := e.Loaded.Merge(vmName); verr != nil {
+		merged, verr := e.Loaded.Merge(vmName)
+		if verr != nil {
 			delete(e.Loaded.Adhoc.VMs, vmName)
 			return verr
+		}
+		if rf.dryRun {
+			return printDryRunPlan(e, vmName, spec, merged, rf, flagSet, posTemplate, command, mode, wouldCreate)
 		}
 		if serr := config.SaveVMState(vmName, spec); serr != nil {
 			delete(e.Loaded.Adhoc.VMs, vmName)
