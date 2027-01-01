@@ -119,7 +119,7 @@ vm_ssh() { timeout 45 ssh -i "$WORK/testkey" -o StrictHostKeyChecking=no -o User
 echo "== preflight: KVM + headscale"
 [ -e /dev/kvm ] || { echo "FAIL: /dev/kvm missing"; exit 1; }
 # Always test the current tree, never a stale ./microvm.
-(cd "$SCRIPT_DIR/.." && go build -o ./microvm ./cmd/microvm && go build -o ./gateway-proxy ./cmd/gateway-proxy) || { echo "FAIL: go build"; exit 1; }
+(cd "$SCRIPT_DIR/.." && go build -o ./microvm ./cmd/microvm && go build -o ./microvm-gateway-proxy ./cmd/microvm-gateway-proxy) || { echo "FAIL: go build"; exit 1; }
 # Always (re)start: headscale-local.sh kills any existing instance, so
 # config changes (e.g. magic_dns for broker tsnet dialing) take effect.
 "$SCRIPT_DIR/headscale-local.sh" start >/dev/null

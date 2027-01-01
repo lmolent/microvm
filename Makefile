@@ -23,7 +23,7 @@ TEMPLATE ?= debian
 # not override it, building the image under the host user instead of "guest".
 GUEST_USER ?= guest
 
-.PHONY: all build gateway-proxy install kernel kernel-gui image image-gui e2e test vet clean
+.PHONY: all build microvm-gateway-proxy install uninstall kernel kernel-gui image image-gui e2e test vet clean
 
 all: build
 
@@ -32,21 +32,26 @@ all: build
 ## injected from the newest git tag (release builds get their tag
 ## version; untagged trees fall back to 0.1.0).
 BIN_VERSION ?= $(shell git describe --tags --match 'v[0-9]*' --abbrev=0 2>/dev/null | sed 's/^v//')
-build: gateway-proxy
+build: microvm-gateway-proxy
 	$(GO) build -trimpath -buildvcs=false -ldflags "-s -w -X main.version=$(BIN_VERSION)" -o $(BINARY) ./cmd/microvm
 
-## gateway-proxy: small static binary staged into gateway guests
+## microvm-gateway-proxy: small static binary staged into gateway guests
 ## (stdlib only; CGO off so it runs on glibc and musl bases alike).
-gateway-proxy:
-	CGO_ENABLED=0 $(GO) build -trimpath -buildvcs=false -ldflags "-s -w" -o gateway-proxy ./cmd/gateway-proxy
+microvm-gateway-proxy:
+	CGO_ENABLED=0 $(GO) build -trimpath -buildvcs=false -ldflags "-s -w" -o microvm-gateway-proxy ./cmd/microvm-gateway-proxy
 
-## install: build + install do ~/.local/bin (gateway-proxy too: gateway
-## VMs stage it from next to the microvm binary at start)
+## install: build + install do ~/.local/bin (microvm-gateway-proxy too:
+## gateway VMs stage it from next to the microvm binary at start)
 install: build
 	@mkdir -p $(HOME)/.local/bin
 	install -m 755 $(BINARY) $(HOME)/.local/bin/$(BINARY)
-	install -m 755 gateway-proxy $(HOME)/.local/bin/gateway-proxy
-	@echo "installed $(HOME)/.local/bin/$(BINARY) and gateway-proxy"
+	install -m 755 microvm-gateway-proxy $(HOME)/.local/bin/microvm-gateway-proxy
+	@echo "installed $(HOME)/.local/bin/$(BINARY) and microvm-gateway-proxy"
+
+## uninstall: odstráni inštalované binárky z ~/.local/bin
+uninstall:
+	rm -f $(HOME)/.local/bin/$(BINARY) $(HOME)/.local/bin/microvm-gateway-proxy
+	@echo "uninstalled $(HOME)/.local/bin/$(BINARY) and microvm-gateway-proxy"
 
 ## kernel: zbuilduje guest kernel do cache (VERSION=latest|6.12.60|... FRAGMENT=extra.cfg)
 kernel:
@@ -77,4 +82,4 @@ vet:
 
 ## clean: zmaze binárky
 clean:
-	rm -f $(BINARY) gateway-proxy
+	rm -f $(BINARY) microvm-gateway-proxy

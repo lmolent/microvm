@@ -9,8 +9,8 @@ import (
 
 // Run binds listen, serves the health endpoint on health, and serves
 // SOCKS5 connections until the listener closes. Used by both the
-// `microvm gateway-proxy` subcommand and the standalone
-// cmd/gateway-proxy binary shipped into gateway guests.
+// `microvm microvm-gateway-proxy` subcommand and the standalone
+// cmd/microvm-gateway-proxy binary shipped into gateway guests.
 func Run(listen, resolv, health string) error {
 	ln, err := net.Listen("tcp", listen)
 	if err != nil {

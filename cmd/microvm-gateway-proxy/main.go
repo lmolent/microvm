@@ -1,7 +1,8 @@
-// Command gateway-proxy is the guest-side SOCKS5 proxy for gateway
-// VMs. It is a small static binary (stdlib only) staged into gateway
-// guests by the engine, so it runs on any base image (glibc or musl).
-// The host `microvm gateway-proxy` subcommand serves the same code.
+// Command microvm-gateway-proxy is the guest-side SOCKS5 proxy for
+// gateway VMs. It is a small static binary (stdlib only) staged into
+// gateway guests by the engine, so it runs on any base image (glibc
+// or musl). The host `microvm microvm-gateway-proxy` subcommand
+// serves the same code.
 package main
 
 import (

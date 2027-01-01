@@ -85,7 +85,7 @@ case "$_mode" in
     # for gateway VMs, so its presence marks this VM as a gateway.
     # It reads /run/microvm-gw/resolv.conf per connection, so starting
     # before `gw login` is safe; the VPN DNS appears with vpnc-script.
-    if [ -x /usr/local/sbin/microvm-gw-connect ] && [ -x /usr/local/sbin/gateway-proxy ]; then
+    if [ -x /usr/local/sbin/microvm-gw-connect ] && [ -x /usr/local/sbin/microvm-gateway-proxy ]; then
       # The Tailscale IP can appear after the backend reports Running;
       # retry briefly instead of leaving the gateway down until restart.
       _TS_IP=""
@@ -97,10 +97,10 @@ case "$_mode" in
         _i=$((_i + 1))
       done
       if [ -n "$_TS_IP" ]; then
-        /usr/local/sbin/gateway-proxy --listen "$_TS_IP:1080" --health "$_TS_IP:1081" >/dev/console 2>&1 &
-        echo "[net] gateway-proxy on $_TS_IP:1080 (health :1081)"
+        /usr/local/sbin/microvm-gateway-proxy --listen "$_TS_IP:1080" --health "$_TS_IP:1081" >/dev/console 2>&1 &
+        echo "[net] microvm-gateway-proxy on $_TS_IP:1080 (health :1081)"
       else
-        echo "[net] WARNING: no tailscale IP after 30s — gateway-proxy not started"
+        echo "[net] WARNING: no tailscale IP after 30s — microvm-gateway-proxy not started"
       fi
     fi
     ;;

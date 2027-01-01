@@ -224,7 +224,7 @@ EOF
   vm_ssh "$name" 'tailscale status --json 2>/dev/null | grep -q "\"BackendState\": \"Running\""' 2>/dev/null
 }
 
-# --- H1: gateway boots, gateway-proxy listens -------------------------------
+# --- H1: gateway boots, microvm-gateway-proxy listens -------------------------------
 s_H1() {
   hs_start_gateway gw-a 172.20.1.0/24 172.20.1.2 || return 1
   local i
@@ -242,7 +242,7 @@ s_H1() {
     vm_ssh gw-a 'ss -ltn 2>/dev/null | grep -q ":1080"' 2>/dev/null && return 0
     sleep 2
   done
-  echo "H1: gateway-proxy not listening on :1080" >&2
+  echo "H1: microvm-gateway-proxy not listening on :1080" >&2
   vm_ssh gw-a 'ss -ltn 2>&1 | head -10; ps aux | grep -i gateway | grep -v grep' >&2 || true
   tail -15 "$XDG_STATE_HOME/microvm/gw-a/serial.log" >&2 2>/dev/null || true
   return 1
@@ -434,7 +434,7 @@ sys.exit(0 if h.get('gw-a', {}).get('ok') is True else 1)"; then
 hs_start || exit 1
 start_targets || exit 1
 
-run_scenario H1 "gateway boots, gateway-proxy listens" s_H1
+run_scenario H1 "gateway boots, microvm-gateway-proxy listens" s_H1
 run_scenario H2 "tailscale join + QGA VPN status" s_H2
 run_scenario H3 "via reaches target" s_H3
 run_scenario H4 "via fail-closed" s_H4

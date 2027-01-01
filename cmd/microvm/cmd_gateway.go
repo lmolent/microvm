@@ -14,7 +14,7 @@ import (
 func newGatewayProxyCmd() *cobra.Command {
 	var listen, resolv, health string
 	cmd := &cobra.Command{
-		Use:    "gateway-proxy",
+		Use:    "microvm-gateway-proxy",
 		Hidden: true,
 		Short:  "Guest-side SOCKS5 proxy for gateway VMs (remote DNS)",
 		RunE: func(cmd *cobra.Command, args []string) error {

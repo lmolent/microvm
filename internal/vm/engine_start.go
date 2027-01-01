@@ -474,18 +474,19 @@ func (e *Engine) stageMounts(w *startWork) (err error) {
 		if err := stage("/usr/local/sbin/microvm-gw-connect", []byte(gatewayConnectScript(vm.Gateway)), 0o755); err != nil {
 			return err
 		}
-		// gateway-proxy is a small static binary built next to the
-		// microvm binary (make gateway-proxy); stage it so the guest
-		// can serve SOCKS5 on tailscale0 for egress `via:` routing.
+		// microvm-gateway-proxy is a small static binary built next
+		// to the microvm binary (make microvm-gateway-proxy); stage
+		// it so the guest can serve SOCKS5 on tailscale0 for egress
+		// `via:` routing.
 		exe, err := os.Executable()
 		if err != nil {
-			return fmt.Errorf("VM %q: locate gateway-proxy binary: %w", name, err)
+			return fmt.Errorf("VM %q: locate microvm-gateway-proxy binary: %w", name, err)
 		}
-		gwProxy, err := os.ReadFile(filepath.Join(filepath.Dir(exe), "gateway-proxy"))
+		gwProxy, err := os.ReadFile(filepath.Join(filepath.Dir(exe), "microvm-gateway-proxy"))
 		if err != nil {
-			return fmt.Errorf("VM %q: gateway-proxy binary not found next to microvm (build it with `make gateway-proxy`): %w", name, err)
+			return fmt.Errorf("VM %q: microvm-gateway-proxy binary not found next to microvm (build it with `make microvm-gateway-proxy`): %w", name, err)
 		}
-		if err := stage("/usr/local/sbin/gateway-proxy", gwProxy, 0o755); err != nil {
+		if err := stage("/usr/local/sbin/microvm-gateway-proxy", gwProxy, 0o755); err != nil {
 			return err
 		}
 	}
