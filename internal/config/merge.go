@@ -56,22 +56,23 @@ func chainSteps(l *Loaded, chain []namedTemplate) ([]BuildStep, error) {
 	stack := map[string]bool{}
 	var steps []BuildStep
 	for _, nt := range chain {
-		var step recipe.Spec
+		var own recipe.Spec
 		if len(nt.spec.Use.Items) > 0 {
-			if err := l.expandUse(&Spec{}, &step, nt.spec.Use.Items, done, stack); err != nil {
+			if err := l.expandUse(&Spec{}, &steps, nt.spec.Use.Items, done, stack); err != nil {
 				return nil, err
 			}
 		}
-		buildFields(&step, nt.spec)
-		if !buildStepEmpty(step) {
-			steps = append(steps, BuildStep{Kind: "template", Name: nt.name, Spec: step})
+		buildFields(&own, nt.spec)
+		if !buildStepEmpty(own) {
+			steps = append(steps, BuildStep{Kind: "template", Name: nt.name, Spec: own})
 		}
 	}
 	return steps, nil
 }
 
 // BuildStep is one cached recipe to stack on top of the resolved base
-// image, in order. Kind is "template" | "global" | "project".
+// image, in order. Kind is "template" (one per used template, shared by
+// name) | "global" | "group" | "project" (the caller's own build fields).
 
 type BuildStep struct {
 	Kind string
@@ -127,13 +128,15 @@ func buildStepEmpty(spec recipe.Spec) bool {
 }
 
 // expandUse recursively expands a `use:` list into runtime-field merges
-// and build-recipe accumulation. visited guards against cycles.
-// expandUse recursively expands a `use:` list into runtime-field merges
-// and build-recipe accumulation. done tracks already-expanded templates
-// (shared across the whole Merge, so a template used twice builds once);
-// stack detects cycles.
+// and one BuildStep per template. Each template becomes its own
+// Kind:"template" step (nested uses first), so it is built and cached
+// once under its own name and shared by every VM that uses it —
+// instead of being folded into a per-VM bucket (e.g. project-<vm>)
+// that rebuilds the same content under a different filename.
+// done tracks already-expanded templates (shared across the whole
+// Merge, so a template used twice builds once); stack detects cycles.
 
-func (l *Loaded) expandUse(dst *Spec, step *recipe.Spec, uses []string, done map[string]bool, stack map[string]bool) error {
+func (l *Loaded) expandUse(dst *Spec, steps *[]BuildStep, uses []string, done map[string]bool, stack map[string]bool) error {
 	for _, name := range uses {
 		if done[name] {
 			continue
@@ -147,14 +150,18 @@ func (l *Loaded) expandUse(dst *Spec, step *recipe.Spec, uses []string, done map
 		}
 		stack[name] = true
 		if len(t.Use.Items) > 0 {
-			if err := l.expandUse(dst, step, t.Use.Items, done, stack); err != nil {
+			if err := l.expandUse(dst, steps, t.Use.Items, done, stack); err != nil {
 				return err
 			}
 		}
 		delete(stack, name)
 		done[name] = true
 		mergeTemplateFields(dst, t)
-		buildFields(step, t)
+		var own recipe.Spec
+		buildFields(&own, t)
+		if !buildStepEmpty(own) {
+			*steps = append(*steps, BuildStep{Kind: "template", Name: name, Spec: own})
+		}
 	}
 	return nil
 }
@@ -185,11 +192,13 @@ func (l *Loaded) resolveFromChain(from string) ([]namedTemplate, string, error) 
 	return chain, "debian", nil
 }
 
-// applyRecipe expands a template's `template:` preset and `use:` mixins into
-// dst, then merges the template's own fields and accumulates its build
-// recipe into step.
+// applyRecipe expands a template's `template:` preset and `use:` mixins
+// into dst, appending one Kind:"template" BuildStep per template to
+// steps. Only src's own build fields accumulate into step (the caller's
+// bucket, e.g. global/project), so templates stay shared and a VM's own
+// packages never pollute a template layer.
 
-func (l *Loaded) applyRecipe(dst *Spec, src Spec, step *recipe.Spec, done, stack map[string]bool) error {
+func (l *Loaded) applyRecipe(dst *Spec, src Spec, steps *[]BuildStep, step *recipe.Spec, done, stack map[string]bool) error {
 	if src.Template != "" {
 		t, ok := l.findTemplate(src.Template)
 		if !ok {
@@ -204,17 +213,21 @@ func (l *Loaded) applyRecipe(dst *Spec, src Spec, step *recipe.Spec, done, stack
 			}
 		} else {
 			if len(t.Use.Items) > 0 {
-				if err := l.expandUse(dst, step, t.Use.Items, done, stack); err != nil {
+				if err := l.expandUse(dst, steps, t.Use.Items, done, stack); err != nil {
 					return err
 				}
 			}
 			mergeTemplateFields(dst, t)
-			buildFields(step, t)
+			var own recipe.Spec
+			buildFields(&own, t)
+			if !buildStepEmpty(own) {
+				*steps = append(*steps, BuildStep{Kind: "template", Name: src.Template, Spec: own})
+			}
 			dst.presetName = src.Template
 		}
 	}
 	if len(src.Use.Items) > 0 {
-		if err := l.expandUse(dst, step, src.Use.Items, done, stack); err != nil {
+		if err := l.expandUse(dst, steps, src.Use.Items, done, stack); err != nil {
 			return err
 		}
 	}
@@ -280,16 +293,16 @@ func (l *Loaded) Merge(name string) (*VM, error) {
 		}
 		spec.Base = rootBase
 		for _, nt := range chain {
-			var step recipe.Spec
+			var own recipe.Spec
 			if len(nt.spec.Use.Items) > 0 {
-				if err := l.expandUse(&spec, &step, nt.spec.Use.Items, done, stack); err != nil {
+				if err := l.expandUse(&spec, &steps, nt.spec.Use.Items, done, stack); err != nil {
 					return nil, err
 				}
 			}
 			mergeTemplateFields(&spec, nt.spec)
-			buildFields(&step, nt.spec)
-			if !buildStepEmpty(step) {
-				steps = append(steps, BuildStep{Kind: "template", Name: nt.name, Spec: step})
+			buildFields(&own, nt.spec)
+			if !buildStepEmpty(own) {
+				steps = append(steps, BuildStep{Kind: "template", Name: nt.name, Spec: own})
 			}
 		}
 	}
@@ -338,7 +351,7 @@ func (l *Loaded) Merge(name string) (*VM, error) {
 		if t, ok := l.findTemplate("default"); ok {
 			var defStep recipe.Spec
 			if len(t.Use.Items) > 0 {
-				if err := l.expandUse(&spec, &defStep, t.Use.Items, done, stack); err != nil {
+				if err := l.expandUse(&spec, &steps, t.Use.Items, done, stack); err != nil {
 					return nil, err
 				}
 			}
@@ -356,7 +369,7 @@ func (l *Loaded) Merge(name string) (*VM, error) {
 		if useReset {
 			gd.Use = StringList{}
 		}
-		if err := l.applyRecipe(&spec, gd, &globalStep, done, stack); err != nil {
+		if err := l.applyRecipe(&spec, gd, &steps, &globalStep, done, stack); err != nil {
 			return nil, err
 		}
 	}
@@ -366,12 +379,10 @@ func (l *Loaded) Merge(name string) (*VM, error) {
 	// Directory profile (global only): above global defaults, below
 	// the project microvm.yaml, so repo config still composes.
 	if prof := l.matchingProfile(); prof != nil && len(prof.Use) > 0 {
-		var profileStep recipe.Spec
-		if err := l.expandUse(&spec, &profileStep, prof.Use, done, stack); err != nil {
+		// Profiles are only a `use:` carrier: their templates become
+		// shared Kind:"template" steps, not a profile-named bucket.
+		if err := l.expandUse(&spec, &steps, prof.Use, done, stack); err != nil {
 			return nil, err
-		}
-		if !buildStepEmpty(profileStep) {
-			steps = append(steps, BuildStep{Kind: "profile", Name: prof.Match, Spec: profileStep})
 		}
 	}
 	// 3. Project defaults + VM specs (one "project" BuildStep).
@@ -383,7 +394,7 @@ func (l *Loaded) Merge(name string) (*VM, error) {
 		if useReset {
 			pd.Use = StringList{}
 		}
-		if err := l.applyRecipe(&spec, pd, &projectStep, done, stack); err != nil {
+		if err := l.applyRecipe(&spec, pd, &steps, &projectStep, done, stack); err != nil {
 			return nil, err
 		}
 	}
@@ -402,7 +413,7 @@ func (l *Loaded) Merge(name string) (*VM, error) {
 			return nil, fmt.Errorf("VM %q: unknown group %q (not defined in the global config)", name, groupName)
 		}
 		var groupStep recipe.Spec
-		if err := l.applyRecipe(&spec, g, &groupStep, done, stack); err != nil {
+		if err := l.applyRecipe(&spec, g, &steps, &groupStep, done, stack); err != nil {
 			return nil, err
 		}
 		if !buildStepEmpty(groupStep) {
@@ -414,7 +425,7 @@ func (l *Loaded) Merge(name string) (*VM, error) {
 			continue
 		}
 		if vm, ok := f.VMs[name]; ok {
-			if err := l.applyRecipe(&spec, vm, &projectStep, done, stack); err != nil {
+			if err := l.applyRecipe(&spec, vm, &steps, &projectStep, done, stack); err != nil {
 				return nil, err
 			}
 		}

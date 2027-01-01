@@ -56,14 +56,16 @@ vms:
 	if vm.CPUs != 4 {
 		t.Fatalf("CPUs = %d, want 4 (profile template applied over global defaults)", vm.CPUs)
 	}
+	// A profile is only a `use:` carrier: its template becomes a shared
+	// Kind:"template" step, not a profile-named bucket.
 	found := false
 	for _, s := range vm.BuildSteps {
-		if s.Kind == "profile" && s.Name == filepath.Join(home, "work/att/**") {
+		if s.Kind == "template" && s.Name == "att" {
 			found = true
 		}
 	}
 	if !found {
-		t.Fatalf("no profile BuildStep in %+v", vm.BuildSteps)
+		t.Fatalf("no template/att BuildStep in %+v", vm.BuildSteps)
 	}
 	// Outside the glob: profile does not apply.
 	other := filepath.Join(home, "work/osk/api")

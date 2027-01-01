@@ -105,6 +105,69 @@ vms:
 	}
 }
 
+func TestUseBecomesSharedTemplateStepNotProjectStep(t *testing.T) {
+	// `use: [dev]` must become one Kind:"template", Name:"dev" BuildStep
+	// shared by every VM, not folded into a per-VM `project-<vm>` step.
+	// Two VMs using the same template on the same parent must therefore
+	// produce steps with the same Kind/Name/Spec (hence the same Merkle
+	// hash and cache file), and a VM with only `use:` gets no project step.
+	global := writeConfig(t, "config.yaml", `
+templates:
+  dev:
+    packages: [git]
+    run: echo devtool
+vms:
+  okd:
+    use: [dev]
+  test:
+    use: [dev]
+  extra:
+    use: [dev]
+    packages: [jq]
+`)
+	loaded := loadLoaded(t, global)
+	var want *BuildStep
+	for _, name := range []string{"okd", "test"} {
+		vm, err := loaded.Merge(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(vm.BuildSteps) != 1 {
+			t.Fatalf("Merge(%q) build steps = %+v, want exactly one template step", name, vm.BuildSteps)
+		}
+		st := vm.BuildSteps[0]
+		if st.Kind != "template" || st.Name != "dev" {
+			t.Fatalf("Merge(%q) step = %s/%s, want template/dev", name, st.Kind, st.Name)
+		}
+		if want == nil {
+			want = &st
+		} else if !slices.Equal(st.Spec.Packages, want.Spec.Packages) || st.Spec.Run != want.Spec.Run {
+			t.Fatalf("Merge(%q) template spec = %+v, differs from %q's %+v", name, st.Spec, "okd", want.Spec)
+		}
+	}
+	// A VM's own packages stay in its own project step, on top of the
+	// shared template layer — they must not pollute the template step.
+	vm, err := loaded.Merge("extra")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(vm.BuildSteps) != 2 {
+		t.Fatalf("Merge(extra) build steps = %+v, want template/dev + project/extra", vm.BuildSteps)
+	}
+	if vm.BuildSteps[0].Kind != "template" || vm.BuildSteps[0].Name != "dev" {
+		t.Fatalf("extra first step = %s/%s, want template/dev", vm.BuildSteps[0].Kind, vm.BuildSteps[0].Name)
+	}
+	if len(vm.BuildSteps[0].Spec.Packages) != 1 || vm.BuildSteps[0].Spec.Packages[0] != "git" {
+		t.Fatalf("template step packages = %+v, want [git] only", vm.BuildSteps[0].Spec.Packages)
+	}
+	if vm.BuildSteps[1].Kind != "project" || vm.BuildSteps[1].Name != "extra" {
+		t.Fatalf("extra second step = %s/%s, want project/extra", vm.BuildSteps[1].Kind, vm.BuildSteps[1].Name)
+	}
+	if len(vm.BuildSteps[1].Spec.Packages) != 1 || vm.BuildSteps[1].Spec.Packages[0] != "jq" {
+		t.Fatalf("project step packages = %+v, want [jq] only", vm.BuildSteps[1].Spec.Packages)
+	}
+}
+
 func TestFlatConfigAndGlobalProjectSteps(t *testing.T) {
 	global := writeConfig(t, "config.yaml", `
 use: [opencode, agy]
@@ -128,18 +191,29 @@ forwards:
 	}
 	// The global `use: [opencode, agy]` names templates explicitly, so
 	// the `default` fallback must NOT be stacked on top of it (that would
-	// install opencode/agy twice).
-	if len(vm.BuildSteps) != 2 {
-		t.Fatalf("build steps = %d, want 2 (global + project)", len(vm.BuildSteps))
+	// install opencode/agy twice). The used templates become their own
+	// shared steps; only the global file's own packages stay in `global`.
+	if len(vm.BuildSteps) != 4 {
+		t.Fatalf("build steps = %d, want 4 (template/opencode, template/agy, global, project)", len(vm.BuildSteps))
 	}
-	if vm.BuildSteps[0].Name != "global" || vm.BuildSteps[1].Name != "proj" {
-		t.Fatalf("step names = %q, %q", vm.BuildSteps[0].Name, vm.BuildSteps[1].Name)
+	if vm.BuildSteps[0].Kind != "template" || vm.BuildSteps[0].Name != "opencode" ||
+		vm.BuildSteps[1].Kind != "template" || vm.BuildSteps[1].Name != "agy" {
+		t.Fatalf("template steps = %+v, %+v", vm.BuildSteps[0], vm.BuildSteps[1])
 	}
 	if vm.BuildSteps[0].Spec.Mise["opencode"] != "latest" {
-		t.Fatalf("global step mise = %+v", vm.BuildSteps[0].Spec.Mise)
+		t.Fatalf("template step mise = %+v", vm.BuildSteps[0].Spec.Mise)
 	}
-	if vm.BuildSteps[1].Spec.Mise["node"] != "22" {
-		t.Fatalf("project step mise = %+v", vm.BuildSteps[1].Spec.Mise)
+	if vm.BuildSteps[2].Kind != "global" || vm.BuildSteps[2].Name != "global" {
+		t.Fatalf("third step = %s/%s, want global/global", vm.BuildSteps[2].Kind, vm.BuildSteps[2].Name)
+	}
+	if len(vm.BuildSteps[2].Spec.Mise) != 0 || len(vm.BuildSteps[2].Spec.Packages) != 1 || vm.BuildSteps[2].Spec.Packages[0] != "ripgrep" {
+		t.Fatalf("global step = %+v, want only packages [ripgrep]", vm.BuildSteps[2].Spec)
+	}
+	if vm.BuildSteps[3].Kind != "project" || vm.BuildSteps[3].Name != "proj" {
+		t.Fatalf("fourth step = %s/%s, want project/proj", vm.BuildSteps[3].Kind, vm.BuildSteps[3].Name)
+	}
+	if vm.BuildSteps[3].Spec.Mise["node"] != "22" {
+		t.Fatalf("project step mise = %+v", vm.BuildSteps[3].Spec.Mise)
 	}
 	if len(vm.Forwards) != 1 || vm.Forwards[0].Host != 3000 {
 		t.Fatalf("forwards = %+v", vm.Forwards)

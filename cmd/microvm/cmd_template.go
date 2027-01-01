@@ -336,8 +336,45 @@ func newTemplateCmd() *cobra.Command {
 		},
 	}
 	export.Flags().StringVar(&exportKernel, "kernel", "", "builder kernel version (default: newest LTS)")
-	cmd.AddCommand(show, build, export)
+	var pruneDryRun, pruneAll bool
+	prune := &cobra.Command{
+		Use:   "prune",
+		Short: "Delete cached recipe templates no VM overlay references",
+		Long: "Delete cached recipe qcow2 files (in ~/.cache/microvm/templates) that no VM's disk overlay references anymore. " +
+			"By default only files older than 24h are considered; --all ignores age. " +
+			"Deleted recipes are rebuilt on demand from config. A prune also runs automatically after every VM start.",
+		Example: `  microvm template prune --dry-run
+  microvm template prune`,
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runTemplatePrune(pruneDryRun, pruneAll)
+		},
+	}
+	prune.Flags().BoolVarP(&pruneDryRun, "dry-run", "n", false, "show what would be deleted, without deleting it")
+	prune.Flags().BoolVar(&pruneAll, "all", false, "ignore the 24h age guard (still keeps referenced and locked recipes)")
+	cmd.AddCommand(show, build, export, prune)
 	return cmd
+}
+
+func runTemplatePrune(dryRun, all bool) error {
+	opts := recipe.PruneOpts{DryRun: dryRun, MinAge: recipe.DefaultPruneMinAge}
+	if all {
+		opts.MinAge = 0
+	}
+	count, bytes, err := recipe.Prune(logf2, opts)
+	if err != nil {
+		return err
+	}
+	if count == 0 {
+		fmt.Println("nothing to prune — all cached recipes are referenced, young, or locked")
+		return nil
+	}
+	if dryRun {
+		fmt.Printf("dry run: would prune %d recipe(s), would free %s\n", count, humanBytes(bytes))
+	} else {
+		fmt.Printf("pruned %d recipe(s), freed %s\n", count, humanBytes(bytes))
+	}
+	return nil
 }
 
 func runTemplateList(jsonFlag bool, outFmt string) error {

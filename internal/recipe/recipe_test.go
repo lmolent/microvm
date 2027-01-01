@@ -74,6 +74,22 @@ func TestBuildScriptQuotesInterpolatedValues(t *testing.T) {
 	}
 }
 
+func TestRecipeNameFor(t *testing.T) {
+	cases := []struct{ kind, name, want string }{
+		{"template", "dev", "template-dev"},
+		{"template", "default", "template-default"},
+		{"project", "okd", "project-okd"},
+		{"group", "personal", "group-personal"},
+		// The global bucket is named after its kind; don't double it.
+		{"global", "global", "global"},
+	}
+	for _, c := range cases {
+		if got := recipeNameFor(c.kind, c.name); got != c.want {
+			t.Errorf("recipeNameFor(%q, %q) = %q, want %q", c.kind, c.name, got, c.want)
+		}
+	}
+}
+
 func TestVPNRecipeNames(t *testing.T) {
 	// StackVPN names artifacts vpn-<kind>-<hash12>.qcow2 under the templates dir.
 	for _, kind := range []string{"wg", "tailscale", "openconnect", "ocserv"} {

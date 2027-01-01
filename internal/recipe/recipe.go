@@ -131,10 +131,20 @@ func StackVPN(kind, parentQcow2, parentHash, kernelPath string, logf func(string
 	return p, h, nil
 }
 
+// recipeNameFor is the artifact name for a BuildStep: kind + "-" + name,
+// except when name already is the kind (the global bucket), which would
+// double it into "global-global".
+func recipeNameFor(kind, name string) string {
+	if name == kind {
+		return kind
+	}
+	return kind + "-" + name
+}
+
 // StackRecipe builds (or reuses from cache) one recipe recipe on top of
 // parent and returns the new top image + its hash. The recipe is named
-// kind+"-"+name and is Merkle-rooted on the parent, like StackVPN. An
-// empty recipe (no packages/mise/run) is a no-op.
+// recipeNameFor(kind, name) and is Merkle-rooted on the parent, like
+// StackVPN. An empty recipe (no packages/mise/run) is a no-op.
 func Stack(kind, name string, spec Spec, parentQcow2, parentHash, kernelPath string, logf func(string, ...any)) (string, string, error) {
 	if logf == nil {
 		logf = func(string, ...any) {}
@@ -142,7 +152,7 @@ func Stack(kind, name string, spec Spec, parentQcow2, parentHash, kernelPath str
 	if len(spec.Packages) == 0 && len(spec.Mise) == 0 && strings.TrimSpace(spec.Run) == "" {
 		return parentQcow2, parentHash, nil
 	}
-	recipeName := kind + "-" + name
+	recipeName := recipeNameFor(kind, name)
 	h := Hash(spec, parentHash)
 	p := CachePath(recipeName, h)
 	if err := ensureRecipe(kind+" recipe", recipeName, spec, parentQcow2, parentHash, h, p, kernelPath, logf); err != nil {

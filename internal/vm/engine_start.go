@@ -78,6 +78,13 @@ func (e *Engine) Start(name string, opt StartOptions) (st *State, err error) {
 	if err := e.prepareArtifacts(w); err != nil {
 		return nil, err
 	}
+	// Best-effort housekeeping: drop recipe generations no VM overlay
+	// references anymore (older than recipe.DefaultPruneMinAge). The
+	// just-built chain is referenced by this VM's overlay (or young, if
+	// ephemeral). A prune failure must never fail the start.
+	if _, _, perr := recipe.Prune(w.logf, recipe.PruneOpts{MinAge: recipe.DefaultPruneMinAge}); perr != nil {
+		w.logf("recipe prune: %v (continuing)", perr)
+	}
 	if err := e.stageMounts(w); err != nil {
 		return nil, err
 	}

@@ -205,10 +205,11 @@ vms:
 ```
 
 `mise:` accepts a list (`[node@22, pnpm]`, bare names mean `@latest`),
-a `{tool: version}` map, or `{use: [...]}`. Global `use:` builds **once**
-into a cached `global` recipe; each project's delta stacks on top as a
-small cached recipe. `mounts:` and `command:` can also be set per VM
-(VM wins over the template).
+a `{tool: version}` map, or `{use: [...]}`. Each template named by
+`use:` (or `template:`) builds **once** into a cached `template-<name>`
+recipe shared by every VM that uses it; global/project/VM build fields
+stack on top as their own small cached recipes. `mounts:` and
+`command:` can also be set per VM (VM wins over the template).
 
 #### Mounts: `mode: rw | ro | copy`
 
