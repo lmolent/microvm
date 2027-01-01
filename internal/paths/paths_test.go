@@ -41,6 +41,15 @@ func TestVMStateDirNeverEscapes(t *testing.T) {
 	}
 }
 
+func TestMicrovmKeyPathFallsBackToHome(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", "")
+	if got, want := MicrovmKeyPath(), filepath.Join(home, ".config", "microvm", "id_ed25519"); got != want {
+		t.Errorf("MicrovmKeyPath() = %s, want %s", got, want)
+	}
+}
+
 func TestBootstrapDirHonorsXDGConfigHome(t *testing.T) {
 	xdg := t.TempDir()
 	t.Setenv("XDG_CONFIG_HOME", xdg)

@@ -66,6 +66,14 @@ func BootstrapDir(name string) string {
 	return filepath.Join(configHome(), "microvm", "bootstrap", safeSegment(name))
 }
 
+// MicrovmKeyPath is the host-private ed25519 keypair microvm manages for
+// itself (id_ed25519 / id_ed25519.pub): one global key used by every VM
+// that has no explicit ssh.keys configured. The private key never leaves
+// the host; only the .pub is injected into guests at boot.
+func MicrovmKeyPath() string {
+	return filepath.Join(configHome(), "microvm", "id_ed25519")
+}
+
 // SSHConfigPath is the generated ssh_config included by ~/.ssh/config after
 // `microvm ssh config-install`.
 func SSHConfigPath() (string, error) {
