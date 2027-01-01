@@ -18,6 +18,31 @@ import (
 	"microvm/internal/vm"
 )
 
+func TestSSHTarget(t *testing.T) {
+	if got := sshTarget("devbox"); got != "vm-devbox" {
+		t.Errorf("sshTarget(\"devbox\") = %q, want \"vm-devbox\"", got)
+	}
+}
+
+func TestSSHConfigFileRefreshesAndReturnsPath(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	e := &vm.Engine{Loaded: &config.Loaded{Global: &config.File{VMs: map[string]config.Spec{
+		"devbox": {SSH: &config.SSHSpec{User: "guest"}},
+	}}}}
+	got, err := sshConfigFile(e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, _ := paths.SSHConfigPath()
+	if got != want {
+		t.Errorf("sshConfigFile = %s, want %s", got, want)
+	}
+	if _, err := os.Stat(got); err != nil {
+		t.Fatalf("sshConfigFile did not generate %s: %v", got, err)
+	}
+}
+
 func TestResolveSSHKeysExplicitOnly(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)

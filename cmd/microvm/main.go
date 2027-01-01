@@ -20,6 +20,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"microvm/internal/config"
+	"microvm/internal/paths"
 	"microvm/internal/sshcfg"
 	"microvm/internal/vm"
 )
@@ -328,6 +329,17 @@ func statusf(format string, args ...any) {
 // failure never fails the lifecycle operation that triggered it.
 func refreshSSHConfig(e *vm.Engine) {
 	_, _ = sshcfg.Generate(e.Loaded)
+}
+
+// sshTarget is the Host alias of a VM in the generated ssh_config.
+func sshTarget(name string) string { return "vm-" + name }
+
+// sshConfigFile regenerates the generated ssh_config (so assigned ports and
+// identities are current) and returns its path. Internal ssh/scp/sftp calls
+// use `-F <path>` instead of reading the user's ~/.ssh/config.
+func sshConfigFile(e *vm.Engine) (string, error) {
+	refreshSSHConfig(e)
+	return paths.SSHConfigPath()
 }
 
 func newEngine() (*vm.Engine, error) {

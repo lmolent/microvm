@@ -235,8 +235,14 @@ func runSSH(args []string) error {
 		if err != nil {
 			return err
 		}
+		cfg, cfgErr := sshConfigFile(e)
+		if cfgErr != nil {
+			return cfgErr
+		}
 		sshArgs := []string{
-			"-p", strconv.Itoa(conn.Port),
+			// The generated ssh_config carries Host/User/Port/IdentityFile and
+			// IdentitiesOnly; the user's ~/.ssh/config is never consulted.
+			"-F", cfg,
 			"-o", "StrictHostKeyChecking=accept-new",
 			"-o", "UserKnownHostsFile=/dev/null",
 			// Fail fast instead of hanging when the guest is wedged (e.g. an
@@ -251,10 +257,7 @@ func runSSH(args []string) error {
 			"-o", "ControlPersist=60s",
 			"-o", "LogLevel=ERROR",
 		}
-		for _, id := range conn.Identity {
-			sshArgs = append(sshArgs, "-i", id)
-		}
-		target := conn.User + "@" + conn.Host
+		target := sshTarget(name)
 		restArgs := rest
 		if i := indexOf(rest, "--"); i >= 0 {
 			restArgs = rest[i+1:]
@@ -375,22 +378,25 @@ func runGUI(name string, app []string, noGPU bool) error {
 		<-clientDone
 		return err
 	}
-	conn, err := sshcfg.ResolveConn(e.Loaded, name)
+	// ResolveConn guards that the VM is really running and resolvable.
+	if _, rerr := sshcfg.ResolveConn(e.Loaded, name); rerr != nil {
+		client.Process.Kill() //nolint:errcheck
+		<-clientDone
+		return rerr
+	}
+	cfg, err := sshConfigFile(e)
 	if err != nil {
 		client.Process.Kill() //nolint:errcheck
 		<-clientDone
 		return err
 	}
 	sshArgs := []string{
-		"-p", strconv.Itoa(conn.Port),
+		"-F", cfg,
 		"-o", "StrictHostKeyChecking=accept-new",
 		"-o", "UserKnownHostsFile=/dev/null",
 		// suppress the host-key notice; the waypipe stream is a dedicated
 		// long-lived connection, so it is deliberately NOT multiplexed
 		"-o", "LogLevel=ERROR",
-	}
-	for _, id := range conn.Identity {
-		sshArgs = append(sshArgs, "-i", id)
 	}
 	quoted := make([]string, len(app))
 	for i, a := range app {
@@ -402,7 +408,7 @@ func runGUI(name string, app []string, noGPU bool) error {
 	}
 	remote := fmt.Sprintf("XDG_RUNTIME_DIR=/run/user/%d waypipe --vsock -s 2:%d %sserver %s",
 		os.Getuid(), port, gpuArg, strings.Join(quoted, " "))
-	sshArgs = append(sshArgs, conn.User+"@"+conn.Host, remote)
+	sshArgs = append(sshArgs, sshTarget(name), remote)
 
 	guest := exec.CommandContext(signalCtx, "ssh", sshArgs...)
 	guest.Stdin, guest.Stdout, guest.Stderr = os.Stdin, os.Stdout, os.Stderr
@@ -465,8 +471,13 @@ func runSession(e *vm.Engine, name string, o sessionOpts) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	cfg, cfgErr := sshConfigFile(e)
+	if cfgErr != nil {
+		return 0, cfgErr
+	}
 	sshArgs := []string{
-		"-p", strconv.Itoa(conn.Port),
+		// Generated ssh_config carries Host/User/Port/IdentityFile + IdentitiesOnly.
+		"-F", cfg,
 		"-o", "StrictHostKeyChecking=accept-new",
 		"-o", "UserKnownHostsFile=/dev/null",
 		// Fail fast instead of hanging when the guest is wedged (e.g. an
@@ -480,9 +491,6 @@ func runSession(e *vm.Engine, name string, o sessionOpts) (int, error) {
 		"-o", "ControlPath=" + filepath.Join(paths.VMStateDir(name), "ssh.ctl"),
 		"-o", "ControlPersist=60s",
 		"-o", "LogLevel=ERROR",
-	}
-	for _, id := range conn.Identity {
-		sshArgs = append(sshArgs, "-i", id)
 	}
 	// allocate a tty for an interactive shell or an explicit -t
 	if o.tty || o.command == "" {
@@ -523,7 +531,7 @@ func runSession(e *vm.Engine, name string, o sessionOpts) (int, error) {
 	} else {
 		remote += "exec ${SHELL:-/bin/sh}"
 	}
-	sshArgs = append(sshArgs, conn.User+"@"+conn.Host, remote)
+	sshArgs = append(sshArgs, sshTarget(name), remote)
 	if o.tty {
 		title := name
 		if conn.VM != nil && conn.VM.Group != "" {
@@ -1063,29 +1071,29 @@ func runCP(args []string) error {
 	if !waitGuestReady(vmName, 25*time.Second) {
 		return guestNotReadyErr(vmName)
 	}
-	conn, cerr := sshcfg.ResolveConn(e.Loaded, vmName)
+	if _, cerr := sshcfg.ResolveConn(e.Loaded, vmName); cerr != nil {
+		return cerr
+	}
+	cfg, cerr := sshConfigFile(e)
 	if cerr != nil {
 		return cerr
 	}
 	// Prefer the sftp protocol (batch mode); fall back to scp only when
 	// sftp is unavailable. Both propagate their exit code.
 	if _, err := exec.LookPath("sftp"); err == nil {
-		return cpViaSftp(conn, hostPath, vmPath, toVM)
+		return cpViaSftp(cfg, sshTarget(vmName), hostPath, vmPath, toVM)
 	}
 	if _, err := exec.LookPath("scp"); err != nil {
 		return fmt.Errorf("neither sftp nor scp found on PATH")
 	}
 	scpArgs := []string{
-		"-P", strconv.Itoa(conn.Port),
+		"-F", cfg,
 		"-r",
 		"-o", "StrictHostKeyChecking=accept-new",
 		"-o", "UserKnownHostsFile=/dev/null",
 		"-o", "LogLevel=ERROR",
 	}
-	for _, id := range conn.Identity {
-		scpArgs = append(scpArgs, "-i", id)
-	}
-	target := conn.User + "@" + conn.Host + ":" + vmPath
+	target := sshTarget(vmName) + ":" + vmPath
 	if toVM {
 		scpArgs = append(scpArgs, hostPath, target)
 	} else {
@@ -1103,9 +1111,11 @@ func runCP(args []string) error {
 	return nil
 }
 
-// cpViaSftp copies one path via an sftp batch file (-r for directories).
+// cpViaSftp copies one path via an sftp batch file (-r for directories),
+// connecting through the generated ssh_config (cfg) under the VM's Host
+// alias (target).
 
-func cpViaSftp(conn *sshcfg.Conn, hostPath, vmPath string, toVM bool) error {
+func cpViaSftp(cfg, target, hostPath, vmPath string, toVM bool) error {
 	batch, err := os.CreateTemp("", "microvm-cp-*.batch")
 	if err != nil {
 		return err
@@ -1133,16 +1143,13 @@ func cpViaSftp(conn *sshcfg.Conn, hostPath, vmPath string, toVM bool) error {
 		return cerr
 	}
 	args := []string{
-		"-P", strconv.Itoa(conn.Port),
+		"-F", cfg,
 		"-b", batch.Name(),
 		"-o", "StrictHostKeyChecking=accept-new",
 		"-o", "UserKnownHostsFile=/dev/null",
 		"-o", "LogLevel=ERROR",
+		target,
 	}
-	for _, id := range conn.Identity {
-		args = append(args, "-i", id)
-	}
-	args = append(args, conn.User+"@"+conn.Host)
 	cmd := exec.Command("sftp", args...) //nolint:gosec
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	if err := cmd.Run(); err != nil {

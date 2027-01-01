@@ -213,11 +213,10 @@ func Uninstall() error {
 
 // Conn describes how to reach a VM over ssh.
 type Conn struct {
-	Host     string
-	Port     int
-	User     string
-	Identity []string
-	VM       *config.VM
+	Host string
+	Port int
+	User string
+	VM   *config.VM
 }
 
 // ResolveConn builds the ssh connection parameters for a VM (config + state).
@@ -230,7 +229,5 @@ func ResolveConn(l *config.Loaded, name string) (*Conn, error) {
 	if st == nil || !st.Running() {
 		return nil, fmt.Errorf("VM %q is not running — start it first: microvm run -d --name %s", name, name)
 	}
-	c := &Conn{Host: "127.0.0.1", Port: st.SSHPort, User: v.SSH.User, VM: v}
-	c.Identity = sshkey.Identities(sshkey.EffectiveKeys(v.SSH.Keys))
-	return c, nil
+	return &Conn{Host: "127.0.0.1", Port: st.SSHPort, User: v.SSH.User, VM: v}, nil
 }

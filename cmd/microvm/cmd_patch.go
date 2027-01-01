@@ -49,11 +49,15 @@ func runPatch(name string, apply bool) error {
 	if st == nil || !st.Running() {
 		return fmt.Errorf("VM %q is not running — start it first", name)
 	}
+	cfg, err := sshConfigFile(e)
+	if err != nil {
+		return err
+	}
 	// git diff in the guest clone vs the host tree at /mnt/host.
-	patch, err := exec.Command("ssh", "-p", fmt.Sprint(st.SSHPort),
+	patch, err := exec.Command("ssh", "-F", cfg,
 		"-o", "StrictHostKeyChecking=accept-new", "-o", "UserKnownHostsFile=/dev/null",
 		"-o", "LogLevel=ERROR", "-o", "BatchMode=yes",
-		v.SSH.User+"@127.0.0.1",
+		sshTarget(name),
 		"git -C /workspace add -N . >/dev/null 2>&1; git -C /workspace diff --no-color --no-ext-diff",
 	).Output()
 	if err != nil {
