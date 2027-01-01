@@ -98,5 +98,3 @@ func Identities(pubKeys []string) []string {
 	}
 	return out
 }
-
-

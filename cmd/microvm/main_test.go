@@ -43,6 +43,19 @@ func TestSSHConfigFileRefreshesAndReturnsPath(t *testing.T) {
 	}
 }
 
+func TestSSHConfigFilePropagatesGenerateError(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	// An invalid VM name makes Generate fail wholesale; internal ssh calls
+	// must not proceed against a stale/missing config file.
+	e := &vm.Engine{Loaded: &config.Loaded{Global: &config.File{VMs: map[string]config.Spec{
+		"bad\nname": {SSH: &config.SSHSpec{User: "guest"}},
+	}}}}
+	if _, err := sshConfigFile(e); err == nil {
+		t.Fatal("sshConfigFile with invalid VM name: expected error, got nil")
+	}
+}
+
 func TestResolveSSHKeysExplicitOnly(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)

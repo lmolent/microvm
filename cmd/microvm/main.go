@@ -336,9 +336,13 @@ func sshTarget(name string) string { return "vm-" + name }
 
 // sshConfigFile regenerates the generated ssh_config (so assigned ports and
 // identities are current) and returns its path. Internal ssh/scp/sftp calls
-// use `-F <path>` instead of reading the user's ~/.ssh/config.
+// use `-F <path>` instead of reading the user's ~/.ssh/config. A failed
+// regeneration is an error: proceeding against a stale file could point at
+// a port reassigned to another VM.
 func sshConfigFile(e *vm.Engine) (string, error) {
-	refreshSSHConfig(e)
+	if _, err := sshcfg.Generate(e.Loaded); err != nil {
+		return "", err
+	}
 	return paths.SSHConfigPath()
 }
 

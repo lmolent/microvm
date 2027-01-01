@@ -184,6 +184,7 @@ func runSSHKeyAdd(name, kf string) error {
 		}
 		fmt.Printf("key stored in %s — it will be injected on the next `microvm run -d --name %s`%s\n",
 			boot, name, liveHint(name))
+		fmt.Printf("note: host-side `microvm ssh` offers only IdentityFile keys (IdentitiesOnly) — for login, the private half must live in ~/.ssh (injected by default) or in ssh.keys/--ssh-key\n")
 		return nil
 	}
 }

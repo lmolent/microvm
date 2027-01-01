@@ -643,7 +643,11 @@ By default every guest also trusts your `~/.ssh/*.pub` keys — only the
 `.pub` files are read and injected via the boot-time key share; your
 `~/.ssh/config` is never read or written. To restrict a VM to specific keys
 (use only these): `-i/--ssh-key <pub>` on `run`, `ssh.keys:` in config, or
-`microvm ssh key add <vm> <file>`. To rotate microvm's key: delete the
+`microvm ssh key add <vm> <file>`. Note: host-side connections offer only
+the `IdentityFile` identities of that set (`IdentitiesOnly`) — a key staged
+with `ssh key add` whose private half lives only in your ssh-agent won't be
+offered; keep its private half in `~/.ssh` (or list it in `ssh.keys`).
+To rotate microvm's key: delete the
 keypair and restart the VMs (the new `.pub` is injected at boot).
 
 Aliases live in a generated `~/.config/microvm/ssh_config` (VM as `vm-<name>`).
