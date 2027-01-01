@@ -403,7 +403,7 @@ func (l *Loaded) Merge(name string) (*VM, error) {
 	// group's Spec underneath the VM specs below. Effective group
 	// priority: VM specs (Adhoc, Global, Project; last wins) over
 	// project defaults over global defaults.
-	if groupName := effectiveGroup(l, name); groupName != "" {
+	if groupName := l.EffectiveGroup(name); groupName != "" {
 		var g Spec
 		var ok bool
 		if l.Global != nil {
@@ -771,11 +771,13 @@ func DefaultGroup(l *Loaded) string {
 	return group
 }
 
-// effectiveGroup resolves the group a VM would carry after
+// EffectiveGroup resolves the group a VM would carry after
 // defaults and VM specs merge: VM specs win (Adhoc, then
 // Global, then Project; last non-empty wins), over project
-// defaults, over global defaults.
-func effectiveGroup(l *Loaded, name string) string {
+// defaults, over global defaults. Groups set only by template
+// expansion are ignored, matching Merge's group-profile
+// application.
+func (l *Loaded) EffectiveGroup(name string) string {
 	group := ""
 	if l.Global != nil && l.Global.Defaults.Group != nil {
 		group = *l.Global.Defaults.Group

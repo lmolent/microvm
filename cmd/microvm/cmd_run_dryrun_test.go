@@ -228,6 +228,131 @@ func TestRunDryRunMissingWorkspace(t *testing.T) {
 	}
 }
 
+func TestRunDryRunTemplateOnlyGroupNoProfileClaim(t *testing.T) {
+	cfg := setupDryRunHome(t)
+	if err := os.WriteFile(cfg, []byte("groups:\n  personal:\n    vpn:\n      tailscale:\n        login_server: https://hs.example\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(t.TempDir(), "okd")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// The group comes only from template expansion, which Merge's
+	// effectiveGroup ignores — the profile must NOT be claimed.
+	if err := os.WriteFile(filepath.Join(dir, "microvm.yaml"), []byte("templates:\n  dev:\n    group: personal\n    packages: [htop]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(dir)
+	out, err := runRootCapture(t, "run", "--dry-run", "dev")
+	if err != nil {
+		t.Fatalf("run --dry-run: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "group: personal") {
+		t.Fatalf("plan missing merged group:\n%s", out)
+	}
+	if strings.Contains(out, "profile: global groups.personal") {
+		t.Fatalf("plan falsely claims profile was applied:\n%s", out)
+	}
+	if strings.Contains(out, "login_server=https://hs.example") {
+		t.Fatalf("plan shows profile values that were never merged:\n%s", out)
+	}
+	for _, line := range strings.Split(out, "\n") {
+		if strings.HasPrefix(line, "build:") && strings.Contains(line, "group:") {
+			t.Fatalf("build line falsely claims a group step:\n%s", out)
+		}
+	}
+}
+
+func TestRunDryRunViaMissingAuthKey(t *testing.T) {
+	setupDryRunHome(t)
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "microvm.yaml"), []byte("egress: balanced\nvia: headscale:gw-1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(dir)
+	out, err := runRootCapture(t, "run", "--dry-run", "dev")
+	if err == nil || !strings.Contains(err.Error(), "TS_AUTHKEY") {
+		t.Fatalf("dry-run with via and no authkey: err = %v, want TS_AUTHKEY error\n%s", err, out)
+	}
+}
+
+func TestRunDryRunEgressRouteMissingAuthKey(t *testing.T) {
+	setupDryRunHome(t)
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "microvm.yaml"), []byte("egress: balanced\negress_routes:\n  - { match: corp.example.com, via: headscale:gw-1 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(dir)
+	out, err := runRootCapture(t, "run", "--dry-run", "dev")
+	if err == nil || !strings.Contains(err.Error(), "TS_AUTHKEY") {
+		t.Fatalf("dry-run with headscale route and no authkey: err = %v, want TS_AUTHKEY error\n%s", err, out)
+	}
+	if !strings.Contains(out, "corp.example.com") {
+		t.Fatalf("plan missing egress route:\n%s", out)
+	}
+}
+
+func TestRunDryRunStateOnlyExists(t *testing.T) {
+	setupDryRunHome(t)
+	dir := t.TempDir()
+	stateDir := filepath.Join(paths.StateDir(), "ghost")
+	if err := os.MkdirAll(stateDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stateDir, "state.json"), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(dir)
+	_, err := runRootCapture(t, "run", "--dry-run", "--name", "ghost", ".")
+	if err == nil || !strings.Contains(err.Error(), "only for new VMs") {
+		t.Fatalf("dry-run on state-only VM: err = %v, want only-for-new error", err)
+	}
+}
+
+func TestRunDryRunSelectsProjectVM(t *testing.T) {
+	setupDryRunHome(t)
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "microvm.yaml"), []byte("vms:\n  work: {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(dir)
+	_, err := runRootCapture(t, "run", "--dry-run", ".")
+	if err == nil || !strings.Contains(err.Error(), "only for new VMs") {
+		t.Fatalf("dry-run selecting a config VM: err = %v, want only-for-new error", err)
+	}
+}
+
+func TestRunDryRunUnknownGroup(t *testing.T) {
+	cfg := setupDryRunHome(t)
+	if err := os.WriteFile(cfg, []byte("groups:\n  other:\n    egress: open\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(t.TempDir())
+	_, err := runRootCapture(t, "run", "--dry-run", "--group", "nosuch", "dev")
+	if err == nil || !strings.Contains(err.Error(), "unknown group") {
+		t.Fatalf("dry-run with unknown --group: err = %v, want unknown group", err)
+	}
+}
+
+func TestRunDryRunOAuthMissing(t *testing.T) {
+	cfg := setupDryRunHome(t)
+	// oauth is host-facing: sanitize drops it from project configs,
+	// so the fixture puts it in the global defaults.
+	if err := os.WriteFile(cfg, []byte("defaults:\n  oauth:\n    github:\n      token_url: https://github.com/login/oauth/access_token\n      client_id: abc\n      refresh_secret: GH_REFRESH\n      api_hosts: [api.github.com]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "microvm.yaml"), []byte("egress: balanced\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(dir)
+	t.Setenv("GH_REFRESH", "")
+	_, err := runRootCapture(t, "run", "--dry-run", "dev")
+	if err == nil || !strings.Contains(err.Error(), "GH_REFRESH") {
+		t.Fatalf("dry-run with missing oauth refresh secret: err = %v, want GH_REFRESH error", err)
+	}
+}
+
 func TestRunDryRunEgressSecretMissing(t *testing.T) {
 	cfg := setupDryRunHome(t)
 	if err := os.WriteFile(cfg, []byte("groups:\n  unused:\n    egress: open\n"), 0o644); err != nil {
