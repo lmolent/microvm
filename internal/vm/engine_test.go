@@ -9,7 +9,10 @@ import (
 	"sync"
 	"testing"
 
+	"path/filepath"
+
 	"microvm/internal/config"
+	"microvm/internal/paths"
 	"microvm/internal/secrets"
 	"net"
 )
@@ -65,6 +68,81 @@ func TestResolveTsAuthkeyScopeOrder(t *testing.T) {
 	if got := resolveTsAuthkey(w); got != "config-key" {
 		t.Fatalf("config only: resolveTsAuthkey = %q, want config-key", got)
 	}
+}
+
+func TestStageMountsWGAndTailscaleBothStaged(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("TS_AUTHKEY", "env-test-key")
+	conf := filepath.Join(t.TempDir(), "wg0.conf")
+	if err := os.WriteFile(conf, []byte("[Interface]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	w := &startWork{
+		name: "combo",
+		vm: &config.VM{
+			VPN:       []string{"wg", "tailscale"},
+			VpnConf:   conf,
+			Egress:    "open",
+			Tailscale: &config.TailscaleSpec{LoginServer: "http://192.168.2.155:8080"},
+			SSH:       config.SSHSpec{User: "guest"},
+		},
+		logf: func(string, ...any) {},
+	}
+	if err := (&Engine{}).stageMounts(w); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if w.portHold != nil {
+			_ = w.portHold.Close()
+		}
+	}()
+	vpnDir := filepath.Join(paths.VMStateDir("combo"), "vpn")
+	for _, f := range []string{"wg0.conf", "ts-authkey", "ts-flags"} {
+		if _, err := os.Stat(filepath.Join(vpnDir, f)); err != nil {
+			t.Fatalf("expected staged %s in %s: %v", f, vpnDir, err)
+		}
+	}
+	if b, _ := os.ReadFile(filepath.Join(vpnDir, "ts-authkey")); string(b) != "env-test-key" {
+		t.Fatalf("ts-authkey = %q, want env-test-key", b)
+	}
+	found := false
+	for _, s := range w.shares {
+		if s.Tag == "hostvpn" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("no hostvpn share in %v", w.shares)
+	}
+}
+
+func TestStageMountsFailureReleasesPortHold(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	w := &startWork{
+		name: "holdleak",
+		vm: &config.VM{
+			VPN:    []string{},
+			Egress: "open",
+			Shared: filepath.Join(t.TempDir(), "does-not-exist"),
+			SSH:    config.SSHSpec{User: "guest"},
+		},
+		logf: func(string, ...any) {},
+	}
+	// Shared-dir re-check fails after the slirp port reservation:
+	// the held listener must be released, not leak.
+	if err := (&Engine{}).stageMounts(w); err == nil {
+		t.Fatal("stageMounts with missing shared dir must fail")
+	}
+	if w.portHold != nil {
+		t.Fatal("portHold still set after failed stageMounts")
+	}
+	// A fresh reservation must be able to take the same start range.
+	ln, _, err := reserveSSHPort("holdleak2", 2200, nil)
+	if err != nil {
+		t.Fatalf("reserve after failed stageMounts: %v", err)
+	}
+	ln.Close()
 }
 
 func TestReserveSSHPortHoldsPort(t *testing.T) {

@@ -838,7 +838,13 @@ func mergeSpec(dst *Spec, src Spec) {
 		dst.SSH.Keys = append(dst.SSH.Keys, src.SSH.Keys...)
 	}
 	if src.VPN != nil {
-		mergeVPNConfig(&dst.VPN, src.VPN)
+		if src.VPN.Empty() {
+			// An explicit `vpn: none` clears every kind set by
+			// lower layers; per-kind merging alone would no-op.
+			dst.VPN = &VPNConfig{}
+		} else {
+			mergeVPNConfig(&dst.VPN, src.VPN)
+		}
 	}
 	if src.SlirpSubnet != nil {
 		dst.SlirpSubnet = src.SlirpSubnet

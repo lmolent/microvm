@@ -230,6 +230,49 @@ func checkGroupFlag(e *vm.Engine, group string) error {
 	return usageErr("unknown group %q (available: %s)", group, strings.Join(names, ", "))
 }
 
+// groupFlagError rejects --group on a VM defined in the global or
+// project config: its network/egress come from that definition, not
+// from a group profile. Adhoc and fresh names are fine (an existing
+// adhoc VM warns and ignores the flag at reconnect).
+func groupFlagError(e *vm.Engine, name string, useGroup bool) error {
+	if !useGroup || e == nil || e.Loaded == nil {
+		return nil
+	}
+	for _, f := range []*config.File{e.Loaded.Global, e.Loaded.Project} {
+		if f != nil {
+			if _, ok := f.VMs[name]; ok {
+				return usageErr("--group is only for adhoc VMs: %q is defined in the config", name)
+			}
+		}
+	}
+	return nil
+}
+
+// applyRunNetworkFlags stores the --vpn/--egress pair on a new adhoc
+// spec. The pair replaces the group profile's network entirely: an
+// explicit --egress stores an empty VPNConfig (Merge clears the
+// group/defaults VPN), and an explicit --vpn stores egress: open.
+func applyRunNetworkFlags(spec *config.Spec, flagSet map[string]bool, vpnKind, egress string) error {
+	vpnSet := flagSet["vpn"] || flagSet["v"]
+	egressSet := flagSet["egress"]
+	if vpnSet {
+		cfg := config.VPNConfigForKind(vpnKind)
+		if cfg == nil {
+			return fmt.Errorf("--vpn %q: unknown kind (openconnect|wg|tailscale|ocserv|none)", vpnKind)
+		}
+		spec.VPN = cfg
+		if !egressSet {
+			spec.Egress = strPtr("open")
+		}
+	} else if egressSet {
+		spec.VPN = &config.VPNConfig{}
+	}
+	if egressSet {
+		spec.Egress = strPtr(egress)
+	}
+	return nil
+}
+
 func runRun(posArgs, cmdArgs []string, rf *runFlags, flagSet map[string]bool) error {
 	// Cobra has already parsed flags (interspersed); posArgs are the
 	// positionals before `--`, cmdArgs everything after it.
@@ -333,6 +376,9 @@ func runRun(posArgs, cmdArgs []string, rf *runFlags, flagSet map[string]bool) er
 	if verr := validateName(vmName); verr != nil {
 		return verr
 	}
+	if err := groupFlagError(e, vmName, flagSet["group"]); err != nil {
+		return err
+	}
 	// --name X with an explicit dir that differs from the VM's configured
 	// workspace: the dir is ignored for the session (the VM keeps its
 	// own), so say so instead of silently dropping it.
@@ -417,12 +463,8 @@ func runRun(posArgs, cmdArgs []string, rf *runFlags, flagSet map[string]bool) er
 			}
 			spec.MaxMem = m2s(int(maxMem))
 		}
-		if flagSet["vpn"] || flagSet["v"] {
-			cfg := config.VPNConfigForKind(rf.vpn)
-			if cfg == nil {
-				return fmt.Errorf("--vpn %q: unknown kind (openconnect|wg|tailscale|ocserv|none)", rf.vpn)
-			}
-			spec.VPN = cfg
+		if err := applyRunNetworkFlags(&spec, flagSet, rf.vpn, rf.egress); err != nil {
+			return err
 		}
 		if flagSet["init"] {
 			spec.Init = strPtr(rf.initMode)
@@ -487,9 +529,6 @@ func runRun(posArgs, cmdArgs []string, rf *runFlags, flagSet map[string]bool) er
 		}
 		if rf.allowSensitive {
 			spec.AllowSensitive = boolPtr(true)
-		}
-		if flagSet["egress"] {
-			spec.Egress = strPtr(rf.egress)
 		}
 		if len(rf.allowFlags) > 0 {
 			spec.EgressAllow = rf.allowFlags

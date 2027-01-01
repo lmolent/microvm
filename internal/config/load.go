@@ -212,6 +212,10 @@ func loadFile(path string) (*File, error) {
 		resolveSpecPaths(&v, dir)
 		f.VMs[name] = v
 	}
+	for name, g := range f.Groups {
+		resolveSpecPaths(&g, dir)
+		f.Groups[name] = g
+	}
 	for _, u := range unknownKeys(data) {
 		f.Warnings = append(f.Warnings, "unknown key: "+u)
 	}
@@ -441,6 +445,11 @@ func unknownKeys(data []byte) []string {
 	if vms := value(top, "vms"); vms != nil && vms.Kind == yaml.MappingNode {
 		for i := 0; i+1 < len(vms.Content); i += 2 {
 			checkSpecBody(vms.Content[i+1], fmt.Sprintf("vms.%s.", vms.Content[i].Value))
+		}
+	}
+	if groups := value(top, "groups"); groups != nil && groups.Kind == yaml.MappingNode {
+		for i := 0; i+1 < len(groups.Content); i += 2 {
+			checkSpecBody(groups.Content[i+1], fmt.Sprintf("groups.%s.", groups.Content[i].Value))
 		}
 	}
 	return out

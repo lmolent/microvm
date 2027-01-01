@@ -595,6 +595,9 @@ func reserveSSHPort(name string, start int, used map[int]bool) (net.Listener, in
 		// Port taken between claim and bind: drop the claim and
 		// try the next one.
 		_ = os.Remove(filepath.Join(paths.StateDir(), ".alloc", "ports", strconv.Itoa(p)))
+		if used != nil {
+			used[p] = true
+		}
 	}
 	return nil, 0, fmt.Errorf("no bindable SSH port in range %d-%d", start, start+200)
 }

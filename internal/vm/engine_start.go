@@ -84,6 +84,10 @@ func (e *Engine) Start(name string, opt StartOptions) (st *State, err error) {
 	defer func() {
 		if err != nil {
 			w.releaseAllocClaims()
+			if w.portHold != nil {
+				_ = w.portHold.Close()
+				w.portHold = nil
+			}
 		}
 	}()
 	appendCmd, err := e.buildCmdline(w)
@@ -310,6 +314,10 @@ func (e *Engine) stageMounts(w *startWork) (err error) {
 	defer func() {
 		if err != nil {
 			releaseAllocClaims()
+			if w.portHold != nil {
+				_ = w.portHold.Close()
+				w.portHold = nil
+			}
 		}
 	}()
 	if sshPort != 0 {
@@ -408,11 +416,15 @@ func (e *Engine) stageMounts(w *startWork) (err error) {
 	// Tailscale auth key, staged into the state dir and mounted at
 	// /run/microvm-vpn in the guest for boot-time connect (see init). Keys
 	// never touch the image or recipe artifacts.
+	// The two kinds stage independently: a merged VM can carry
+	// both (defaults wg + group tailscale), and an else-if would
+	// silently drop the Tailscale key/flags.
+	vpnDir := filepath.Join(stateDir, "vpn")
+	vpnWrote := false
 	if slices.Contains(vm.VPN, "wg") && vm.VpnConf != "" {
 		if fi, err := os.Stat(vm.VpnConf); err != nil || fi.IsDir() {
 			return fmt.Errorf("VM %q: vpn_conf %s is not a file", name, vm.VpnConf)
 		}
-		vpnDir := filepath.Join(stateDir, "vpn")
 		if err := os.MkdirAll(vpnDir, 0o700); err != nil {
 			return err
 		}
@@ -423,24 +435,31 @@ func (e *Engine) stageMounts(w *startWork) (err error) {
 		if err := os.WriteFile(filepath.Join(vpnDir, "wg0.conf"), data, 0o600); err != nil {
 			return err
 		}
-		shares = append(shares, qemu.Share{HostPath: vpnDir, Tag: "hostvpn"})
-	} else if slices.Contains(vm.VPN, "tailscale") {
-		vpnDir := filepath.Join(stateDir, "vpn")
-		if err := os.MkdirAll(vpnDir, 0o700); err != nil {
-			return err
-		}
+		vpnWrote = true
+	}
+	if slices.Contains(vm.VPN, "tailscale") {
 		if key := resolveTsAuthkey(w); key != "" {
+			if err := os.MkdirAll(vpnDir, 0o700); err != nil {
+				return err
+			}
 			if err := os.WriteFile(filepath.Join(vpnDir, "ts-authkey"), []byte(key), 0o600); err != nil {
 				return err
 			}
+			vpnWrote = true
 		}
 		if ts := vm.Tailscale; ts != nil {
 			if flags := ts.TailscaleFlags(); len(flags) > 0 {
+				if err := os.MkdirAll(vpnDir, 0o700); err != nil {
+					return err
+				}
 				if err := os.WriteFile(filepath.Join(vpnDir, "ts-flags"), []byte(strings.Join(flags, "\n")+"\n"), 0o600); err != nil {
 					return err
 				}
+				vpnWrote = true
 			}
 		}
+	}
+	if vpnWrote {
 		shares = append(shares, qemu.Share{HostPath: vpnDir, Tag: "hostvpn"})
 	}
 	// Mounts: one list provisions everything into the guest — directory

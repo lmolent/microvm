@@ -3,6 +3,7 @@ package config
 import (
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -137,6 +138,110 @@ vms:
 	}
 	if vm.Tailscale == nil || vm.Tailscale.LoginServer != "http://192.168.2.155:8080" {
 		t.Fatalf("flat group did not select profile: %+v", vm.Tailscale)
+	}
+}
+
+func TestMergeVPNNoneClearsDefaults(t *testing.T) {
+	// `vpn: none` on a VM must clear a VPN inherited from defaults
+	// (per-kind merging must not turn an explicit none into a no-op).
+	global := writeConfig(t, "config.yaml", `
+defaults:
+  vpn:
+    wg:
+      vpn_conf: ~/wg0.conf
+vms:
+  work:
+    vpn: none
+    use: []
+`)
+	l := loadLoaded(t, global)
+	vm, err := l.Merge("work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(vm.VPN) != 0 || vm.VpnConf != "" {
+		t.Fatalf("vpn: none did not clear defaults: VPN=%v VpnConf=%q", vm.VPN, vm.VpnConf)
+	}
+}
+
+func TestMergeGroupVPNNoneClearsDefaults(t *testing.T) {
+	global := writeConfig(t, "config.yaml", `
+defaults:
+  vpn:
+    wg:
+      vpn_conf: ~/wg0.conf
+groups:
+  plain:
+    vpn: none
+vms:
+  work:
+    group: plain
+    use: []
+`)
+	l := loadLoaded(t, global)
+	vm, err := l.Merge("work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(vm.VPN) != 0 {
+		t.Fatalf("group vpn: none did not clear defaults: VPN=%v", vm.VPN)
+	}
+}
+
+func TestMergeOpenConnectPreservedByGroupTailscale(t *testing.T) {
+	global := writeConfig(t, "config.yaml", `
+defaults:
+  vpn:
+    openconnect:
+      protocol: anyconnect
+      iface: vpn0
+      server: vpn.example.com
+      user: alice
+groups:
+  zakaznik1:
+    vpn:
+      tailscale:
+        login_server: http://192.168.2.155:8080
+vms:
+  work:
+    group: zakaznik1
+    use: []
+`)
+	l := loadLoaded(t, global)
+	vm, err := l.Merge("work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(vm.VPN, "openconnect") {
+		t.Fatalf("openconnect kind lost: VPN=%v", vm.VPN)
+	}
+	if vm.Gateway == nil || vm.Gateway.Server != "vpn.example.com" || vm.Gateway.User != "alice" {
+		t.Fatalf("openconnect fields lost: %+v", vm.Gateway)
+	}
+	if vm.Tailscale == nil || vm.Tailscale.LoginServer != "http://192.168.2.155:8080" {
+		t.Fatalf("tailscale kind missing: %+v", vm.Tailscale)
+	}
+}
+
+func TestGroupBodyUnknownKeyWarned(t *testing.T) {
+	global := writeConfig(t, "config.yaml", `
+groups:
+  zakaznik1:
+    egress: open
+    bogus_key: 1
+`)
+	f, err := loadFile(global)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, w := range f.Warnings {
+		if strings.Contains(w, "unknown key") && strings.Contains(w, "groups.zakaznik1.bogus_key") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("typo inside groups: not warned: %v", f.Warnings)
 	}
 }
 
