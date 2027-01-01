@@ -970,7 +970,6 @@ func runExec(name string, cmdArgs []string, tty, keep bool, workdir string, envF
 		st := vm.LoadState(name)
 		startedByUs := st == nil || !st.Running()
 		if startedByUs {
-			injectTsAuthkey(e, name)
 			if _, serr := e.Start(name, vm.StartOptions{}); serr != nil {
 				fmt.Fprintf(os.Stderr, "microvm: start %s: %v\n", name, serr)
 				os.Exit(125)

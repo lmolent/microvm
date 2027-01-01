@@ -10,7 +10,46 @@ import (
 	"testing"
 
 	"microvm/internal/config"
+	"microvm/internal/secrets"
 )
+
+func TestResolveTsAuthkeyScopeOrder(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("TS_AUTHKEY", "")
+	if err := secrets.Set(secrets.Scope{Kind: "group", Name: "zakaznik1"}, "TS_AUTHKEY", "group-key"); err != nil {
+		t.Fatal(err)
+	}
+	if err := secrets.Set(secrets.Scope{Kind: "vm", Name: "work"}, "TS_AUTHKEY", "vm-key"); err != nil {
+		t.Fatal(err)
+	}
+	if err := secrets.Set(secrets.Scope{}, "TS_AUTHKEY", "global-key"); err != nil {
+		t.Fatal(err)
+	}
+	// Group scope wins over VM and global.
+	w := &startWork{name: "work", vm: &config.VM{Group: "zakaznik1"}}
+	if got := resolveTsAuthkey(w); got != "group-key" {
+		t.Fatalf("group+vm+global: resolveTsAuthkey = %q, want group-key", got)
+	}
+	// Without a group, VM scope wins over global.
+	w = &startWork{name: "work", vm: &config.VM{}}
+	if got := resolveTsAuthkey(w); got != "vm-key" {
+		t.Fatalf("vm+global: resolveTsAuthkey = %q, want vm-key", got)
+	}
+	// Host env beats the deprecated config field (isolated store:
+	// the secrets above would otherwise win).
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("TS_AUTHKEY", "env-key")
+	w = &startWork{name: "other", vm: &config.VM{TsAuthkey: "config-key"}}
+	if got := resolveTsAuthkey(w); got != "env-key" {
+		t.Fatalf("env+config: resolveTsAuthkey = %q, want env-key", got)
+	}
+	// Config field is the last fallback.
+	t.Setenv("TS_AUTHKEY", "")
+	w = &startWork{name: "other", vm: &config.VM{TsAuthkey: "config-key"}}
+	if got := resolveTsAuthkey(w); got != "config-key" {
+		t.Fatalf("config only: resolveTsAuthkey = %q, want config-key", got)
+	}
+}
 
 func TestQEMUInstName(t *testing.T) {
 	if got := qemuInstName("devbox"); got != "microvm-devbox" {

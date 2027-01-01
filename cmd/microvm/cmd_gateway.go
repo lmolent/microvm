@@ -72,7 +72,6 @@ func newGWCmd() *cobra.Command {
 				if err != nil {
 					return err
 				}
-				injectTsAuthkey(e, args[0])
 				if st := vm.LoadState(args[0]); st == nil || !st.Running() {
 					if _, serr := e.Start(args[0], vm.StartOptions{}); serr != nil {
 						return serr

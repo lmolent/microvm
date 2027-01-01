@@ -143,7 +143,7 @@ that was already running is left running (you joined it). -d never stops it.`,
 	cmd.Flags().StringVar(&rf.wgConf, "wg-conf", "", "wg: host path to a WireGuard .conf delivered read-only into the guest")
 	// NOTE: tailscale auth keys deliberately have no CLI flag (argv leaks
 	// into history/ps). Store one with `microvm secret set TS_AUTHKEY`
-	// (stdin → keyring); injectTsAuthkey picks it up at start.
+	// (stdin → keyring); Engine.Start resolves it at boot.
 	cmd.Flags().StringVar(&rf.initMode, "init", "auto", "auto|busybox|systemd|/path")
 	cmd.Flags().IntVarP(&rf.cpus, "cpus", "c", 2, "vCPUs")
 	cmd.Flags().StringVarP(&rf.memS, "mem", "m", "2G", "start memory")
@@ -521,7 +521,6 @@ func runRun(posArgs, cmdArgs []string, rf *runFlags, flagSet map[string]bool) er
 
 	startedByUs := false
 	if !wasRunning {
-		injectTsAuthkey(e, vmName)
 		st, err = e.Start(vmName, vm.StartOptions{Time: rf.timeFlag})
 		if err != nil {
 			return err

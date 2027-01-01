@@ -8,7 +8,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -21,50 +20,8 @@ import (
 	"microvm/internal/egress"
 	"microvm/internal/paths"
 	"microvm/internal/qemu"
-	"microvm/internal/secrets"
 	"microvm/internal/vm"
 )
-
-func injectTsAuthkey(e *vm.Engine, name string) {
-	if e == nil || e.Loaded == nil {
-		return
-	}
-	v, err := e.Loaded.Merge(name)
-	if err != nil || !slices.Contains(v.VPN, "tailscale") || v.TsAuthkey != "" {
-		return
-	}
-	scopes := []secrets.Scope{{Kind: "vm", Name: name}}
-	if v.Group != "" {
-		scopes = append(scopes, secrets.Scope{Kind: "group", Name: v.Group})
-	}
-	scopes = append(scopes, secrets.Scope{})
-	val, _, ok := secrets.Lookup("TS_AUTHKEY", scopes)
-	if !ok || val == "" {
-		return
-	}
-	// Prefer the VM's own entry; a VM defined only via `defaults:`
-	// (no `vms:` entry) gets the key on the highest-priority defaults
-	// that Merge applies (project over global), so the merged spec
-	// picks it up on the next Start.
-	injected := false
-	for _, f := range []*config.File{e.Loaded.Adhoc, e.Loaded.Global, e.Loaded.Project} {
-		if f != nil {
-			if sp, ok := f.VMs[name]; ok {
-				sp.TsAuthkey = strPtr(val)
-				f.VMs[name] = sp
-				injected = true
-			}
-		}
-	}
-	if injected {
-		return
-	}
-	if e.Loaded.Project != nil {
-		e.Loaded.Project.Defaults.TsAuthkey = strPtr(val)
-	} else if e.Loaded.Global != nil {
-		e.Loaded.Global.Defaults.TsAuthkey = strPtr(val)
-	}
-}
 
 func newStopCmd() *cobra.Command {
 	return &cobra.Command{

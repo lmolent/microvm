@@ -409,13 +409,13 @@ func (e *Engine) stageMounts(w *startWork) (err error) {
 			return err
 		}
 		shares = append(shares, qemu.Share{HostPath: vpnDir, Tag: "hostvpn"})
-	} else if slices.Contains(vm.VPN, "tailscale") && (vm.TsAuthkey != "" || vm.Tailscale != nil) {
+	} else if slices.Contains(vm.VPN, "tailscale") {
 		vpnDir := filepath.Join(stateDir, "vpn")
 		if err := os.MkdirAll(vpnDir, 0o700); err != nil {
 			return err
 		}
-		if vm.TsAuthkey != "" {
-			if err := os.WriteFile(filepath.Join(vpnDir, "ts-authkey"), []byte(vm.TsAuthkey), 0o600); err != nil {
+		if key := resolveTsAuthkey(w); key != "" {
+			if err := os.WriteFile(filepath.Join(vpnDir, "ts-authkey"), []byte(key), 0o600); err != nil {
 				return err
 			}
 		}
@@ -1558,6 +1558,31 @@ func resolveViaControlURL(vm *config.VM) string {
 		return v
 	}
 	return os.Getenv("TS_LOGIN_SERVER")
+}
+
+// resolveTsAuthkey resolves the guest-login Tailscale auth key for
+// w in scope order: group, VM, global (secret store), then host
+// env, then the deprecated config ts_authkey field. Empty when no
+// source has one (the guest then logs in interactively).
+func resolveTsAuthkey(w *startWork) string {
+	var scopes []secrets.Scope
+	if w.vm != nil && w.vm.Group != "" {
+		scopes = append(scopes, secrets.Scope{Kind: "group", Name: w.vm.Group})
+	}
+	if w.name != "" {
+		scopes = append(scopes, secrets.Scope{Kind: "vm", Name: w.name})
+	}
+	scopes = append(scopes, secrets.Scope{})
+	if v, _, ok := secrets.Lookup("TS_AUTHKEY", scopes); ok && v != "" {
+		return v
+	}
+	if v, ok := os.LookupEnv("TS_AUTHKEY"); ok && v != "" {
+		return v
+	}
+	if w.vm != nil {
+		return w.vm.TsAuthkey
+	}
+	return ""
 }
 
 func resolveViaAuthKey(vm *config.VM) (string, bool) {
