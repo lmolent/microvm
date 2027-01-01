@@ -476,9 +476,6 @@ func (m *mountList) Type() string { return "string" }
 
 func (m *mountList) Set(v string) error { *m = append(*m, v); return nil }
 
-// resolveSSHKeys returns the pubkey files for ssh access: the explicit one, or
-// auto-detected ~/.ssh/*.pub so `run` works out of the box.
-
 func boolPtr(b bool) *bool { return &b }
 
 func strPtr(s string) *string { return &s }

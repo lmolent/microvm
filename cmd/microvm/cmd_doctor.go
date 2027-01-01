@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -69,9 +68,12 @@ func runDoctor() error {
 	} else {
 		fmt.Println("  waypipe          optional (GUI only) install waypipe")
 	}
-	home, _ := os.UserHomeDir()
-	pub, _ := filepath.Glob(filepath.Join(home, ".ssh", "*.pub"))
-	fmt.Printf("  %-16s %d key(s) in ~/.ssh/*.pub\n", "ssh pubkeys", len(pub))
+	key := paths.MicrovmKeyPath()
+	if _, err := os.Stat(key + ".pub"); err == nil {
+		fmt.Printf("  %-16s ok %s\n", "ssh key", key)
+	} else {
+		fmt.Printf("  %-16s %s (generated on first start)\n", "ssh key", key)
+	}
 	if _, err := os.Stat(paths.CacheDir()); err != nil {
 		fmt.Printf("  %-16s %s (will be created)\n", "cache", paths.CacheDir())
 	} else {

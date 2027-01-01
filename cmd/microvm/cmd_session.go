@@ -836,26 +836,14 @@ type envList []string
 
 type mountList []string
 
+// resolveSSHKeys returns the explicitly configured pubkey for ssh access.
+// No key means "use microvm's own global key" — resolved at VM start by
+// sshkey.Ensure; user keys in ~/.ssh are never auto-detected.
 func resolveSSHKeys(explicit string) ([]string, error) {
 	if explicit != "" {
 		return []string{explicit}, nil
 	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return nil, nil
-	}
-	sshDir := filepath.Join(home, ".ssh")
-	entries, err := os.ReadDir(sshDir)
-	if err != nil {
-		return nil, nil
-	}
-	var keys []string
-	for _, en := range entries {
-		if strings.HasSuffix(en.Name(), ".pub") {
-			keys = append(keys, filepath.Join(sshDir, en.Name()))
-		}
-	}
-	return keys, nil
+	return nil, nil
 }
 
 // looksLikePath reports whether a positional arg is meant as a workspace path

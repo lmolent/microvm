@@ -153,7 +153,7 @@ that was already running is left running (you joined it). -d never stops it.`,
 	cmd.Flags().BoolVar(&rf.create, "create", false, "create the workspace directory if it does not exist")
 	cmd.Flags().BoolVarP(&rf.clone, "clone", "l", false, "clone the workspace git repo into the guest (host tree stays read-only)")
 	cmd.Flags().BoolVarP(&rf.autostart, "autostart", "a", false, "start this VM automatically at boot (systemd user service)")
-	cmd.Flags().StringVarP(&rf.sshKey, "ssh-key", "i", "", "pubkey file for ssh access (default: auto-detect ~/.ssh/*.pub)")
+	cmd.Flags().StringVarP(&rf.sshKey, "ssh-key", "i", "", "pubkey file for ssh access (default: microvm-managed global key)")
 	cmd.Flags().StringVarP(&rf.sshUser, "ssh-user", "u", "guest", "guest user")
 	cmd.Flags().VarP(&rf.fwdFlags, "forward", "p", "host:guest[/proto] port forward (repeatable)")
 	cmd.Flags().BoolVarP(&rf.rm, "rm", "r", false, "throwaway: ephemeral snapshot + remove all state when the session ends")
@@ -485,15 +485,14 @@ func runRun(posArgs, cmdArgs []string, rf *runFlags, flagSet map[string]bool) er
 		if kerr != nil {
 			return kerr
 		}
-		if len(keys) == 0 {
-			fmt.Fprintf(os.Stderr, "warning: no ssh public key found — pass --ssh-key <pub> for ssh access\n")
-		}
-		// SSH keys are runtime discovery (auto-detected ~/.ssh/*.pub), not a
-		// default — always stored. The user is only stored when explicit, so
+		// Only explicit keys are stored; no keys means "microvm's own global
+		// key" resolved at start. The user is stored only when explicit, so
 		// defaults: ssh.user still applies.
-		spec.SSH = &config.SSHSpec{Keys: keys}
-		if flagSet["ssh-user"] || flagSet["u"] {
-			spec.SSH.User = rf.sshUser
+		if len(keys) > 0 || flagSet["ssh-user"] || flagSet["u"] {
+			spec.SSH = &config.SSHSpec{Keys: keys}
+			if flagSet["ssh-user"] || flagSet["u"] {
+				spec.SSH.User = rf.sshUser
+			}
 		}
 		if rf.from != "" {
 			spec.From = rf.from

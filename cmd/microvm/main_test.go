@@ -18,6 +18,32 @@ import (
 	"microvm/internal/vm"
 )
 
+func TestResolveSSHKeysExplicitOnly(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	sshDir := filepath.Join(home, ".ssh")
+	if err := os.MkdirAll(sshDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sshDir, "id_ed25519.pub"), []byte("ssh-ed25519 AAAA\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := resolveSSHKeys("/explicit/key.pub")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0] != "/explicit/key.pub" {
+		t.Errorf("resolveSSHKeys(explicit) = %v, want [/explicit/key.pub]", got)
+	}
+	got, err = resolveSSHKeys("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != nil {
+		t.Errorf("resolveSSHKeys(\"\") = %v, want nil (no auto-detect of user keys)", got)
+	}
+}
+
 func TestStateOnlyNames(t *testing.T) {
 	got := stateOnlyNames([]string{"balvm", "denyvm"}, []string{"balvm", "gwtest", "osk-gw", "gwtest"})
 	if len(got) != 2 || got[0] != "gwtest" || got[1] != "osk-gw" {
