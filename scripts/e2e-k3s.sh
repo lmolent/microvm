@@ -84,7 +84,7 @@ done
 "$BIN" exec "$VM" -- sudo kubectl --kubeconfig=/etc/rancher/k3s/k3s.yaml get nodes --no-headers | grep -q ' Ready' \
   || { echo "FAIL: k3s node not Ready"; "$BIN" exec "$VM" -- sudo tail -40 /var/log/k3s.log || true; "$BIN" logs "$VM" 2>/dev/null | tail -40 || true; exit 1; }
 
-echo "== preseeded nginx (k3s_manifests: k8s, no manual kubectl)"
+echo "== preseeded nginx (k3s_manifests: k8s, staged into k3s manifests dir, no kubectl)"
 for _ in $(seq 1 60); do
   if "$BIN" exec "$VM" -- sudo kubectl --kubeconfig=/etc/rancher/k3s/k3s.yaml get pods -l app=nginx --no-headers 2>/dev/null | grep -q ' Running'; then
     echo "OK: nginx pod Running"

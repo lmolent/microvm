@@ -528,9 +528,9 @@ Fetch the kubeconfig with
 `server:` at `https://127.0.0.1:6443`. Live test: `scripts/e2e-k3s.sh`.
 
 Preseed apps from the workspace — `k3s_manifests:` (a YAML file or
-directory, workspace-relative) is applied with `kubectl apply` once the
-API is Ready, on every boot, so the cluster converges on the manifests
-in your repo:
+directory, workspace-relative) is staged into k3s's own
+`/var/lib/rancher/k3s/server/manifests` dir at boot, so k3s applies
+it itself as AddOns (no `kubectl` call, no waiting for the API):
 
 ```yaml
 vms:

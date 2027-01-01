@@ -100,7 +100,7 @@ type Spec struct {
 	IdleTimeout    *string                 `yaml:"idle_timeout"`     // e.g. "15m": power off after this long with no SSH session
 	Compose        *string                 `yaml:"compose"`          // guest compose file (workspace-relative or absolute) autostarted at boot via dockerd + docker compose up -d
 	K3s            *bool                   `yaml:"k3s"`             // true = autostart `k3s server` at boot (busybox init; preset k3s installs the binaries)
-	K3sManifests   *string                 `yaml:"k3s_manifests"`   // workspace-relative or absolute YAML file/dir applied with kubectl after the API is Ready
+	K3sManifests   *string                 `yaml:"k3s_manifests"`   // workspace-relative or absolute YAML file/dir staged into k3s's manifests dir at boot (k3s applies it as AddOns)
 	SlirpSubnet    *string                 `yaml:"slirp_subnet"`     // user-net /24 (e.g. 172.20.5.0/24); default = hash-derived 172.16/12
 	CaCerts        []string                `yaml:"ca_certs"`         // host PEM files trusted upstream + delivered to guest
 	OAuth          map[string]OAuthSpec    `yaml:"oauth"`            // host-side OAuth refresh bindings (refresh token stays host-side)
@@ -723,7 +723,7 @@ type VM struct {
 	IdleTimeout    string // e.g. "15m" ("" = never idle-poweroff)
 	Compose        string // guest compose file autostarted at boot ("" = none)
 	K3s            bool   // autostart `k3s server` at boot (busybox init)
-	K3sManifests   string // YAML file/dir applied with kubectl once the API is Ready ("" = none)
+	K3sManifests   string // YAML file/dir staged into /var/lib/rancher/k3s/server/manifests/microvm at boot ("" = none)
 	Gateway        *GatewaySpec
 	SlirpSubnet    string // user-net /24 ("" = hash-derived default)
 	CaCerts        []string

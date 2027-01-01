@@ -145,22 +145,27 @@ func TestInitBusyboxK3sAutostart(t *testing.T) {
 
 func TestInitBusyboxK3sManifestsAutostart(t *testing.T) {
 	script := readInitBusybox(t)
+	// Preseed via k3s's own deploy controller: stage the workspace
+	// manifests into /var/lib/rancher/k3s/server/manifests (isolated
+	// microvm/ subdir, refreshed every boot) BEFORE `k3s server`
+	// starts, so k3s applies them itself as AddOns. No kubectl call,
+	// no waiting for the API.
 	for _, want := range []string{
 		`microvm.k3s_manifests=*)`,
-		`kubectl --kubeconfig=/etc/rancher/k3s/k3s.yaml apply -f`,
-		`kubectl --kubeconfig=/etc/rancher/k3s/k3s.yaml get nodes`,
-		`command -v kubectl`,
+		`/var/lib/rancher/k3s/server/manifests/microvm`,
+		`busybox cp`,
 	} {
 		if !strings.Contains(script, want) {
-			t.Fatalf("init-busybox.sh missing %q (k3s manifests autostart block)", want)
+			t.Fatalf("init-busybox.sh missing %q (k3s manifests staging block)", want)
 		}
 	}
-	// Backgrounded and after the k3s server start: applying manifests
-	// must never gate MICROVM_READY / SSH.
-	hookIdx := strings.Index(script, `microvm.k3s_manifests=*)`)
-	readyIdx := strings.Index(script, `echo "MICROVM_READY`)
-	if hookIdx < 0 || readyIdx < 0 || hookIdx > readyIdx {
-		t.Fatalf("k3s manifests autostart (idx %d) must precede the MICROVM_READY echo (idx %d)", hookIdx, readyIdx)
+	if strings.Contains(script, `kubectl apply`) {
+		t.Fatal("init-busybox.sh must not call kubectl apply (k3s deploy controller applies staged manifests)")
+	}
+	stageIdx := strings.Index(script, `/var/lib/rancher/k3s/server/manifests/microvm`)
+	serverIdx := strings.Index(script, `k3s server --disable=servicelb`)
+	if stageIdx < 0 || serverIdx < 0 || stageIdx > serverIdx {
+		t.Fatalf("manifest staging (idx %d) must precede `k3s server` start (idx %d)", stageIdx, serverIdx)
 	}
 	engine, err := os.ReadFile("engine_start.go")
 	if err != nil {
