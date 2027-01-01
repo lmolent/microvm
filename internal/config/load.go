@@ -366,6 +366,7 @@ func unknownKeys(data []byte) []string {
 	topKnown["templates"] = true
 	topKnown["artifacts_url"] = true
 	topKnown["profiles"] = true
+	topKnown["groups"] = true
 	specKnown := specKeys()
 	sshKnown := map[string]bool{"user": true, "port": true, "keys": true}
 	kernKnown := map[string]bool{"version": true, "config": true, "url": true, "source": true}

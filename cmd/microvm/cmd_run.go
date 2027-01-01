@@ -210,6 +210,26 @@ func splitRunArgs(args []string, dashAt int) (before, after []string) {
 	return args[:dashAt], args[dashAt:]
 }
 
+// checkGroupFlag validates a --group value against the global
+// config's groups: (the only place groups may be defined).
+func checkGroupFlag(e *vm.Engine, group string) error {
+	if group == "" || e == nil || e.Loaded == nil || e.Loaded.Global == nil {
+		return nil
+	}
+	if _, ok := e.Loaded.Global.Groups[group]; ok {
+		return nil
+	}
+	names := make([]string, 0, len(e.Loaded.Global.Groups))
+	for n := range e.Loaded.Global.Groups {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	if len(names) == 0 {
+		return usageErr("unknown group %q: no groups defined in the global config", group)
+	}
+	return usageErr("unknown group %q (available: %s)", group, strings.Join(names, ", "))
+}
+
 func runRun(posArgs, cmdArgs []string, rf *runFlags, flagSet map[string]bool) error {
 	// Cobra has already parsed flags (interspersed); posArgs are the
 	// positionals before `--`, cmdArgs everything after it.
@@ -217,6 +237,9 @@ func runRun(posArgs, cmdArgs []string, rf *runFlags, flagSet map[string]bool) er
 
 	e, err := newEngine()
 	if err != nil {
+		return err
+	}
+	if err := checkGroupFlag(e, rf.group); err != nil {
 		return err
 	}
 	workspace, extraMounts, cmdTokens, posTemplate, mode, err := classifyRunPositional(posArgs, e.Loaded.FindTemplate)
