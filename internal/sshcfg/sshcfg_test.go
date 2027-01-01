@@ -97,6 +97,46 @@ func TestInstallWrites0600(t *testing.T) {
 	}
 }
 
+func TestGenerateUsesGlobalKeyWhenNoKeysConfigured(t *testing.T) {
+	l := testLoaded(t, "guest", nil)
+	out, err := Generate(l)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantID := os.Getenv("XDG_CONFIG_HOME") + "/microvm/id_ed25519"
+	if !strings.Contains(string(data), "IdentityFile "+wantID+"\n") {
+		t.Fatalf("generated config missing global IdentityFile %q:\n%s", wantID, data)
+	}
+	if !strings.Contains(string(data), "IdentitiesOnly yes") {
+		t.Fatalf("generated config missing IdentitiesOnly:\n%s", data)
+	}
+	if strings.Contains(string(data), ".ssh/") {
+		t.Fatalf("generated config references user ssh keys:\n%s", data)
+	}
+}
+
+func TestGenerateExplicitKeysWinOverGlobal(t *testing.T) {
+	l := testLoaded(t, "guest", []string{"/home/lm/.ssh/id_ed25519.pub"})
+	out, err := Generate(l)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "IdentityFile /home/lm/.ssh/id_ed25519\n") {
+		t.Fatalf("explicit key missing from generated config:\n%s", data)
+	}
+	if strings.Contains(string(data), "microvm/id_ed25519") {
+		t.Fatalf("global key leaked next to explicit keys:\n%s", data)
+	}
+}
+
 func TestGenerateValidVM(t *testing.T) {
 	l := testLoaded(t, "guest", []string{"/home/lm/.ssh/id_ed25519.pub"})
 	out, err := Generate(l)

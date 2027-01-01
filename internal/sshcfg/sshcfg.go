@@ -11,6 +11,7 @@ import (
 
 	"microvm/internal/config"
 	"microvm/internal/paths"
+	"microvm/internal/sshkey"
 	"microvm/internal/vm"
 )
 
@@ -59,7 +60,9 @@ func Generate(l *config.Loaded) (string, error) {
 			if !sshTokenOK(v.SSH.User) {
 				return "", fmt.Errorf("ssh_config: invalid ssh user %q for VM %q", v.SSH.User, name)
 			}
-			for _, k := range v.SSH.Keys {
+			// No configured keys → microvm's own global key (explicit keys win).
+			keys := sshkey.EffectiveKeys(v.SSH.Keys)
+			for _, k := range keys {
 				if !sshTokenOK(k) {
 					return "", fmt.Errorf("ssh_config: invalid ssh key path %q for VM %q", k, name)
 				}
@@ -80,11 +83,10 @@ func Generate(l *config.Loaded) (string, error) {
 				// that belongs to another VM.
 				block.WriteString(fmt.Sprintf("  # not started; `microvm run -d --name %s` assigns a port\n", name))
 			}
-			for _, k := range v.SSH.Keys {
-				if strings.HasSuffix(k, ".pub") {
-					block.WriteString("  IdentityFile " + strings.TrimSuffix(k, ".pub") + "\n")
-				}
+			for _, id := range sshkey.Identities(keys) {
+				block.WriteString("  IdentityFile " + id + "\n")
 			}
+			block.WriteString("  IdentitiesOnly yes\n")
 			block.WriteString("  StrictHostKeyChecking accept-new\n")
 			block.WriteString("  ServerAliveInterval 30\n")
 			block.WriteString("  UserKnownHostsFile /dev/null\n")
@@ -229,10 +231,6 @@ func ResolveConn(l *config.Loaded, name string) (*Conn, error) {
 		return nil, fmt.Errorf("VM %q is not running — start it first: microvm run -d --name %s", name, name)
 	}
 	c := &Conn{Host: "127.0.0.1", Port: st.SSHPort, User: v.SSH.User, VM: v}
-	for _, k := range v.SSH.Keys {
-		if strings.HasSuffix(k, ".pub") {
-			c.Identity = append(c.Identity, strings.TrimSuffix(k, ".pub"))
-		}
-	}
+	c.Identity = sshkey.Identities(sshkey.EffectiveKeys(v.SSH.Keys))
 	return c, nil
 }
