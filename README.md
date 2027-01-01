@@ -469,6 +469,36 @@ vms:
 Everything mise can install (languages, CLIs, agents) belongs to **mise**,
 not recipes — it versions and upgrades tools, while recipes freeze system state.
 
+#### Docker Compose stacks
+
+The built-in `compose` preset runs a real Docker Compose stack inside the
+guest: Docker Engine + the official `docker compose` plugin from Docker's
+apt repo (neither the Ubuntu nor the Debian archive ships
+`docker-compose-plugin`), rootful inside the KVM-isolated guest. On boot the busybox init starts `dockerd` and runs
+`docker compose up -d` for the `compose:` file in the shared workspace, in
+the background so a first image pull never delays `MICROVM_READY`. Prebuild
+once with `microvm template build compose`; later boots reuse the image
+store in the per-VM overlay. Container published ports map to the guest;
+forward them to the host with `forwards:`:
+
+```yaml
+vms:
+  stack:
+    use: [compose]            # docker.io + docker-compose-plugin, egress: balanced
+    forwards: ["18080:8080"]  # host:guest — guest port = compose `ports:` target
+```
+
+```bash
+microvm run -d --name stack .   # first run: recipe build + image pull; then fast
+curl http://127.0.0.1:18080/    # the stack, without touching the host OS
+microvm exec stack -- docker compose ps
+```
+
+Named volumes and the Docker image store live in the VM overlay, so use a
+config-defined VM (not `--rm`) for persistence. Containers share the guest
+kernel — host isolation comes from KVM, containers inside one VM do not
+isolate from each other.
+
 > **agy models in opencode (first run):** the `opencode-agy-auth` plugin
 > registers `google-agy-acp/*` models only after the provider is
 > connected once. In a fresh guest, run any `opencode` command first

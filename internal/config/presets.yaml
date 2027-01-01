@@ -29,6 +29,45 @@ templates:
       grep -q "^$GUEST:" /etc/subuid 2>/dev/null || echo "$GUEST:100000:65536" >> /etc/subuid
       grep -q "^$GUEST:" /etc/subgid 2>/dev/null || echo "$GUEST:100000:65536" >> /etc/subgid
 
+  compose:
+    # Docker Compose stack inside the guest: Docker Engine + official
+    # `docker compose` plugin from Docker's apt repo (neither Ubuntu's
+    # nor Debian's archive ships docker-compose-plugin; the preset adds
+    # the repo itself, no mise needed). Rootful: the guest is
+    # KVM-isolated, so root there is safe. podman/podman-compose is
+    # deliberately not used: podman-compose lags the compose spec
+    # (watch, parts of profiles/depends_on/secrets).
+    # busybox init stays (<2s boot); init autostarts dockerd and
+    # `docker compose up -d` for `compose:` (workspace-relative file).
+    # First boot pulls the stack's images; later boots reuse the local
+    # image store in the per-VM overlay, so prebuild with
+    # `microvm template build compose` and keep the VM config-defined.
+    base: ubuntu
+    egress: balanced
+    cpus: 4
+    mem: 4G
+    disk: 40G
+    compose: compose.yaml
+    run: |
+      if command -v apt-get >/dev/null 2>&1; then
+        # Docker's apt repo (docker-compose-plugin is not in the Ubuntu
+        # archive). Builder VMs use direct user-net, so the fetch works
+        # there; runtime VMs never touch the repo again.
+        install -m 0755 -d /etc/apt/keyrings
+        curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+        chmod a+r /etc/apt/keyrings/docker.asc
+        . /etc/os-release
+        # uname, not dpkg: builder PATH picks up the BusyBox dpkg applet
+        # (/bin before /usr/bin), which has no --print-architecture.
+        case "$(uname -m)" in x86_64) _arch=amd64 ;; aarch64) _arch=arm64 ;; *) _arch=$(uname -m) ;; esac
+        echo "deb [arch=$_arch signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $VERSION_CODENAME stable" > /etc/apt/sources.list.d/docker.list
+        microvm-pkg docker-ce docker-ce-cli containerd.io docker-compose-plugin docker-buildx-plugin iptables
+      elif command -v apk >/dev/null 2>&1; then
+        microvm-pkg docker ca-certificates iptables
+      else
+        microvm-pkg docker iptables
+      fi
+
   dev-essentials:
     use: [dev]
 

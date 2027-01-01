@@ -94,11 +94,40 @@ CONFIG_DEBUG_INFO_NONE=y
 CONFIG_DEBUG_INFO_BTF=n
 CONFIG_MODULES=n
 
-# --- containers (rootless podman in the dev-essentials layer) ---------------
-# User namespaces let rootless podman create containers as the guest user;
-# veth pairs give them networking. Both are off in defconfig.
+# --- containers (podman / k3s inside the guest) -----------------------------
+# Namespaces + cgroups v2 + overlayfs + bridge + seccomp are what crun /
+# containerd / kubelet need. With CONFIG_MODULES=n anything defconfig
+# builds as a module (overlayfs, bridge, ...) would be unavailable, so the
+# whole set is built in here. The GUI kernel used to carry this block; it is
+# now part of the base so headless guests (podman, k3s) get it too.
+CONFIG_NAMESPACES=y
 CONFIG_USER_NS=y
+CONFIG_PID_NS=y
+CONFIG_NET_NS=y
+CONFIG_IPC_NS=y
+CONFIG_UTS_NS=y
+CONFIG_CGROUPS=y
+# In 6.x there is no separate CGROUP_V2/CGROUP_CPU/MEMCG symbol: the
+# unified (v2) hierarchy comes with CGROUPS, the CPU controller with
+# CGROUP_SCHED, and the memory controller is CONFIG_MEMCG — off in
+# defconfig, which breaks kubelet/containerd resource limits.
+CONFIG_CGROUP_SCHED=y
+CONFIG_MEMCG=y
+CONFIG_CGROUP_PIDS=y
+CONFIG_CGROUP_DEVICE=y
+CONFIG_CGROUP_FREEZER=y
+CONFIG_OVERLAY_FS=y
 CONFIG_VETH=y
+CONFIG_BRIDGE=y
+CONFIG_BRIDGE_NETFILTER=y
+CONFIG_NETFILTER=y
+CONFIG_SECCOMP=y
+CONFIG_SECCOMP_FILTER=y
+# runc programs the cgroup device controller via BPF (BPF_CGROUP_DEVICE);
+# without BPF_SYSCALL every container start fails with
+# "bpf_prog_query(BPF_CGROUP_DEVICE) failed: function not implemented".
+CONFIG_BPF_SYSCALL=y
+CONFIG_CGROUP_BPF=y
 
 # --- netfilter (tailscale subnet/exit routing) ------------------------------
 # defconfig has NF_TABLES as a module, but CONFIG_MODULES=n, so no
@@ -117,3 +146,8 @@ CONFIG_NETFILTER_ADVANCED=y
 CONFIG_NETFILTER_XT_CONNMARK=y
 CONFIG_NETFILTER_XT_MATCH_MARK=y
 CONFIG_IP_NF_IPTABLES_COMPAT=y
+# dockerd programs published ports with iptables DNAT/MASQUERADE/REDIRECT
+# (iptables-compat on top of nftables); without these built-in targets
+# container start fails with "Extension DNAT revision 0 not supported".
+CONFIG_NETFILTER_XT_NAT=y
+CONFIG_NETFILTER_XT_TARGET_REDIRECT=y

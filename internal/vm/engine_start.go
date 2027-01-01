@@ -857,6 +857,16 @@ func (e *Engine) buildCmdline(w *startWork) (string, error) {
 			appendCmd += fmt.Sprintf(" microvm.idle_timeout=%d", int64(d.Seconds()))
 		}
 	}
+	if vm.Compose != "" {
+		// Guest compose file for busybox-init autostart (init starts
+		// dockerd + `docker compose up -d`). Validated whitespace-free
+		// at config load; re-check here so a cmdline can never be
+		// word-split into injected params.
+		if strings.ContainsAny(vm.Compose, " \t\r\n") {
+			return "", fmt.Errorf("VM %q: compose %q must be whitespace-free", name, vm.Compose)
+		}
+		appendCmd += " microvm.compose=" + vm.Compose
+	}
 	for _, mp := range mountParams {
 		// extra workspace: TAG,TARGET,rw|ro (init mounts the 9p share)
 		appendCmd += " microvm.mount=" + mp

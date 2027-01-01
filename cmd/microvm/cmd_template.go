@@ -254,6 +254,9 @@ func templateView(t config.Spec) map[string]any {
 	if t.AudioCapture != nil {
 		put("audio_capture", *t.AudioCapture)
 	}
+	if t.Compose != nil {
+		put("compose", *t.Compose)
+	}
 	return v
 }
 

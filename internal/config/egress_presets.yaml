@@ -57,6 +57,13 @@ balanced:
     - registry-1.docker.io
     - auth.docker.io
     - docker.io
+    # Docker Hub image blobs are served from these CDNs (pulls redirect
+    # here); without them dockerd fails with a bare HTTP error / DNS
+    # "server misbehaving" from the broker.
+    - production.cloudflare.docker.com
+    - "*.cloudflare.docker.com"
+    - production.cloudfront.docker.com
+    - "*.cloudfront.docker.com"
     - ghcr.io
     - "*.ghcr.io"
     - quay.io
