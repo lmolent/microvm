@@ -249,9 +249,10 @@ func groupFlagError(e *vm.Engine, name string, useGroup bool) error {
 }
 
 // applyRunNetworkFlags stores the --vpn/--egress pair on a new adhoc
-// spec. The pair replaces the group profile's network entirely: an
-// explicit --egress stores an empty VPNConfig (Merge clears the
-// group/defaults VPN), and an explicit --vpn stores egress: open.
+// spec. The stored pair is explicit: an explicit --egress stores an
+// empty VPNConfig (Merge clears the group/defaults VPN), and an
+// explicit --vpn stores egress: open. Other VPN kinds still merge
+// per-kind from lower layers (see mergeVPNConfig).
 func applyRunNetworkFlags(spec *config.Spec, flagSet map[string]bool, vpnKind, egress string) error {
 	vpnSet := flagSet["vpn"] || flagSet["v"]
 	egressSet := flagSet["egress"]
