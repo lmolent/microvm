@@ -163,6 +163,7 @@ Exit codes: 0 success/help, 1 error, 2 usage/flag error, 125 exec infra failure.
 	root.AddCommand(newPruneCmd())
 	root.AddCommand(newCPCmd())
 	root.AddCommand(newSecretCmd())
+	root.AddCommand(newGroupCmd())
 	root.AddCommand(newDFCmd())
 	return root
 }
