@@ -60,6 +60,19 @@ func TestSignForwardsRSAFlags(t *testing.T) {
 	_ = net.IPv4zero
 }
 
+func TestExtensionProbeKeepsConnection(t *testing.T) {
+	// Modern OpenSSH clients send an extension probe (27) before
+	// listing identities; the proxy must reply failure and stay
+	// usable, not close the connection.
+	var out bytes.Buffer
+	if err := handleAgentRequest(&out, nil, &Filter{}, []byte{agentExtension}); err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Bytes()) < 5 || out.Bytes()[4] != agentFailure {
+		t.Fatalf("extension reply = %v, want failure frame", out.Bytes())
+	}
+}
+
 func encodeString(b []byte) []byte {
 	var n [4]byte
 	binary.BigEndian.PutUint32(n[:], uint32(len(b)))

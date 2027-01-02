@@ -20,6 +20,7 @@ const (
 	agentRequestIdentities = 11
 	agentSignRequest       = 13
 	agentSignResponse      = 14
+	agentExtension         = 27
 )
 
 func ServeListener(ln net.Listener, upstream string, f *Filter) error {
@@ -122,8 +123,12 @@ func handleAgentRequest(w io.Writer, client agent.ExtendedAgent, f *Filter, payl
 		out = appendUint32(out, uint32(len(blob)))
 		out = append(out, blob...)
 		return writeAgentFrame(w, out)
+	case agentExtension:
+		// Modern clients probe extensions first; PROTOCOL.agent
+		// requires a failure reply and a live connection, not a close.
+		return writeAgentFrame(w, []byte{agentFailure})
 	default:
-		// Add/Remove/Lock/Unlock/extensions and anything else: refuse.
+		// Add/Remove/Lock/Unlock and anything else: refuse.
 		return errors.New("agent operation not allowed")
 	}
 }
