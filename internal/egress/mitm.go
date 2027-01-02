@@ -16,7 +16,6 @@ import (
 	"os"
 	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -57,6 +56,9 @@ func (b *Broker) handleMITM(guest net.Conn, host string, port int, hostService b
 		guest.Close()
 		return
 	}
+	// Trust the policy-checked Fake-IP host, never the handshake SNI:
+	// an ECH ClientHello hides the inner SNI, and a guest could
+	// present another host's SNI on an allowed connection.
 	sni := host
 	srv := &http.Server{
 		TLSConfig: &tls.Config{
@@ -64,13 +66,14 @@ func (b *Broker) handleMITM(guest net.Conn, host string, port int, hostService b
 				if hello.ServerName == "" {
 					hello.ServerName = host
 				}
-				sni = hello.ServerName
 				return b.ca.GetCertificate(hello)
 			},
 			NextProtos: []string{"h2", "http/1.1"},
 			MinVersion: tls.VersionTLS12,
 		},
-		ErrorLog: log.New(io.Discard, "", 0),
+		ErrorLog:          log.New(io.Discard, "", 0),
+		ReadHeaderTimeout: 30 * time.Second,
+		IdleTimeout:       120 * time.Second,
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 			b.serveMITM(w, req, sni, port, hostService)
 		}),
@@ -83,25 +86,16 @@ func (b *Broker) handleMITM(guest net.Conn, host string, port int, hostService b
 }
 
 type singleConnListener struct {
-	conn   net.Conn
-	once   sync.Once
-	closed atomic.Bool
+	conn     net.Conn
+	accepted atomic.Bool
+	closed   atomic.Bool
 }
 
 func (l *singleConnListener) Accept() (net.Conn, error) {
-	if l.closed.Load() {
+	if l.closed.Load() || !l.accepted.CompareAndSwap(false, true) {
 		return nil, net.ErrClosed
 	}
-	var conn net.Conn
-	l.once.Do(func() { conn = l.conn })
-	if conn != nil {
-		return conn, nil
-	}
-	// Already accepted: block until Close.
-	for !l.closed.Load() {
-		time.Sleep(5 * time.Millisecond)
-	}
-	return nil, net.ErrClosed
+	return l.conn, nil
 }
 func (l *singleConnListener) Close() error {
 	l.closed.Store(true)
@@ -127,6 +121,18 @@ func (b *Broker) serveMITM(w http.ResponseWriter, req *http.Request, sni string,
 		req.URL.Host = sni
 	}
 	all := b.allSecrets()
+	injected := false
+	for _, s := range all {
+		if hostBound(s, sni, port) && s.substituteHeaders() && s.Placeholder != "" {
+			for _, vals := range req.Header {
+				for _, v := range vals {
+					if strings.Contains(v, s.Placeholder) {
+						injected = true
+					}
+				}
+			}
+		}
+	}
 	if !SubstituteHeaders(req, sni, port, all) {
 		b.audit.Log("secret_leak_blocked", "tcp", sni, port, "", "placeholder for another host")
 		http.Error(w, "secret placeholder for another host", http.StatusForbidden)
@@ -157,12 +163,12 @@ func (b *Broker) serveMITM(w http.ResponseWriter, req *http.Request, sni string,
 			for k, vals := range req.Header {
 				for i, v := range vals {
 					if strings.Contains(v, ob.Placeholder) {
+						injected = true
 						vals[i] = strings.ReplaceAll(v, ob.Placeholder, tok)
 						req.Header[k] = vals
 					}
 				}
 			}
-			b.audit.Log("secret_injected", "tcp", sni, port, "", "oauth "+ob.Name)
 		}
 	}
 	if !b.processQueryAndBody(w, req, sni, port, all) {
@@ -183,9 +189,7 @@ func (b *Broker) serveMITM(w http.ResponseWriter, req *http.Request, sni string,
 	}
 	rec := &statusRecorder{ResponseWriter: w}
 	proxy.ServeHTTP(rec, req)
-	if rec.status >= 200 && rec.status < 300 {
-		// Only log injection when a bound placeholder was present
-		// (headers were substituted above); keep audit signal useful.
+	if injected && rec.status >= 200 && rec.status < 300 {
 		b.audit.Log("secret_injected", "tcp", sni, port, "", "")
 	}
 }
@@ -214,10 +218,11 @@ func (b *Broker) processQueryAndBody(w http.ResponseWriter, req *http.Request, s
 					http.Error(w, "undecodable gzip body", http.StatusForbidden)
 					return false
 				}
-				plain, err = io.ReadAll(zr)
+				plain, err = io.ReadAll(io.LimitReader(zr, maxMITMBody+1))
 				_ = zr.Close()
-				if err != nil {
-					http.Error(w, "undecodable gzip body", http.StatusForbidden)
+				if err != nil || len(plain) > maxMITMBody {
+					b.audit.Log("secret_leak_blocked", "tcp", sni, port, "", "gzip body too large")
+					http.Error(w, "gzip body too large", http.StatusForbidden)
 					return false
 				}
 			}
@@ -309,7 +314,7 @@ func scanLeakText(text, host string, port int, bindings []SecretBinding, dlp []D
 		if d.Value == "" {
 			continue
 		}
-		for _, variant := range []string{d.Value, base64.StdEncoding.EncodeToString([]byte(d.Value)), url.QueryEscape(d.Value)} {
+		for _, variant := range dlpVariants(d.Value) {
 			if strings.Contains(text, variant) {
 				onHit(d.Name)
 				return false
@@ -317,6 +322,21 @@ func scanLeakText(text, host string, port int, bindings []SecretBinding, dlp []D
 		}
 	}
 	return true
+}
+
+// dlpVariants enumerates encodings of a protected value that an
+// upstream would decode back to the raw value.
+func dlpVariants(v string) []string {
+	b := []byte(v)
+	return []string{
+		v,
+		base64.StdEncoding.EncodeToString(b),
+		base64.RawStdEncoding.EncodeToString(b),
+		base64.URLEncoding.EncodeToString(b),
+		base64.RawURLEncoding.EncodeToString(b),
+		url.QueryEscape(v),
+		url.PathEscape(v),
+	}
 }
 
 func (b *Broker) dlpValues() []DLPValue {
@@ -334,8 +354,11 @@ func (b *Broker) dlpNamesInHeaders(req *http.Request) []string {
 		}
 		for _, vals := range req.Header {
 			for _, v := range vals {
-				if strings.Contains(v, d.Value) || strings.Contains(v, base64.StdEncoding.EncodeToString([]byte(d.Value))) {
-					names = append(names, d.Name)
+				for _, variant := range dlpVariants(d.Value) {
+					if strings.Contains(v, variant) {
+						names = append(names, d.Name)
+						break
+					}
 				}
 			}
 		}
@@ -395,11 +418,13 @@ func (b *Broker) mitmTransport(hostService bool) *http.Transport {
 
 // guestFrameConn adapts a frame-level guestConn to net.Conn for MITM.
 type guestFrameConn struct {
-	b      *Broker
-	c      *guestConn
-	in     chan []byte
-	buf    []byte
-	closed atomic.Bool
+	b             *Broker
+	c             *guestConn
+	in            chan []byte
+	buf           []byte
+	closed        atomic.Bool
+	readDeadline  time.Time
+	deadlineTimer *time.Timer
 }
 
 func (g *guestFrameConn) Read(p []byte) (int, error) {
@@ -408,13 +433,29 @@ func (g *guestFrameConn) Read(p []byte) (int, error) {
 		g.buf = g.buf[n:]
 		return n, nil
 	}
-	data, ok := <-g.in
-	if !ok {
-		return 0, io.EOF
+	if !g.readDeadline.IsZero() && time.Now().After(g.readDeadline) {
+		return 0, os.ErrDeadlineExceeded
 	}
-	n := copy(p, data)
-	g.buf = append(g.buf, data[n:]...)
-	return n, nil
+	if g.deadlineTimer == nil {
+		data, ok := <-g.in
+		if !ok {
+			return 0, io.EOF
+		}
+		n := copy(p, data)
+		g.buf = append(g.buf, data[n:]...)
+		return n, nil
+	}
+	select {
+	case data, ok := <-g.in:
+		if !ok {
+			return 0, io.EOF
+		}
+		n := copy(p, data)
+		g.buf = append(g.buf, data[n:]...)
+		return n, nil
+	case <-g.deadlineTimer.C:
+		return 0, os.ErrDeadlineExceeded
+	}
 }
 
 func (g *guestFrameConn) Write(p []byte) (int, error) {
@@ -438,6 +479,9 @@ func (g *guestFrameConn) Close() error {
 		g.c.finPending = true
 		g.b.flushOutLocked(g.c)
 		g.c.outMu.Unlock()
+		// Release the conn entry + TCP semaphore: MITM has no
+		// upstream relay, so nothing else would call closeConn.
+		g.b.closeConn(g.c.key, g.c)
 	}
 	return nil
 }
@@ -448,6 +492,16 @@ func (g *guestFrameConn) LocalAddr() net.Addr {
 func (g *guestFrameConn) RemoteAddr() net.Addr {
 	return &net.TCPAddr{IP: guestIP, Port: int(g.c.key.guestPort)}
 }
-func (g *guestFrameConn) SetDeadline(t time.Time) error      { return nil }
-func (g *guestFrameConn) SetReadDeadline(t time.Time) error  { return nil }
+func (g *guestFrameConn) SetDeadline(t time.Time) error { return g.SetReadDeadline(t) }
+func (g *guestFrameConn) SetReadDeadline(t time.Time) error {
+	if g.deadlineTimer != nil {
+		g.deadlineTimer.Stop()
+		g.deadlineTimer = nil
+	}
+	g.readDeadline = t
+	if !t.IsZero() {
+		g.deadlineTimer = time.NewTimer(time.Until(t))
+	}
+	return nil
+}
 func (g *guestFrameConn) SetWriteDeadline(t time.Time) error { return nil }

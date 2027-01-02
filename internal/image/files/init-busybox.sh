@@ -276,8 +276,11 @@ if busybox mount -t 9p -o trans=virtio,version=9p2000.L,ro hostfiles /run/microv
         mkdir -p /run/microvm-masks 2>/dev/null
         cp "/run/microvm-files/$_src" "/run/microvm-masks/$_src" 2>/dev/null || continue
         chmod "$_mode" "/run/microvm-masks/$_src" 2>/dev/null || true
-        busybox mount --bind "/run/microvm-masks/$_src" "$_dst" 2>/dev/null || true
-        echo "[init] masked $_dst"
+        if busybox mount --bind "/run/microvm-masks/$_src" "$_dst" 2>/dev/null; then
+          echo "[init] masked $_dst"
+        else
+          echo "[init] WARNING: mask for $_dst failed; original file still visible"
+        fi
       fi
       continue
     fi

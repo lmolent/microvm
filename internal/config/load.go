@@ -80,17 +80,19 @@ func Load(projectDir string) (*Loaded, error) {
 		sanitizeProjectFile(p)
 		l.Project = p
 	}
-	if d, err := loadDropinTemplates(GlobalDropinDir()); err == nil {
+	if d, err := loadDropinTemplates(GlobalDropinDir()); err != nil {
+		l.Warnings = append(l.Warnings, "global template drop-ins: "+err.Error())
+	} else {
 		l.GlobalDropins = d
 	}
-	if d, err := loadDropinTemplates(ProjectDropinDir(projectDir)); err == nil {
-		if len(d) > 0 {
-			// Project drop-ins are untrusted: sanitize like a
-			// project microvm.yaml.
-			sf := &File{Path: filepath.Join(projectDir, "microvm.yaml"), Templates: d}
-			sanitizeProjectFile(sf)
-			l.ProjectDropins = sf.Templates
-		}
+	if d, err := loadDropinTemplates(ProjectDropinDir(projectDir)); err != nil {
+		l.Warnings = append(l.Warnings, "project template drop-ins: "+err.Error())
+	} else if len(d) > 0 {
+		// Project drop-ins are untrusted: sanitize like a
+		// project microvm.yaml.
+		sf := &File{Path: filepath.Join(projectDir, "microvm.yaml"), Templates: d}
+		sanitizeProjectFile(sf)
+		l.ProjectDropins = sf.Templates
 	}
 	l.Adhoc = loadAdhoc()
 	if l.Global == nil && l.Project == nil && l.Adhoc == nil {

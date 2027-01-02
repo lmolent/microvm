@@ -145,7 +145,8 @@ func (p *Policy) MatchHTTPDeny(host string, port int, path string) (string, bool
 func (p *Policy) HasHTTPDenyFor(host string, port int) bool {
 	for _, r := range p.HTTPDeny {
 		if (r.HasPort && r.Port == port) || (!r.HasPort && port == 443) {
-			if ruleMatchesHost(Rule{Host: strings.ToLower(r.Host)}, host) {
+			rule := Rule{Host: strings.ToLower(r.Host), AnyHost: r.Host == "*"}
+			if ruleMatchesHost(rule, host) {
 				return true
 			}
 		}

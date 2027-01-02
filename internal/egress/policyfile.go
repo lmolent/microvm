@@ -25,11 +25,11 @@ type PolicyFile struct {
 }
 
 type HTTPDenyFile struct {
-	Host   string `json:"host"`
-	Port   int    `json:"port,omitempty"`
-	HasPort bool  `json:"has_port,omitempty"`
-	Path   string `json:"path"`
-	Action string `json:"action,omitempty"`
+	Host    string `json:"host"`
+	Port    int    `json:"port,omitempty"`
+	HasPort bool   `json:"has_port,omitempty"`
+	Path    string `json:"path"`
+	Action  string `json:"action,omitempty"`
 }
 
 // PolicyRouteFile is one egress_routes entry in policy.json form:

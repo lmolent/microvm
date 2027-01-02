@@ -658,9 +658,17 @@ func (b *Broker) onData(key connKey, c *guestConn, p ipv4Packet, seg tcpSegment)
 		b.ackGuest(c, p, seg)
 		return
 	}
-	if c.upstream != nil {
-		_, _ = c.upstream.Write(seg.Data)
+	c.stateMu.Lock()
+	if c.upstream == nil {
+		// Dial still in flight: buffer, never overtake pending bytes.
+		c.pending = append(c.pending, seg.Data...)
+		c.stateMu.Unlock()
+		b.ackGuest(c, p, seg)
+		return
 	}
+	up := c.upstream
+	c.stateMu.Unlock()
+	_, _ = up.Write(seg.Data)
 	b.ackGuest(c, p, seg)
 }
 
@@ -684,27 +692,40 @@ func (b *Broker) dialUpstreamAsync(key connKey, c *guestConn, p ipv4Packet, seg 
 	c.upstream = up
 	c.verified = true
 	c.dialing = false
+	// Flush pending while holding stateMu so a concurrent onData
+	// direct write (which also takes stateMu) cannot overtake it.
+	var werr error
+	if len(pending) > 0 {
+		_, werr = up.Write(pending)
+	}
 	c.stateMu.Unlock()
 	b.audit.Log("allow", "tcp", c.host, int(c.key.destPort), "", "")
-	if len(pending) > 0 {
-		if _, err := up.Write(pending); err != nil {
-			b.closeConn(key, c)
-			return
-		}
+	if werr != nil {
+		b.closeConn(key, c)
+		return
 	}
 	go b.relayUpstream(c)
 	b.ackGuest(c, p, seg)
 }
 
 func (b *Broker) hasMITMBindings(host string, port int) bool {
+	// Secret/OAuth bindings are port-aware (explicit :port only for
+	// non-443), so a plain-HTTP or SSH port never enters TLS MITM.
 	if len(b.BindingsForHost(host, port)) > 0 {
 		return true
 	}
 	if b.oauth != nil && len(b.oauth.BindingsForHost(host, port)) > 0 {
 		return true
 	}
+	// HTTP-deny and DLP scanning only make sense on TLS (443).
+	if port != 443 {
+		return false
+	}
 	if b.policy != nil && b.policy.HasHTTPDenyFor(host, port) {
 		return true
+	}
+	if len(b.dlp) > 0 {
+		return true // DLP-only: scan every TLS connection
 	}
 	return false
 }

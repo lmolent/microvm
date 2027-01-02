@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -28,7 +30,15 @@ func brokerAlive(dir string) bool {
 	if err != nil {
 		return false
 	}
-	p, err := os.FindProcess(mustAtoi(string(b)))
+	pid := mustAtoi(string(b))
+	if pid <= 0 {
+		return false
+	}
+	// Verify cmdline before trusting the PID (PIDs get recycled).
+	if data, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/cmdline"); err != nil || !strings.Contains(string(data), "egress-broker") {
+		return false
+	}
+	p, err := os.FindProcess(pid)
 	return err == nil && p.Signal(syscall.Signal(0)) == nil
 }
 
@@ -160,7 +170,7 @@ func hostStatusSummary(e *vm.Engine, name string, st *vm.State) statusReport {
 	// Egress broker summary from the policy/audit files (host-side).
 	if dir := filepath.Join(paths.VMStateDir(name), "egress"); true {
 		if pol, err := loadEgressPolicy(dir); err == nil && pol != nil {
-			r.Egress = &statusEgress{Mode: pol.Mode, AllowCount: len(pol.Allow), DenyCount: len(pol.Deny)}
+			r.Egress = &statusEgress{Mode: pol.Mode, AllowCount: len(pol.Allow), DenyCount: len(pol.Deny) + len(pol.PresetDeny)}
 		}
 		if r.Egress != nil {
 			r.Egress.BrokerAlive = brokerAlive(dir)

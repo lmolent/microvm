@@ -596,7 +596,9 @@ func (e *Engine) stageMounts(w *startWork) (err error) {
 			if vm.Group != "" {
 				scopes = append(scopes, secrets.Scope{Kind: "group", Name: vm.Group})
 			}
-			scopes = append(scopes, secrets.Scope{})
+			if vm.InheritGlobalSecrets == nil || *vm.InheritGlobalSecrets {
+				scopes = append(scopes, secrets.Scope{})
+			}
 			value, _, found := secrets.Lookup(m.Secret, scopes)
 			if !found {
 				if m.Optional {
@@ -606,6 +608,10 @@ func (e *Engine) stageMounts(w *startWork) (err error) {
 			}
 			if m.Mode == "seed" {
 				if err := stageSeed(m.To, []byte(value), 0o600); err != nil {
+					return err
+				}
+			} else if m.Mode == "mask" {
+				if err := stageMask(m.To, []byte(value), 0o600); err != nil {
 					return err
 				}
 			} else if err := stage(m.To, []byte(value), 0o600); err != nil {
@@ -750,6 +756,10 @@ func (e *Engine) stageMounts(w *startWork) (err error) {
 				}
 				if mode == "seed" {
 					if err := stageSeed(guestTarget, data, perm); err != nil {
+						return err
+					}
+				} else if mode == "mask" {
+					if err := stageMask(guestTarget, data, perm); err != nil {
 						return err
 					}
 				} else if err := stage(guestTarget, data, perm); err != nil {

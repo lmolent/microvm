@@ -263,15 +263,15 @@ func (s *Spec) Empty() bool {
 // Relative host paths resolve against the config file directory.
 
 type Mount struct {
-	Host     string `yaml:"host,omitempty"`
-	To       string `yaml:"to,omitempty"`
-	Mode     string `yaml:"mode,omitempty"` // "rw" | "ro" | "copy" | "seed" (default: dir rw, file copy)
-	Optional bool   `yaml:"optional,omitempty"`
-	Inline   string `yaml:"inline,omitempty"`
-	InlineSet bool  // `inline:` was present (even empty) in YAML
-	Keyring  string `yaml:"keyring,omitempty"`
-	Secret   string `yaml:"secret,omitempty"` // secret-store name staged as a 0600 file
-	RO       *bool  `yaml:"ro,omitempty"`     // legacy alias: true -> "ro", false -> "rw"
+	Host      string `yaml:"host,omitempty"`
+	To        string `yaml:"to,omitempty"`
+	Mode      string `yaml:"mode,omitempty"` // "rw" | "ro" | "copy" | "seed" (default: dir rw, file copy)
+	Optional  bool   `yaml:"optional,omitempty"`
+	Inline    string `yaml:"inline,omitempty"`
+	InlineSet bool   // `inline:` was present (even empty) in YAML
+	Keyring   string `yaml:"keyring,omitempty"`
+	Secret    string `yaml:"secret,omitempty"` // secret-store name staged as a 0600 file
+	RO        *bool  `yaml:"ro,omitempty"`     // legacy alias: true -> "ro", false -> "rw"
 	// Patch applies an RFC 7396 JSON Merge Patch (PatchValue) to the
 	// already-staged file at the guest path Patch (or to Host when set).
 	Patch      string `yaml:"patch,omitempty"`

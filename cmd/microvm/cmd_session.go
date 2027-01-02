@@ -232,6 +232,9 @@ func sshAgentForwardArgs(name string, v *config.VM) []string {
 		return nil
 	}
 	sock := filepath.Join(paths.VMStateDir(name), "ssh-agent", "agent.sock")
+	if _, err := os.Stat(sock); err != nil {
+		return nil // proxy dead: degrade to a normal session
+	}
 	return []string{"-o", "ForwardAgent=yes", "-o", "IdentityAgent=" + sock}
 }
 
