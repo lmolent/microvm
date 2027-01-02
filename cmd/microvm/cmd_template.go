@@ -678,7 +678,7 @@ func runCheck(jsonFlag bool, outFmt string, diffFlag bool) error {
 func newEgressCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "egress",
-		Short: "Host-side egress policy (model + validation in P0; broker lands in P1)",
+		Short: "Manage host-side egress policies, broker status, and audit logs",
 	}
 	cmd.AddCommand(newEgressCheckCmd(), newEgressLogCmd(), newEgressStatusCmd(), newEgressSuggestCmd())
 	return cmd
@@ -722,9 +722,6 @@ func newEgressCheckCmd() *cobra.Command {
 			sort.Strings(secretNames)
 			for _, name := range secretNames {
 				fmt.Printf("    secret %s -> %s\n", name, strings.Join(v.EgressSecrets[name].Hosts, ", "))
-			}
-			if v.Egress != "open" {
-				fmt.Println("  note: egress broker is not yet implemented (P1) — Engine.Start will refuse non-open egress")
 			}
 			return nil
 		},

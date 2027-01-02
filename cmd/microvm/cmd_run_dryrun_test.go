@@ -197,9 +197,27 @@ func TestRunDryRunExistingVM(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Chdir(dir)
-	_, err := runRootCapture(t, "run", "--dry-run", "--name", "okd", ".")
-	if err == nil || !strings.Contains(err.Error(), "only for new VMs") {
-		t.Fatalf("dry-run on existing VM: err = %v, want only-for-new error", err)
+	out, err := runRootCapture(t, "run", "--dry-run", "--name", "okd", ".")
+	if err != nil {
+		t.Fatalf("dry-run on existing VM: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "(existing config VM)") || !strings.Contains(out, "shared: "+dir) {
+		t.Fatalf("existing dry-run plan missing label/shared:\n%s", out)
+	}
+}
+
+func TestRunDryRunConfigDefinedVM(t *testing.T) {
+	cfg := setupDryRunHome(t)
+	if err := os.WriteFile(cfg, []byte("vms:\n  devbox:\n    shared: /tmp/devbox-work\n    cpus: 4\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(t.TempDir())
+	out, err := runRootCapture(t, "run", "--dry-run", "--name", "devbox")
+	if err != nil {
+		t.Fatalf("dry-run config VM: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "cpus=4") || !strings.Contains(out, "nothing started") {
+		t.Fatalf("config VM plan incomplete:\n%s", out)
 	}
 }
 
@@ -305,9 +323,12 @@ func TestRunDryRunStateOnlyExists(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Chdir(dir)
-	_, err := runRootCapture(t, "run", "--dry-run", "--name", "ghost", ".")
-	if err == nil || !strings.Contains(err.Error(), "only for new VMs") {
-		t.Fatalf("dry-run on state-only VM: err = %v, want only-for-new error", err)
+	out, err := runRootCapture(t, "run", "--dry-run", "--name", "ghost", ".")
+	if err != nil {
+		t.Fatalf("dry-run on state-only VM: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "(existing config VM)") {
+		t.Fatalf("state-only dry-run plan missing existing label:\n%s", out)
 	}
 }
 
@@ -318,9 +339,12 @@ func TestRunDryRunSelectsProjectVM(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Chdir(dir)
-	_, err := runRootCapture(t, "run", "--dry-run", ".")
-	if err == nil || !strings.Contains(err.Error(), "only for new VMs") {
-		t.Fatalf("dry-run selecting a config VM: err = %v, want only-for-new error", err)
+	out, err := runRootCapture(t, "run", "--dry-run", ".")
+	if err != nil {
+		t.Fatalf("dry-run selecting a config VM: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, `(existing config VM)`) {
+		t.Fatalf("config VM dry-run plan missing existing label:\n%s", out)
 	}
 }
 

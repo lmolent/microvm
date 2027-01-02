@@ -25,7 +25,7 @@ mise use -g microvm                    # once the registry entry lands
 Until `mise-versions.jdx.dev` indexes `lmolent/microvm`, the `github:`
 backend gets a 404 from the versions host, and fresh releases are
 hidden by the default `minimum_release_age`. Install like this
-instead (verified against the `v0.1.0` release):
+instead (verified against the `v0.2.0` release):
 
 1. One-time: ask GitHub directly instead of the versions host
    (writes `use_versions_host = false` to `~/.config/mise/settings.toml`):
@@ -44,7 +44,7 @@ instead (verified against the `v0.1.0` release):
 3. Install a pinned version, bypassing `minimum_release_age`:
 
    ```bash
-   MISE_MINIMUM_RELEASE_AGE=0 mise use -g github:lmolent/microvm@0.1.0
+   MISE_MINIMUM_RELEASE_AGE=0 mise use -g github:lmolent/microvm@0.2.0
    ```
 
 Once the repo is indexed and the registry entry lands, plain
@@ -68,10 +68,10 @@ your `~/.ssh/*.pub` keys. Pass `-i <pub>` to use only one of your own:
 
 ```bash
 cd ~/my-project
-microvm run .                    # opencode + agy + tmux sandbox (built-in default preset)
-microvm run opencode .           # built-in preset, no -t needed; runs `opencode`
-microvm run agy .                # built-in preset (keyring OAuth); runs `agy`
-microvm run -t opencode,agy .    # compose presets explicitly
+microvm run .                    # opencode + agy + tmux sandbox (built-in default template)
+microvm run opencode .           # built-in template, no -t needed; runs `opencode`
+microvm run agy .                # built-in template (isolated, no host keyring); runs `agy`
+microvm run -t opencode,agy .    # compose templates explicitly
 microvm run shell .              # plain interactive shell, bypassing `command:`
 microvm run -d --name my-sandbox .  # keep it running in the background
 microvm ls                       # list sandboxes
@@ -89,7 +89,24 @@ microvm stop devbox
 ```
 
 `microvm config example` prints the full reference; `microvm template`
-lists the built-in presets and `microvm template show <name>` shows one.
+lists the built-in templates and `microvm template show <name>` shows one.
+
+## v0.2.0 features
+
+- **Egress broker**: `egress: balanced|deny|learn`, `egress_allow`/`egress_deny`,
+  `egress_http_deny`, `egress_secrets` (host-side placeholder injection via selective TLS MITM),
+  `oauth:`, `host_services:`, and `microvm egress check|status|log`.
+- **Groups**: `groups:` in the global config with group-scoped secrets and
+  `microvm run --group <name>`.
+- **Gateways (`gw`)**: route egress through a gateway VM (`via: headscale:<vm>`).
+- **Preview**: `microvm run --dry-run` prints the merged assembly plan
+  without starting or writing anything.
+- **Mounts**: `mode: seed` (first-boot only), `mode: mask` (bind-mount over a
+  file such as `.env` without touching the host file), `secret:` mounts,
+  and JSON `patch:` merge-patches.
+- **Agents**: built-in `claude` and `codex` templates (telemetry off by
+  default), `idle_timeout:`, and `ssh_agent_keys:` (filtered host agent,
+  forwarded over SSH).
 
 ## Sandboxes (sbx-style)
 
@@ -167,11 +184,11 @@ boot without login: `loginctl enable-linger $USER`).
 ### Templates and presets
 
 Templates are declarative YAML (`templates:` in the global or project
-config, or built-in presets in `internal/config/presets.yaml` — inspect
+config, or built-in templates in `internal/config/templates/*.yaml` (one file per template; drop-ins in `~/.config/microvm/templates/` or `<project>/.microvm/templates/`) — inspect
 with `microvm template` / `microvm template show <name>`). A template
 is one build recipe (`from:` / `use:` / `packages:` / `mise:` / `run:`)
 plus runtime fields (`command:`, `mounts:`, `env:`). The built-in
-`default` preset (opencode + agy + tmux) applies to `run .` when no
+`default` template (opencode + agy + tmux) applies to `run .` when no
 config names anything; override it with your own `templates.default`
 (project > global > builtin), or opt out with `use: []`.
 
@@ -290,7 +307,7 @@ Two YAML files, deep-merged (project overrides global):
 prints the full reference. `microvm config init` writes a flat project
 `./microvm.yaml`, `config init --global` writes personal defaults, and
 `--path P` writes to an explicit path (overwrite only with `--force`,
-previous file kept as `.bak`). `--config PATH` (or `-c`, or
+previous file kept as `.bak`). `--config PATH` (or
 `MICROVM_CONFIG`) uses that file as the **sole** config — the project
 it is not merged. Otherwise precedence: flag values >
 `MICROVM_CPUS`/`MICROVM_MEM`/`MICROVM_BASE` (also for config-defined
@@ -453,11 +470,11 @@ vms:
 `template export <name> <out.qcow2>` flattens a chain into one
 self-contained image.
 
-### Built-in presets
+### Built-in templates
 
-Built-in YAML presets ship with the binary — `dev`/`dev-essentials` for
+Built-in YAML templates ship with the binary — `dev`/`dev-essentials` for
 the things mise cannot install (system packages via `run:`), plus
-`opencode`, `agy`, `git` and `default`:
+`opencode`, `agy`, `claude`, `codex`, `git`, `compose`, `k3s` and `default`. Built-in AI-agent templates disable client telemetry by default (e.g. Claude's `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`); `egress: balanced` is the second line of defence.
 
 ```yaml
 vms:

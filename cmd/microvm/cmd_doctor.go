@@ -10,6 +10,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"microvm/internal/paths"
+	"microvm/internal/virtiofs"
 )
 
 func newDoctorCmd() *cobra.Command {
@@ -44,8 +45,15 @@ func runDoctor() error {
 		}
 		fmt.Printf("  %-16s ok\n", name)
 	}
-	_, kvmErr := os.Stat("/dev/kvm")
-	check("KVM (/dev/kvm)", "", kvmErr == nil)
+	if f, err := os.OpenFile("/dev/kvm", os.O_RDWR, 0); err == nil {
+		_ = f.Close()
+		check("KVM (/dev/kvm)", "", true)
+	} else if os.IsNotExist(err) {
+		check("KVM (/dev/kvm)", "enable KVM in BIOS / load kvm module", false)
+	} else {
+		fmt.Printf("  %-16s MISSING %s (permission denied: sudo usermod -aG kvm $USER)\n", "KVM (/dev/kvm)", err)
+		okAll = false
+	}
 	for _, b := range []string{"qemu-system-x86_64", "qemu-img", "ssh", "scp"} {
 		_, err := exec.LookPath(b)
 		check(b, "install QEMU/OpenSSH", err == nil)
@@ -55,11 +63,15 @@ func runDoctor() error {
 		if major, minor, ok := parseQEMUVersion(string(out)); ok && (major > 7 || major == 7 && minor >= 2) {
 			fmt.Printf("  %-16s ok %s\n", "qemu version", fmt.Sprintf("%d.%d", major, minor))
 		} else {
-			fmt.Printf("  %-16s needs >= 7.2 for egress broker (got %s)\n", "qemu version", strings.Fields(string(out))[2])
+			got := "unknown"
+			if fields := strings.Fields(string(out)); len(fields) >= 3 {
+				got = fields[2]
+			}
+			fmt.Printf("  %-16s needs >= 7.2 for egress broker (got %s)\n", "qemu version", got)
 			okAll = false
 		}
 	}
-	if p, err := exec.LookPath("virtiofsd"); err == nil {
+	if p := virtiofs.Find(); p != "" {
 		fmt.Printf("  %-16s ok %s\n", "virtiofsd", p)
 	} else {
 		fmt.Printf("  %-16s optional (9p fallback) %s\n", "virtiofsd", "install virtiofsd")

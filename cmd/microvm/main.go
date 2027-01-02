@@ -25,7 +25,7 @@ import (
 	"microvm/internal/vm"
 )
 
-var version = "0.1.0" // overridden by -ldflags -X main.version at build time
+var version = "dev" // overridden by -ldflags -X main.version at release builds
 
 // Global options extracted from argv before the subcommand (C2):
 // --config PATH, --project DIR, -q/--quiet, --verbose.
@@ -356,7 +356,9 @@ func newEngine() (*vm.Engine, error) {
 	if !globalQuiet {
 		reportConfigWarnings(os.Stderr, loaded)
 	}
-	return &vm.Engine{Loaded: loaded, Logf: logf2}, nil
+	// Engine.Logf feeds kernel/image download milestones: visible by
+	// default (statusf, suppressed by -q), not verbose-only.
+	return &vm.Engine{Loaded: loaded, Logf: statusf}, nil
 }
 
 func requireVM(args []string) (string, error) {
@@ -396,8 +398,7 @@ func printStructured(format string, data any) error {
 
 func addOutputFlags(cmd *cobra.Command, jsonFlag *bool, outFmt *string) {
 	cmd.Flags().BoolVar(jsonFlag, "json", false, "output as JSON (shorthand for -o json)")
-	cmd.Flags().StringVar(outFmt, "output", "text", "output format: text|json|yaml")
-	cmd.Flags().StringVarP(outFmt, "o", "o", "text", "shorthand for --output")
+	cmd.Flags().StringVarP(outFmt, "output", "o", "text", "output format: text|json|yaml")
 }
 
 func outputFormat(out string, jsonFlag bool) (string, error) {

@@ -75,14 +75,8 @@ chyba, guest exit 255 → 125 zdokumentované, `df` vracia chyby `du`
 
 ## 4. Backlog (funkcie, nie opravy)
 
-- **Presety `claude` / `codex`** v `presets.yaml` — len keď budú
-  potrebné a reálne otestované (`mise: [claude]`, `command: claude`,
-  `~/.claude/skills:ro?`, `~/.claude/{settings.json,CLAUDE.md,.credentials.json}:copy?`,
-  `~/.claude.json:copy?`; Codex analogicky `~/.codex/{config.toml,auth.json}:copy?`).
-- **Egress broker + secret injection** — podľa `microvm-egress-spec.md` (host-side `-netdev stream` broker, Fake-IP, selektívny TLS MITM).
-  Stav: P0 (model, merge, validácia, `egress check`, CLI flagy) je hotový;
-  zostáva P1 (broker + `egress log`), P2 (MITM + placeholdery) a P3 (hardening).
-  Starší návrh in-VM `iron-proxy` je zrušený (D1 v špecifikácii).
+- **Presety `claude` / `codex`** — hotové (`internal/config/templates/claude.yaml`, `codex.yaml`).
+- **Egress broker + secret injection** — hotové (host-side `-netdev stream` broker, Fake-IP, selektívny TLS MITM, HTTP/2 ReverseProxy).
 
 ## Hotové (zhrnutie, detaily v git histórii / kóde)
 
