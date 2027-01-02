@@ -95,8 +95,9 @@ type Broker struct {
 	checkIP      func(net.IP) error // fail-closed IP check (policy.CheckIP in production)
 	ca           *VMCA
 	secrets      []SecretBinding
-	upstreamTLS  *tls.Config // test hook; nil = system roots
-	upstreamPort int         // test hook; 0 = 443
+	upstreamTLS  *tls.Config                                   // test hook; nil = system roots
+	upstreamPort int                                           // test hook; 0 = 443
+	dialFunc     func(host string, port int) (net.Conn, error) // test hook for async dial
 	viaOpts      BrokerOpts
 	oauth        *OAuthStore
 	dlp          []DLPValue
@@ -132,16 +133,32 @@ type BrokerOpts struct {
 
 // RunBroker serves one QEMU stream connection until it closes.
 func RunBroker(conn net.Conn, p Policy, dir string, opts BrokerOpts) error {
-	audit, err := OpenAudit(p.VM, dir)
+	b, err := newBroker(conn, p, dir, opts)
 	if err != nil {
 		return err
 	}
-	defer audit.Close()
+	defer b.audit.Close()
+	defer close(b.done)
+	for _, f := range p.Forwards {
+		if f.Proto == "tcp" || f.Proto == "" {
+			go b.serveIngress(f)
+		}
+	}
+	return b.frameLoop()
+}
+
+// newBroker constructs a Broker from opts, wiring OAuth/DLP/CA.
+// Extracted from RunBroker so the wiring is unit-testable.
+func newBroker(conn net.Conn, p Policy, dir string, opts BrokerOpts) (*Broker, error) {
+	audit, err := OpenAudit(p.VM, dir)
+	if err != nil {
+		return nil, err
+	}
 	var oauthStore *OAuthStore
 	if len(opts.OAuth) > 0 {
 		oauthStore = NewOAuthStore(opts.OAuth)
 	}
-	b := &Broker{
+	return &Broker{
 		policy: &p, fakeIP: NewFakeIPAllocator(), audit: audit, conn: conn,
 		checkIP: (&p).CheckIP, ca: opts.CA, secrets: opts.Secrets, viaOpts: opts, oauth: oauthStore, dlp: opts.DLP,
 		viaDialers:  map[string]*TsnetClient{},
@@ -150,14 +167,7 @@ func RunBroker(conn net.Conn, p Policy, dir string, opts BrokerOpts) error {
 		tcpSem:      make(chan struct{}, 512), udpSem: make(chan struct{}, 256),
 		healthDir: dir,
 		done:      make(chan struct{}),
-	}
-	defer close(b.done)
-	for _, f := range p.Forwards {
-		if f.Proto == "tcp" || f.Proto == "" {
-			go b.serveIngress(f)
-		}
-	}
-	return b.frameLoop()
+	}, nil
 }
 
 func (b *Broker) writeFrame(frame []byte) {
@@ -675,7 +685,9 @@ func (b *Broker) onData(key connKey, c *guestConn, p ipv4Packet, seg tcpSegment)
 func (b *Broker) dialUpstreamAsync(key connKey, c *guestConn, p ipv4Packet, seg tcpSegment) {
 	var up net.Conn
 	var err error
-	if c.hostService {
+	if b.dialFunc != nil {
+		up, err = b.dialFunc(c.host, int(c.key.destPort))
+	} else if c.hostService {
 		up, err = b.dialUpstreamChecked("127.0.0.1", int(c.key.destPort), false)
 	} else {
 		up, err = b.dialRouted(c.host, int(c.key.destPort))
