@@ -611,7 +611,7 @@ func (e *Engine) stageMounts(w *startWork) (err error) {
 			} else if err := stage(m.To, []byte(value), 0o600); err != nil {
 				return err
 			}
-		case m.Inline != "":
+		case m.InlineSet || m.Inline != "":
 			if m.To == "" {
 				return fmt.Errorf("VM %q: inline mount without to:", name)
 			}
@@ -757,7 +757,7 @@ func (e *Engine) stageMounts(w *startWork) (err error) {
 				}
 			}
 		default:
-			return fmt.Errorf("VM %q: mount has neither host, inline, nor keyring", name)
+			return fmt.Errorf("VM %q: mount has neither host, inline, keyring, nor secret", name)
 		}
 	}
 	// Customer ca_certs (independent of egress): staged under

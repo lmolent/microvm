@@ -268,6 +268,7 @@ type Mount struct {
 	Mode     string `yaml:"mode,omitempty"` // "rw" | "ro" | "copy" | "seed" (default: dir rw, file copy)
 	Optional bool   `yaml:"optional,omitempty"`
 	Inline   string `yaml:"inline,omitempty"`
+	InlineSet bool  // `inline:` was present (even empty) in YAML
 	Keyring  string `yaml:"keyring,omitempty"`
 	Secret   string `yaml:"secret,omitempty"` // secret-store name staged as a 0600 file
 	RO       *bool  `yaml:"ro,omitempty"`     // legacy alias: true -> "ro", false -> "rw"
@@ -325,6 +326,11 @@ func (m *Mount) UnmarshalYAML(n *yaml.Node) error {
 		return err
 	}
 	*m = Mount{Host: aux.Host, To: aux.To, Mode: aux.Mode, Optional: aux.Optional, Inline: aux.Inline, Keyring: aux.Keyring, Secret: aux.Secret, RO: aux.RO, Patch: aux.Patch, PatchValue: aux.PatchValue, raw: n.Value}
+	for i := 0; i+1 < len(n.Content); i += 2 {
+		if n.Content[i].Value == "inline" {
+			m.InlineSet = true
+		}
+	}
 	if m.Host == "~" || strings.HasPrefix(m.Host, "~/") {
 		m.origHome = true
 		// A home host path without an explicit `to:` targets the same
