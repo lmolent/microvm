@@ -475,10 +475,12 @@ func (g *guestFrameConn) Close() error {
 		return nil
 	}
 	if g.c != nil {
-		g.c.outMu.Lock()
-		g.c.finPending = true
-		g.b.flushOutLocked(g.c)
-		g.c.outMu.Unlock()
+		if g.c.outInit {
+			g.c.outMu.Lock()
+			g.c.finPending = true
+			g.b.flushOutLocked(g.c)
+			g.c.outMu.Unlock()
+		}
 		// Release the conn entry + TCP semaphore: MITM has no
 		// upstream relay, so nothing else would call closeConn.
 		g.b.closeConn(g.c.key, g.c)
