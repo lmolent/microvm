@@ -19,6 +19,17 @@ type PolicyFile struct {
 	CaCerts      []string          `json:"ca_certs"`
 	Forwards     []Forward         `json:"forwards"`
 	Routes       []PolicyRouteFile `json:"routes,omitempty"`
+	UserAllow    []string          `json:"user_allow,omitempty"`
+	PresetDeny   []string          `json:"preset_deny,omitempty"`
+	HTTPDeny     []HTTPDenyFile    `json:"http_deny,omitempty"`
+}
+
+type HTTPDenyFile struct {
+	Host    string `json:"host"`
+	Port    int    `json:"port,omitempty"`
+	HasPort bool   `json:"has_port,omitempty"`
+	Path    string `json:"path"`
+	Action  string `json:"action,omitempty"`
 }
 
 // PolicyRouteFile is one egress_routes entry in policy.json form:
@@ -47,6 +58,15 @@ func WritePolicyFile(dir string, p Policy) error {
 		pf.HostServices = append(pf.HostServices, r.Raw)
 	}
 	pf.CaCerts = p.CaCerts
+	for _, r := range p.UserAllow {
+		pf.UserAllow = append(pf.UserAllow, r.Raw)
+	}
+	for _, r := range p.PresetDeny {
+		pf.PresetDeny = append(pf.PresetDeny, r.Raw)
+	}
+	for _, r := range p.HTTPDeny {
+		pf.HTTPDeny = append(pf.HTTPDeny, HTTPDenyFile{Host: r.Host, Port: r.Port, HasPort: r.HasPort, Path: r.Path, Action: r.Action})
+	}
 	for _, r := range p.Routes {
 		pf.Routes = append(pf.Routes, PolicyRouteFile{Match: r.Rule.Raw, Via: r.Via})
 	}
@@ -94,9 +114,21 @@ func LoadPolicyFile(dir string) (Policy, error) {
 		}
 		routes.Routes = append(routes.Routes, rt.Routes...)
 	}
+	userAllow, err := parseRules(pf.UserAllow)
+	if err != nil {
+		return Policy{}, err
+	}
+	presetDeny, err := parseRules(pf.PresetDeny)
+	if err != nil {
+		return Policy{}, err
+	}
+	var httpDeny []HTTPDenyRule
+	for _, r := range pf.HTTPDeny {
+		httpDeny = append(httpDeny, HTTPDenyRule{Host: r.Host, Port: r.Port, HasPort: r.HasPort, Path: r.Path, Action: r.Action})
+	}
 	return Policy{
-		VM: pf.VM, Mode: pf.Mode, Allow: allow, Deny: deny,
+		VM: pf.VM, Mode: pf.Mode, Allow: allow, UserAllow: userAllow, PresetDeny: presetDeny, Deny: deny,
 		UDP: pf.UDP, UDPAllow: udpAllow, HostServices: hostServices, CaCerts: pf.CaCerts, Forwards: pf.Forwards,
-		Routes: routes.Routes,
+		Routes: routes.Routes, HTTPDeny: httpDeny,
 	}, nil
 }

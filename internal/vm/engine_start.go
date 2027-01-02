@@ -486,6 +486,16 @@ func (e *Engine) stageMounts(w *startWork) (err error) {
 		manifest = append(manifest, fmt.Sprintf("%s|%s|%04o", staged, expandGuestPath(guestPath, vm.SSH.User), mode.Perm()))
 		return nil
 	}
+	// stageMask stages a file init bind-mounts over an existing guest
+	// path (e.g. /workspace/.env) without touching the host file.
+	stageMask := func(guestPath string, data []byte, mode os.FileMode) error {
+		staged := fmt.Sprintf("file%d", len(manifest))
+		if err := stageFile(filesDir, staged, data, mode); err != nil {
+			return err
+		}
+		manifest = append(manifest, fmt.Sprintf("%s|%s|%04o|mask", staged, expandGuestPath(guestPath, vm.SSH.User), mode.Perm()))
+		return nil
+	}
 	// stageSeed stages a file init installs only when the guest
 	// target does not exist yet (first-boot seed; guest edits survive).
 	stageSeed := func(guestPath string, data []byte, mode os.FileMode) error {
@@ -575,13 +585,51 @@ func (e *Engine) stageMounts(w *startWork) (err error) {
 			if err := stage(m.Patch, merged, perm); err != nil {
 				return err
 			}
-		case m.Inline != "":
+		case m.Secret != "":
+			if m.To == "" {
+				return fmt.Errorf("VM %q: secret mount %s without to:", name, m.Secret)
+			}
+			var scopes []secrets.Scope
+			if name != "" {
+				scopes = append(scopes, secrets.Scope{Kind: "vm", Name: name})
+			}
+			if vm.Group != "" {
+				scopes = append(scopes, secrets.Scope{Kind: "group", Name: vm.Group})
+			}
+			if vm.InheritGlobalSecrets == nil || *vm.InheritGlobalSecrets {
+				scopes = append(scopes, secrets.Scope{})
+			}
+			value, _, found := secrets.Lookup(m.Secret, scopes)
+			if !found {
+				if m.Optional {
+					continue
+				}
+				return fmt.Errorf("VM %q: secret mount %s: no secret stored (set it with `microvm secret set %s`)", name, m.Secret, m.Secret)
+			}
+			if m.Mode == "seed" {
+				if err := stageSeed(m.To, []byte(value), 0o600); err != nil {
+					return err
+				}
+			} else if m.Mode == "mask" {
+				if err := stageMask(m.To, []byte(value), 0o600); err != nil {
+					return err
+				}
+			} else if err := stage(m.To, []byte(value), 0o600); err != nil {
+				return err
+			}
+		case m.InlineSet || m.Inline != "":
 			if m.To == "" {
 				return fmt.Errorf("VM %q: inline mount without to:", name)
 			}
 			perm := os.FileMode(0o644)
 			if m.Mode == "ro" {
 				perm = 0o444
+			}
+			if m.Mode == "mask" {
+				if err := stageMask(m.To, []byte(m.Inline), perm); err != nil {
+					return err
+				}
+				continue
 			}
 			if err := stage(m.To, []byte(m.Inline), perm); err != nil {
 				return err
@@ -609,11 +657,6 @@ func (e *Engine) stageMounts(w *startWork) (err error) {
 				}
 				if err := stage(alt, doc, 0o600); err != nil {
 					return err
-				}
-				if strings.Contains(m.To, "antigravity-cli/") {
-					if err := stage("~/.gemini/antigravity-unified-session", nil, 0o600); err != nil {
-						return err
-					}
 				}
 			}
 		case m.Host != "":
@@ -715,12 +758,16 @@ func (e *Engine) stageMounts(w *startWork) (err error) {
 					if err := stageSeed(guestTarget, data, perm); err != nil {
 						return err
 					}
+				} else if mode == "mask" {
+					if err := stageMask(guestTarget, data, perm); err != nil {
+						return err
+					}
 				} else if err := stage(guestTarget, data, perm); err != nil {
 					return err
 				}
 			}
 		default:
-			return fmt.Errorf("VM %q: mount has neither host, inline, nor keyring", name)
+			return fmt.Errorf("VM %q: mount has neither host, inline, keyring, nor secret", name)
 		}
 	}
 	// Customer ca_certs (independent of egress): staged under
@@ -902,8 +949,8 @@ func (e *Engine) setupNetwork(w *startWork) error {
 		}
 	}
 	// Filtered SSH agent proxy: only when keys are listed and a host
-	// agent is present. The guest reaches it via the hostsshagent
-	// share mounted at /run/ssh-agent.
+	// agent is present. Sessions forward it over SSH (ForwardAgent),
+	// since Unix sockets cannot cross a 9p/virtiofs boundary.
 	if len(vm.SSHAgentKeys) > 0 {
 		if err := startSSHAgentProxy(w); err != nil {
 			return err
@@ -1319,6 +1366,28 @@ func startEgressBroker(w *startWork) error {
 			return fmt.Errorf("VM %q: write placeholders: %w", w.name, err)
 		}
 	}
+	// DLP protected values: resolve host-side and ship over the
+	// secrets pipe marked DLP (never disk/argv).
+	if len(w.vm.EgressDLPSecrets) > 0 {
+		var scopes []secrets.Scope
+		if w.vm.Name != "" {
+			scopes = append(scopes, secrets.Scope{Kind: "vm", Name: w.vm.Name})
+		}
+		if w.vm.Group != "" {
+			scopes = append(scopes, secrets.Scope{Kind: "group", Name: w.vm.Group})
+		}
+		scopes = append(scopes, secrets.Scope{})
+		for _, name := range w.vm.EgressDLPSecrets {
+			value, _, found := secrets.Lookup(name, scopes)
+			if !found {
+				value, found = os.LookupEnv(name)
+			}
+			if !found {
+				return fmt.Errorf("VM %q: egress_dlp_secrets %s has no host-side value", w.name, name)
+			}
+			bindings = append(bindings, egress.SecretBinding{Name: name, Value: value, DLP: true})
+		}
+	}
 	// OAuth bindings: resolve refresh tokens host-side, mint
 	// placeholders (same placeholders.json as egress_secrets).
 	var oauthBindings []egress.OAuthBinding
@@ -1357,7 +1426,7 @@ func startEgressBroker(w *startWork) error {
 	// Ephemeral MITM CA: public cert staged into the guest via hostfiles
 	// (init merges it into the CA bundle); key goes only over the pipe.
 	var ca *egress.VMCA
-	if len(bindings) > 0 || len(oauthBindings) > 0 {
+	if len(bindings) > 0 || len(oauthBindings) > 0 || len(w.vm.EgressHTTPDeny) > 0 {
 		ca, err = egress.NewVMCA()
 		if err != nil {
 			return fmt.Errorf("VM %q: generate egress CA: %w", w.name, err)
@@ -1372,14 +1441,22 @@ func startEgressBroker(w *startWork) error {
 	if err != nil {
 		return fmt.Errorf("VM %q: oauth pipe: %w", w.name, err)
 	}
+	// closePipes closes every pipe end created so far; used on all
+	// error paths so no FD leaks (including oauthR/oauthW).
+	closePipes := func() {
+		oauthR.Close()
+		oauthW.Close()
+	}
 	secretR, secretW, err := os.Pipe()
 	if err != nil {
+		closePipes()
 		return fmt.Errorf("VM %q: egress secrets pipe: %w", w.name, err)
 	}
 	caR, caW, err := os.Pipe()
 	if err != nil {
 		secretR.Close()
 		secretW.Close()
+		closePipes()
 		return fmt.Errorf("VM %q: egress CA pipe: %w", w.name, err)
 	}
 	// tsnet via config (fd 6): always created (empty when the VM
@@ -1390,6 +1467,7 @@ func startEgressBroker(w *startWork) error {
 		secretW.Close()
 		caR.Close()
 		caW.Close()
+		closePipes()
 		return fmt.Errorf("VM %q: egress via pipe: %w", w.name, err)
 	}
 	var viaCfg *viaPipeConfig
@@ -1402,6 +1480,7 @@ func startEgressBroker(w *startWork) error {
 			secretW.Close()
 			caR.Close()
 			caW.Close()
+			closePipes()
 			return fmt.Errorf("VM %q: via: headscale requires TS_AUTHKEY (secret store or environment)", w.name)
 		}
 		controlURL := resolveViaControlURL(w.vm)
@@ -1412,6 +1491,7 @@ func startEgressBroker(w *startWork) error {
 			secretW.Close()
 			caR.Close()
 			caW.Close()
+			closePipes()
 			return fmt.Errorf("VM %q: via: headscale requires a control URL (vpn.tailscale.login_server, TS_CONTROL_URL or TS_LOGIN_SERVER)", w.name)
 		}
 		viaCfg = &viaPipeConfig{ControlURL: controlURL, AuthKey: authKey}
@@ -1453,6 +1533,8 @@ func startEgressBroker(w *startWork) error {
 		secretW.Close()
 		caR.Close()
 		caW.Close()
+		oauthR.Close()
+		oauthW.Close()
 		closeVia(viaR, viaW)
 		logFile.Close()
 		ln.Close()
@@ -1465,6 +1547,8 @@ func startEgressBroker(w *startWork) error {
 		secretW.Close()
 		caR.Close()
 		caW.Close()
+		oauthR.Close()
+		oauthW.Close()
 		closeVia(viaR, viaW)
 		logFile.Close()
 		ln.Close()
@@ -1496,6 +1580,7 @@ func startEgressBroker(w *startWork) error {
 	}()
 	secretR.Close()
 	caR.Close()
+	oauthR.Close()
 	closeVia(viaR, nil)
 	w.egressSock = sockPath
 	return nil
@@ -1546,9 +1631,10 @@ func stageEgressCA(w *startWork, ca *egress.VMCA) error {
 	return err
 }
 
-// startSSHAgentProxy spawns the detached filtered agent proxy and adds
-// its socket share + profile script. No-op when SSH_AUTH_SOCK is unset
-// on the host (the proxy child would fail anyway).
+// startSSHAgentProxy spawns the detached filtered agent proxy. The
+// host socket is forwarded into the guest over SSH agent forwarding
+// (IdentityAgent + ForwardAgent in cmd_session); no 9p share, since
+// Unix domain sockets do not work across the host/guest boundary.
 func startSSHAgentProxy(w *startWork) error {
 	if os.Getenv("SSH_AUTH_SOCK") == "" {
 		return fmt.Errorf("VM %q: ssh_agent_keys set but SSH_AUTH_SOCK is not set on the host", w.name)
@@ -1568,32 +1654,14 @@ func startSSHAgentProxy(w *startWork) error {
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("VM %q: start ssh-agent proxy: %w", w.name, err)
 	}
-	// Wait briefly for the socket to appear, then share it.
+	// Wait briefly for the socket to appear (forwarded over SSH).
 	for i := 0; i < 50; i++ {
 		if _, err := os.Stat(filepath.Join(agentDir, "agent.sock")); err == nil {
-			break
+			return nil
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	w.shares = append(w.shares, qemu.Share{HostPath: agentDir, Tag: "hostsshagent"})
-	// Profile script pointing the guest at the mounted socket.
-	filesDir := filepath.Join(stateDir, "files")
-	if err := os.MkdirAll(filesDir, 0o700); err != nil {
-		return err
-	}
-	staged := fmt.Sprintf("file%d", stagedCount(filesDir))
-	profile := "export SSH_AUTH_SOCK=/run/ssh-agent/agent.sock\n"
-	if err := stageFile(filesDir, staged, []byte(profile), 0o644); err != nil {
-		return err
-	}
-	manifestPath := filepath.Join(filesDir, "manifest")
-	f, err := os.OpenFile(manifestPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	_, err = f.WriteString(fmt.Sprintf("%s|/etc/profile.d/microvm-ssh-agent.sh|0644\n", staged))
-	return err
+	return nil
 }
 
 func stagedCount(filesDir string) int {
@@ -1637,16 +1705,16 @@ func resolveViaControlURL(vm *config.VM) string {
 }
 
 // resolveTsAuthkey resolves the guest-login Tailscale auth key for
-// w in scope order: group, VM, global (secret store), then host
+// w in scope order: VM, group, global (secret store), then host
 // env, then the deprecated config ts_authkey field. Empty when no
 // source has one (the guest then logs in interactively).
 func resolveTsAuthkey(w *startWork) string {
 	var scopes []secrets.Scope
-	if w.vm != nil && w.vm.Group != "" {
-		scopes = append(scopes, secrets.Scope{Kind: "group", Name: w.vm.Group})
-	}
 	if w.name != "" {
 		scopes = append(scopes, secrets.Scope{Kind: "vm", Name: w.name})
+	}
+	if w.vm != nil && w.vm.Group != "" {
+		scopes = append(scopes, secrets.Scope{Kind: "group", Name: w.vm.Group})
 	}
 	scopes = append(scopes, secrets.Scope{})
 	if v, _, ok := secrets.Lookup("TS_AUTHKEY", scopes); ok && v != "" {

@@ -15,7 +15,7 @@ import (
 
 // tsAuthkeySource reports where a real start would resolve the
 // guest-login Tailscale auth key, mirroring resolveTsAuthkey
-// (secret store group → VM → global, then host env, then the
+// (secret store VM → group → global, then host env, then the
 // deprecated config field) plus the guest-side workspace-file
 // fallback. It returns a label only — never the value.
 func tsAuthkeySource(v *config.VM) string {
@@ -23,11 +23,11 @@ func tsAuthkeySource(v *config.VM) string {
 		return "not found — interactive login"
 	}
 	var scopes []secrets.Scope
-	if v.Group != "" {
-		scopes = append(scopes, secrets.Scope{Kind: "group", Name: v.Group})
-	}
 	if v.Name != "" {
 		scopes = append(scopes, secrets.Scope{Kind: "vm", Name: v.Name})
+	}
+	if v.Group != "" {
+		scopes = append(scopes, secrets.Scope{Kind: "group", Name: v.Group})
 	}
 	scopes = append(scopes, secrets.Scope{})
 	if val, sc, ok := secrets.Lookup("TS_AUTHKEY", scopes); ok && val != "" {
@@ -93,7 +93,11 @@ func dryRunCommand(e *vm.Engine, posTemplate, command string, merged *config.VM)
 // written or started. It returns an error only when a secret a
 // real start would require (egress_secrets, oauth) is missing.
 func printDryRunPlan(e *vm.Engine, vmName string, spec config.Spec, merged *config.VM, rf *runFlags, flagSet map[string]bool, posTemplate, command, mode string, wouldCreate bool) error {
-	fmt.Printf("dry-run: VM %q (new adhoc) — nothing started, nothing written\n", vmName)
+	return printDryRunPlanLabel(e, vmName, spec, merged, rf, flagSet, posTemplate, command, mode, wouldCreate, "new adhoc", true)
+}
+
+func printDryRunPlanLabel(e *vm.Engine, vmName string, spec config.Spec, merged *config.VM, rf *runFlags, flagSet map[string]bool, posTemplate, command, mode string, wouldCreate bool, label string, writeSpec bool) error {
+	fmt.Printf("dry-run: VM %q (%s) — nothing started, nothing written\n", vmName, label)
 	globalPath, projectPath := "none", "none"
 	if e.Loaded.Global != nil {
 		globalPath = e.Loaded.Global.Path
@@ -102,7 +106,11 @@ func printDryRunPlan(e *vm.Engine, vmName string, spec config.Spec, merged *conf
 		projectPath = e.Loaded.Project.Path
 	}
 	fmt.Printf("sources: global %s, project %s\n", globalPath, projectPath)
-	fmt.Printf("would write: %s\n", filepath.Join(paths.VMStateDir(vmName), "spec.yaml"))
+	if writeSpec {
+		fmt.Printf("would write: %s\n", filepath.Join(paths.VMStateDir(vmName), "spec.yaml"))
+	} else if len(flagSet) > 0 {
+		fmt.Printf("note: creation flags ignored for existing VM: %s\n", strings.Join(sortedKeys(flagSet), ", "))
+	}
 	if wouldCreate {
 		fmt.Printf("would create workspace: %s\n", merged.Shared)
 	}
@@ -263,6 +271,9 @@ func printDryRunPlan(e *vm.Engine, vmName string, spec config.Spec, merged *conf
 	}
 
 	fmt.Printf("session: command=%s mode=%s detach=%v\n", dryRunCommand(e, posTemplate, command, merged), mode, rf.detach)
+	if notice := injectedSecretNotice(merged, rf.envFlags); notice != "" {
+		fmt.Println("  " + notice)
+	}
 	if rf.keep {
 		fmt.Println("  --keep: leave running after the session")
 	}
@@ -297,6 +308,15 @@ func printDryRunPlan(e *vm.Engine, vmName string, spec config.Spec, merged *conf
 		return fmt.Errorf("dry-run: missing secret value(s) for: %s (a real run would refuse to start)", strings.Join(missing, ", "))
 	}
 	return nil
+}
+
+func sortedKeys(m map[string]bool) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // dryRunBuildSteps renders merged.BuildSteps in order. Merge only

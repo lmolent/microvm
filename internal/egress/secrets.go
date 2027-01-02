@@ -22,6 +22,7 @@ type SecretBinding struct {
 	OnMismatch  string   `json:"on_mismatch,omitempty"` // block (default) | passthrough
 	Placeholder string   `json:"placeholder"`
 	Value       string   `json:"value"`
+	DLP         bool     `json:"dlp,omitempty"` // protected value: never allowed in MITM'd requests
 }
 
 func (s SecretBinding) substituteHeaders() bool {
@@ -74,32 +75,41 @@ func bytesTrimSpace(b []byte) []byte {
 	return []byte(strings.TrimSpace(string(b)))
 }
 
-// BindingsForHost returns the bindings whose hosts include host.
-func (b *Broker) BindingsForHost(host string) []SecretBinding {
+// BindingsForHost returns bindings for host:port. A host entry without
+// an explicit port binds port 443 only; an entry with a port binds
+// only that port, so e.g. github.com:22 stays raw TCP.
+func (b *Broker) BindingsForHost(host string, port int) []SecretBinding {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	var out []SecretBinding
 	for _, s := range b.secrets {
-		for _, h := range s.Hosts {
-			// Host entries may carry a port ("secret.test:18443");
-			// binding is by host name, the port comes from the
-			// guest connection.
-			if name, _, err := net.SplitHostPort(h); err == nil {
-				h = name
-			}
-			if strings.EqualFold(h, host) {
-				out = append(out, s)
-				break
-			}
+		if hostBound(s, host, port) {
+			out = append(out, s)
 		}
 	}
 	return out
 }
 
-func hostBound(s SecretBinding, host string) bool {
+func (b *Broker) allSecrets() []SecretBinding {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]SecretBinding(nil), b.secrets...)
+}
+
+func hostBound(s SecretBinding, host string, port int) bool {
 	for _, h := range s.Hosts {
-		if name, _, err := net.SplitHostPort(h); err == nil {
-			h = name
+		name, p, err := net.SplitHostPort(h)
+		if err == nil {
+			if port != atoiOr(p, 0) {
+				continue
+			}
+			if strings.EqualFold(name, host) {
+				return true
+			}
+			continue
+		}
+		if port != 443 {
+			continue
 		}
 		if strings.EqualFold(h, host) {
 			return true
@@ -108,13 +118,26 @@ func hostBound(s SecretBinding, host string) bool {
 	return false
 }
 
+func atoiOr(s string, def int) int {
+	n := 0
+	for _, c := range s {
+		if c < '0' || c > '9' {
+			return def
+		}
+		n = n*10 + int(c-'0')
+	}
+	return n
+}
+
 // SubstituteHeaders replaces placeholders in HTTP headers with real
-// secret values for the bound host. Returns false when a placeholder
-// for a different host was seen (leak attempt).
-func SubstituteHeaders(req *http.Request, host string, bindings []SecretBinding) bool {
-	leaked := false
+// secret values for the bound host:port. Bindings must be ALL broker
+// bindings (not pre-filtered by host), so the leak check can see
+// placeholders bound to other hosts. Returns false when a placeholder
+// for a different host was seen and that binding's on_mismatch is not
+// "passthrough"; passthrough bindings leave the placeholder untouched.
+func SubstituteHeaders(req *http.Request, host string, port int, bindings []SecretBinding) bool {
 	for _, s := range bindings {
-		if !s.substituteHeaders() || !hostBound(s, host) {
+		if !s.substituteHeaders() || !hostBound(s, host, port) {
 			continue
 		}
 		for k, vals := range req.Header {
@@ -126,19 +149,34 @@ func SubstituteHeaders(req *http.Request, host string, bindings []SecretBinding)
 			}
 		}
 	}
-	// Leak check: any known placeholder (of any binding) still present
-	// in a request to a host it is not bound to is a leak attempt.
 	for _, s := range bindings {
-		if hostBound(s, host) {
+		if hostBound(s, host, port) || s.OnMismatch == "passthrough" {
 			continue
 		}
 		for _, vals := range req.Header {
 			for _, v := range vals {
 				if strings.Contains(v, s.Placeholder) {
-					leaked = true
+					return false
 				}
 			}
 		}
 	}
-	return !leaked
+	return true
+}
+
+func (s SecretBinding) substituteQuery() bool {
+	for _, loc := range s.Substitute {
+		if loc == "query" {
+			return true
+		}
+	}
+	return false
+}
+func (s SecretBinding) substituteBody() bool {
+	for _, loc := range s.Substitute {
+		if loc == "body" {
+			return true
+		}
+	}
+	return false
 }

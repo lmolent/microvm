@@ -65,6 +65,9 @@ func (h *DNSHandler) Answer(r *dns.Msg) *dns.Msg {
 				A:   ip,
 			})
 		case dns.TypeAAAA:
+			if h.Policy.HostServiceAddr(host) || h.Policy.Learn() {
+				break // empty NOERROR, like A for host services / learn
+			}
 			if !h.Policy.DNSAllowed(host) {
 				m.Rcode = dns.RcodeRefused
 				if h.Audit != nil {

@@ -269,6 +269,9 @@ func templateView(t config.Spec) map[string]any {
 // templateSummary is a one-line description of a template spec for `template list`.
 
 func templateSummary(t config.Spec) string {
+	if strings.TrimSpace(t.Description) != "" {
+		return t.Description
+	}
 	var parts []string
 	if len(t.Use.Items) > 0 {
 		parts = append(parts, "use: ["+strings.Join(t.Use.Items, ", ")+"]")
@@ -416,7 +419,19 @@ func runTemplateList(jsonFlag bool, outFmt string) error {
 			return err
 		}
 		add(e.Loaded.Project, "project")
+		for n, t := range e.Loaded.ProjectDropins {
+			if !seen[n] {
+				seen[n] = true
+				rows = append(rows, row{n, "project-dropin", t})
+			}
+		}
 		add(e.Loaded.Global, "global")
+		for n, t := range e.Loaded.GlobalDropins {
+			if !seen[n] {
+				seen[n] = true
+				rows = append(rows, row{n, "global-dropin", t})
+			}
+		}
 		for n, t := range config.BuiltinTemplates() {
 			if !seen[n] {
 				rows = append(rows, row{n, "builtin", t})
@@ -663,14 +678,16 @@ func runCheck(jsonFlag bool, outFmt string, diffFlag bool) error {
 func newEgressCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "egress",
-		Short: "Host-side egress policy (model + validation in P0; broker lands in P1)",
+		Short: "Manage host-side egress policies, broker status, and audit logs",
 	}
 	cmd.AddCommand(newEgressCheckCmd(), newEgressLogCmd(), newEgressStatusCmd(), newEgressSuggestCmd())
 	return cmd
 }
 
 func newEgressCheckCmd() *cobra.Command {
-	return &cobra.Command{
+	var jsonFlag bool
+	var outFmt string
+	cmd := &cobra.Command{
 		Use:   "check <vm>",
 		Short: "Statically validate a VM's egress policy, VPN conflict and secret bindings",
 		Long: "Merge the VM and validate its egress configuration (mode, rules,\n" +
@@ -681,6 +698,10 @@ func newEgressCheckCmd() *cobra.Command {
 		Example: `  microvm egress check devbox`,
 		Args:    cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			format, ferr := outputFormat(outFmt, jsonFlag)
+			if ferr != nil {
+				return ferr
+			}
 			e, err := newEngine()
 			if err != nil {
 				return err
@@ -689,12 +710,23 @@ func newEgressCheckCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if format != "text" {
+				secretNames := make([]string, 0, len(v.EgressSecrets))
+				for name := range v.EgressSecrets {
+					secretNames = append(secretNames, name)
+				}
+				sort.Strings(secretNames)
+				return printStructured(format, map[string]any{
+					"vm": v.Name, "egress": v.Egress, "guest_sudo": v.GuestSudo, "egress_udp": v.EgressUDP,
+					"allow": v.EgressEffectiveAllow(), "deny": v.EgressEffectiveDeny(), "udp_allow": v.EgressUDPAllow, "secrets": secretNames,
+				})
+			}
 			fmt.Printf("VM %s: egress=%s guest_sudo=%v egress_udp=%v\n", v.Name, v.Egress, v.GuestSudo, v.EgressUDP)
 			fmt.Println("  effective allow (preset + egress_allow):")
 			for _, r := range v.EgressEffectiveAllow() {
 				fmt.Printf("    allow %s\n", r)
 			}
-			for _, r := range v.EgressDeny {
+			for _, r := range v.EgressEffectiveDeny() {
 				fmt.Printf("    deny  %s\n", r)
 			}
 			for _, r := range v.EgressUDPAllow {
@@ -708,12 +740,11 @@ func newEgressCheckCmd() *cobra.Command {
 			for _, name := range secretNames {
 				fmt.Printf("    secret %s -> %s\n", name, strings.Join(v.EgressSecrets[name].Hosts, ", "))
 			}
-			if v.Egress != "open" {
-				fmt.Println("  note: egress broker is not yet implemented (P1) — Engine.Start will refuse non-open egress")
-			}
 			return nil
 		},
 	}
+	addOutputFlags(cmd, &jsonFlag, &outFmt)
+	return cmd
 }
 
 // printCheckDiff reports drift between config-defined VMs and the

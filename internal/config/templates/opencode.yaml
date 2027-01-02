@@ -1,0 +1,10 @@
+description: "OpenCode AI coding agent"
+egress: balanced
+mise: [opencode]
+command: opencode
+mounts:
+  - ~/.config/opencode/skills:ro?
+  - ~/.config/opencode/opencode.json:copy?
+  - ~/.local/share/opencode/auth.json:seed?
+env:
+  DO_NOT_TRACK: "1"

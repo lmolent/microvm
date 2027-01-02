@@ -21,6 +21,14 @@ type EgressSecret struct {
 	OnMismatch string   `yaml:"on_mismatch,omitempty"` // block (default) | passthrough
 }
 
+// EgressHTTPDenyRule is one egress_http_deny entry: L7 path deny
+// (403) or sinkhole (200 {}) for a host:port path glob.
+type EgressHTTPDenyRule struct {
+	Host   string `yaml:"host"`             // hostname or *.wildcard, optional :port (default 443)
+	Path   string `yaml:"path"`             // glob matched against URL path (* matches any chars)
+	Action string `yaml:"action,omitempty"` // block (default) | sinkhole
+}
+
 // UnmarshalYAML accepts both the shorthand list form
 // (`OPENAI_API_KEY: [api.openai.com]`) and the mapping form.
 func (e *EgressSecret) UnmarshalYAML(n *yaml.Node) error {
@@ -65,22 +73,28 @@ func (e EgressSecret) MarshalYAML() (any, error) {
 //go:embed egress_presets.yaml
 var builtinEgressPresetsYAML []byte
 
+type egressPreset struct {
+	Allow []string
+	Deny  []string
+}
+
 var (
 	egressPresetsOnce sync.Once
-	egressPresets     map[string][]string
+	egressPresets     map[string]egressPreset
 )
 
 func loadEgressPresets() {
 	egressPresetsOnce.Do(func() {
 		var doc map[string]struct {
 			Allow []string `yaml:"allow"`
+			Deny  []string `yaml:"deny"`
 		}
 		if err := yaml.Unmarshal(builtinEgressPresetsYAML, &doc); err != nil {
 			panic("embedded egress_presets.yaml is invalid: " + err.Error())
 		}
-		egressPresets = map[string][]string{}
+		egressPresets = map[string]egressPreset{}
 		for name, p := range doc {
-			egressPresets[name] = p.Allow
+			egressPresets[name] = egressPreset{Allow: p.Allow, Deny: p.Deny}
 		}
 	})
 }
@@ -89,11 +103,21 @@ func loadEgressPresets() {
 // (currently only "balanced").
 func EgressPresetAllow(name string) ([]string, bool) {
 	loadEgressPresets()
-	allow, ok := egressPresets[name]
+	p, ok := egressPresets[name]
 	if !ok {
 		return nil, false
 	}
-	return append([]string(nil), allow...), true
+	return append([]string(nil), p.Allow...), true
+}
+
+// EgressPresetDeny returns the preset deny baseline (telemetry).
+func EgressPresetDeny(name string) ([]string, bool) {
+	loadEgressPresets()
+	p, ok := egressPresets[name]
+	if !ok {
+		return nil, false
+	}
+	return append([]string(nil), p.Deny...), true
 }
 
 // egressRule is one parsed egress_allow / egress_deny / egress_udp_allow
@@ -182,11 +206,32 @@ func (v *VM) EgressEffectiveAllow() []string {
 	return append(out, v.EgressAllow...)
 }
 
-// EgressHostAllowed reports whether host:443 is permitted by the
-// effective policy. Deny always wins over allow (D4).
+// EgressEffectiveDeny returns preset deny baseline plus VM deny.
+// Explicit VM deny always wins; VM egress_allow opts back in over
+// preset deny only (see Policy.Allowed).
+func (v *VM) EgressEffectiveDeny() []string {
+	var out []string
+	if v.Egress == "balanced" {
+		if d, ok := EgressPresetDeny("balanced"); ok {
+			out = append(out, d...)
+		}
+	}
+	return append(out, v.EgressDeny...)
+}
+
+// EgressHostAllowed reports whether host:443 is permitted. Explicit
+// deny always wins; VM allow opts back in over preset deny.
 func (v *VM) EgressHostAllowed(host string) bool {
 	if egressRuleMatches(v.EgressDeny, host, 443) {
 		return false
+	}
+	if egressRuleMatches(v.EgressAllow, host, 443) {
+		return true
+	}
+	if v.Egress == "balanced" {
+		if d, ok := EgressPresetDeny("balanced"); ok && egressRuleMatches(d, host, 443) {
+			return false
+		}
 	}
 	return egressRuleMatches(v.EgressEffectiveAllow(), host, 443)
 }
@@ -272,6 +317,20 @@ func validateEgress(name string, s *Spec) error {
 				}
 			}
 		}
+	}
+	for _, r := range s.EgressHTTPDeny {
+		if mode == "open" {
+			return fmt.Errorf("VM %q: egress_http_deny requires egress: balanced, deny or learn", name)
+		}
+		if strings.TrimSpace(r.Host) == "" || strings.TrimSpace(r.Path) == "" {
+			return fmt.Errorf("VM %q: egress_http_deny entries need host and path", name)
+		}
+		if r.Action != "" && r.Action != "block" && r.Action != "sinkhole" {
+			return fmt.Errorf("VM %q: egress_http_deny action %q must be block|sinkhole", name, r.Action)
+		}
+	}
+	if len(s.EgressDLPSecrets) > 0 && mode == "open" {
+		return fmt.Errorf("VM %q: egress_dlp_secrets requires egress: balanced, deny or learn", name)
 	}
 	if s.VPN != nil && len(s.VPN.Kinds()) > 0 && mode != "open" {
 		return fmt.Errorf("VM %q: egress: %s conflicts with vpn: %s (VPN and egress are mutually exclusive trust domains)", name, mode, s.VPN.String())

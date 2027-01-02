@@ -41,12 +41,12 @@ func (s *Server) handle(c net.Conn) {
 	if err := s.handshake(c); err != nil {
 		return
 	}
-	host, port, err := s.readConnect(c)
+	host, port, isDomain, err := s.readConnect(c)
 	if err != nil {
 		writeReply(c, 1, nil)
 		return
 	}
-	if host != "" {
+	if isDomain {
 		addrs, err := s.resolve(host)
 		if err != nil {
 			writeReply(c, 4, nil) // host unreachable
@@ -64,7 +64,11 @@ func (s *Server) handle(c net.Conn) {
 		return
 	}
 	defer up.Close()
-	if err := writeReply(c, 0, up.LocalAddr().(*net.TCPAddr).IP); err != nil {
+	var bindIP net.IP
+	if ta, ok := up.LocalAddr().(*net.TCPAddr); ok {
+		bindIP = ta.IP
+	}
+	if err := writeReply(c, 0, bindIP); err != nil {
 		return
 	}
 	done := make(chan struct{}, 2)
@@ -94,58 +98,64 @@ func (s *Server) handshake(c net.Conn) error {
 			return err
 		}
 	}
-	_, err := c.Write([]byte{5, 255})
-	return err
+	if _, err := c.Write([]byte{5, 255}); err != nil {
+		return err
+	}
+	return errors.New("no acceptable auth method")
 }
 
-func (s *Server) readConnect(c net.Conn) (host string, port int, err error) {
+func (s *Server) readConnect(c net.Conn) (host string, port int, isDomain bool, err error) {
 	hdr := make([]byte, 4)
 	if _, err := io.ReadFull(c, hdr); err != nil {
-		return "", 0, err
+		return "", 0, false, err
 	}
 	if hdr[0] != 5 || hdr[1] != 1 { // CONNECT only
-		return "", 0, errors.New("only CONNECT is supported")
+		return "", 0, false, errors.New("only CONNECT is supported")
 	}
 	switch hdr[3] {
 	case 1: // IPv4
 		b := make([]byte, 4)
 		if _, err := io.ReadFull(c, b); err != nil {
-			return "", 0, err
+			return "", 0, false, err
 		}
 		host = net.IP(b).String()
 	case 3: // domain (remote DNS)
 		var l [1]byte
 		if _, err := io.ReadFull(c, l[:]); err != nil {
-			return "", 0, err
+			return "", 0, false, err
 		}
 		b := make([]byte, int(l[0]))
 		if _, err := io.ReadFull(c, b); err != nil {
-			return "", 0, err
+			return "", 0, false, err
 		}
-		host = string(b)
+		host, isDomain = string(b), true
 	case 4: // IPv6
 		b := make([]byte, 16)
 		if _, err := io.ReadFull(c, b); err != nil {
-			return "", 0, err
+			return "", 0, false, err
 		}
 		host = net.IP(b).String()
 	default:
-		return "", 0, errors.New("unsupported address type")
+		return "", 0, false, errors.New("unsupported address type")
 	}
 	var pb [2]byte
 	if _, err := io.ReadFull(c, pb[:]); err != nil {
-		return "", 0, err
+		return "", 0, false, err
 	}
-	return host, int(binary.BigEndian.Uint16(pb[:])), nil
+	return host, int(binary.BigEndian.Uint16(pb[:])), isDomain, nil
 }
 
 func writeReply(c net.Conn, code byte, bindIP net.IP) error {
 	var b []byte
-	b = append(b, 5, code, 0, 1)
+	b = append(b, 5, code, 0)
 	if bindIP == nil {
-		b = append(b, 0, 0, 0, 0)
+		b = append(b, 1, 0, 0, 0, 0)
+	} else if v4 := bindIP.To4(); v4 != nil {
+		b = append(b, 1)
+		b = append(b, v4...)
 	} else {
-		b = append(b, bindIP.To4()...)
+		b = append(b, 4)
+		b = append(b, bindIP.To16()...)
 	}
 	b = append(b, 0, 0)
 	_, err := c.Write(b)

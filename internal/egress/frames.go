@@ -180,9 +180,9 @@ type tcpSegment struct {
 	Flags            byte
 	Window           uint16
 	Data             []byte
-	// WinShift/HasWinShift: window_scale option (kind 8) from the
-	// header options, when present. MSS: maximum segment size
-	// option (kind 2), 0 when absent.
+	// WinShift/HasWinShift: window_scale option (kind 3, RFC 7323)
+	// from the header options, when present. MSS: maximum segment
+	// size option (kind 2), 0 when absent.
 	WinShift    uint8
 	HasWinShift bool
 	MSS         int
@@ -214,7 +214,7 @@ func parseTCP(src, dst net.IP, b []byte) (tcpSegment, error) {
 		}
 	}
 	s.Data = b[hlen:]
-	// Parse TCP options (kinds 2=MSS, 8=window_scale; 0=end, 1=nop).
+	// Parse TCP options (kinds 2=MSS, 3=window_scale; 0=end, 1=nop).
 	for i := 20; i+1 < hlen; {
 		kind := b[i]
 		if kind == 0 {
@@ -236,7 +236,7 @@ func parseTCP(src, dst net.IP, b []byte) (tcpSegment, error) {
 			if l >= 4 {
 				s.MSS = int(binary.BigEndian.Uint16(b[i+2:]))
 			}
-		case 8: // window scale
+		case 3: // window scale (RFC 7323; kind 8 is timestamps)
 			if l >= 3 {
 				s.WinShift = b[i+2]
 				s.HasWinShift = true
@@ -297,7 +297,7 @@ func buildTCPWithOpts(src, dst net.IP, sport, dport uint16, seq, ack uint32, fla
 	// The initial 20 bytes already hold the checksum (16-17) and
 	// urgent pointer (18-19) placeholders; options follow them.
 	if hasWinShift {
-		out = append(out, 8, 3, winShift, 1) // window_scale + nop pad
+		out = append(out, 3, 3, winShift, 1) // window_scale kind 3 + nop pad
 		out[12] = 0x60                       // data offset 6 (24-byte header)
 	}
 	out = append(out, payload...)

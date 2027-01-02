@@ -1,0 +1,5 @@
+description: "Git with host gitconfig/config (optional)"
+packages: [git]
+mounts:
+  - ~/.gitconfig:copy?
+  - ~/.config/git:ro?

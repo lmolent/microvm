@@ -550,6 +550,7 @@ func (l *Loaded) Merge(name string) (*VM, error) {
 	if spec.AllowSensitive != nil {
 		vm.AllowSensitive = *spec.AllowSensitive
 	}
+	vm.InheritGlobalSecrets = spec.InheritGlobalSecrets
 	if spec.GUI != nil {
 		vm.GUI = *spec.GUI
 	}
@@ -566,6 +567,8 @@ func (l *Loaded) Merge(name string) (*VM, error) {
 	vm.Egress = egressModeOf(&spec)
 	vm.EgressAllow = spec.EgressAllow
 	vm.EgressDeny = spec.EgressDeny
+	vm.EgressHTTPDeny = spec.EgressHTTPDeny
+	vm.EgressDLPSecrets = spec.EgressDLPSecrets
 	vm.EgressUDPAllow = spec.EgressUDPAllow
 	vm.HostServices = spec.HostServices
 	vm.EgressSecrets = spec.EgressSecrets
@@ -916,6 +919,9 @@ func mergeSpec(dst *Spec, src Spec) {
 	if src.AllowSensitive != nil {
 		dst.AllowSensitive = src.AllowSensitive
 	}
+	if src.InheritGlobalSecrets != nil {
+		dst.InheritGlobalSecrets = src.InheritGlobalSecrets
+	}
 	if src.Ephemeral != nil {
 		dst.Ephemeral = src.Ephemeral
 	}
@@ -942,6 +948,12 @@ func mergeSpec(dst *Spec, src Spec) {
 	}
 	if len(src.EgressDeny) > 0 {
 		dst.EgressDeny = append(dst.EgressDeny, src.EgressDeny...)
+	}
+	if len(src.EgressHTTPDeny) > 0 {
+		dst.EgressHTTPDeny = append(dst.EgressHTTPDeny, src.EgressHTTPDeny...)
+	}
+	if len(src.EgressDLPSecrets) > 0 {
+		dst.EgressDLPSecrets = append(dst.EgressDLPSecrets, src.EgressDLPSecrets...)
 	}
 	if src.EgressUDP != nil {
 		dst.EgressUDP = src.EgressUDP

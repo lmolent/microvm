@@ -79,38 +79,42 @@ type Spec struct {
 	TsAuthkey    *string           `yaml:"ts_authkey"`     // tailscale: auth key for boot-time `tailscale up` (deprecated; use secret store)
 	// Command is the default session command (from a template or the VM);
 	// empty means an interactive shell.
-	Command        *string                 `yaml:"command"`
-	Init           *string                 `yaml:"init"`
-	Apps           []AppSpec               `yaml:"apps"` // gui: launcher apps auto-tagged on the host
-	Kernel         *KernelSpec             `yaml:"kernel"`
-	Machine        *string                 `yaml:"machine"`
-	MemMode        *string                 `yaml:"memory_mode"`      // balloon | virtio-mem
-	Disk           *Size                   `yaml:"disk"`             // per-VM virtual disk ceiling (qcow2); default = base image size (20G)
-	EnvFiles       []string                `yaml:"env_file"`         // env files for sessions (defaults + VM; CLI --env-file/-e override)
-	Group          *string                 `yaml:"group"`            // VM group: group-scoped secrets apply to all VMs in it (defaults + VM)
-	AllowSensitive *bool                   `yaml:"allow_sensitive"`  // permit a workspace overlapping host state/config/credential dirs
-	Egress         *string                 `yaml:"egress"`           // open | balanced | deny (default open)
-	EgressAllow    []string                `yaml:"egress_allow"`     // append-merge; bare host = port 443 only
-	EgressDeny     []string                `yaml:"egress_deny"`      // append-merge; always wins over allow
-	EgressUDP      *bool                   `yaml:"egress_udp"`       // permit UDP only to egress_udp_allow entries
-	EgressUDPAllow []string                `yaml:"egress_udp_allow"` // host:port entries; requires egress_udp: true
-	HostServices   []string                `yaml:"host_services"`    // host:port services reachable as 10.0.2.100:<port> (explicit opt-in)
-	EgressSecrets  map[string]EgressSecret `yaml:"egress_secrets"`   // declarative secret->host bindings (values stay host-side)
-	GuestSudo      *bool                   `yaml:"guest_sudo"`       // default true; false drops /etc/sudoers.d/90-microvm at boot
-	IdleTimeout    *string                 `yaml:"idle_timeout"`     // e.g. "15m": power off after this long with no SSH session
-	Compose        *string                 `yaml:"compose"`          // guest compose file (workspace-relative or absolute) autostarted at boot via dockerd + docker compose up -d
-	K3s            *bool                   `yaml:"k3s"`             // true = autostart `k3s server` at boot (busybox init; preset k3s installs the binaries)
-	K3sManifests   *string                 `yaml:"k3s_manifests"`   // workspace-relative or absolute YAML file/dir staged into k3s's manifests dir at boot (k3s applies it as AddOns)
-	SlirpSubnet    *string                 `yaml:"slirp_subnet"`     // user-net /24 (e.g. 172.20.5.0/24); default = hash-derived 172.16/12
-	CaCerts        []string                `yaml:"ca_certs"`         // host PEM files trusted upstream + delivered to guest
-	OAuth          map[string]OAuthSpec    `yaml:"oauth"`            // host-side OAuth refresh bindings (refresh token stays host-side)
-	Via            *string                 `yaml:"via"`              // headscale:<gateway VM name> — route via a gateway VM
-	EgressRoutes   []EgressRoute           `yaml:"egress_routes"`    // per-domain/CIDR routing via gateways
-	Ephemeral      *bool                   `yaml:"ephemeral"`        // true = run on a snapshot of the base image; disk changes are discarded on stop
-	GUI            *bool                   `yaml:"gui"`              // gui profile: virtio-gpu + sound + GUI kernel
-	WindowColor    *string                 `yaml:"window_color"`     // gui: per-VM headerbar tint (palette name or #hex)
-	GroupApps      *bool                   `yaml:"group_apps"`       // gui: group this VM's launchers in an app-grid folder (default true)
-	AudioCapture   *bool                   `yaml:"audio_capture"`    // gui: microphone capture (hda-duplex); default false = playback only (hda-output, no host mic indicator)
+	Command              *string                 `yaml:"command"`
+	Init                 *string                 `yaml:"init"`
+	Apps                 []AppSpec               `yaml:"apps"` // gui: launcher apps auto-tagged on the host
+	Kernel               *KernelSpec             `yaml:"kernel"`
+	Machine              *string                 `yaml:"machine"`
+	MemMode              *string                 `yaml:"memory_mode"`            // balloon | virtio-mem
+	Disk                 *Size                   `yaml:"disk"`                   // per-VM virtual disk ceiling (qcow2); default = base image size (20G)
+	EnvFiles             []string                `yaml:"env_file"`               // env files for sessions (defaults + VM; CLI --env-file/-e override)
+	Group                *string                 `yaml:"group"`                  // VM group: group-scoped secrets apply to all VMs in it (defaults + VM)
+	AllowSensitive       *bool                   `yaml:"allow_sensitive"`        // permit a workspace overlapping host state/config/credential dirs
+	InheritGlobalSecrets *bool                   `yaml:"inherit_global_secrets"` // auto-inject global-scope secrets into sessions (default true)
+	Egress               *string                 `yaml:"egress"`                 // open | balanced | deny (default open)
+	EgressAllow          []string                `yaml:"egress_allow"`           // append-merge; bare host = port 443 only
+	EgressDeny           []string                `yaml:"egress_deny"`            // append-merge; always wins over allow
+	EgressHTTPDeny       []EgressHTTPDenyRule    `yaml:"egress_http_deny"`       // append-merge; L7 path deny/sinkhole
+	EgressDLPSecrets     []string                `yaml:"egress_dlp_secrets"`     // secret names whose values must never leave in MITM'd requests
+	Description          string                  `yaml:"description,omitempty"`  // human one-liner for templates
+	EgressUDP            *bool                   `yaml:"egress_udp"`             // permit UDP only to egress_udp_allow entries
+	EgressUDPAllow       []string                `yaml:"egress_udp_allow"`       // host:port entries; requires egress_udp: true
+	HostServices         []string                `yaml:"host_services"`          // host:port services reachable as 10.0.2.100:<port> (explicit opt-in)
+	EgressSecrets        map[string]EgressSecret `yaml:"egress_secrets"`         // declarative secret->host bindings (values stay host-side)
+	GuestSudo            *bool                   `yaml:"guest_sudo"`             // default true; false drops /etc/sudoers.d/90-microvm at boot
+	IdleTimeout          *string                 `yaml:"idle_timeout"`           // e.g. "15m": power off after this long with no SSH session
+	Compose              *string                 `yaml:"compose"`                // guest compose file (workspace-relative or absolute) autostarted at boot via dockerd + docker compose up -d
+	K3s                  *bool                   `yaml:"k3s"`                    // true = autostart `k3s server` at boot (busybox init; preset k3s installs the binaries)
+	K3sManifests         *string                 `yaml:"k3s_manifests"`          // workspace-relative or absolute YAML file/dir staged into k3s's manifests dir at boot (k3s applies it as AddOns)
+	SlirpSubnet          *string                 `yaml:"slirp_subnet"`           // user-net /24 (e.g. 172.20.5.0/24); default = hash-derived 172.16/12
+	CaCerts              []string                `yaml:"ca_certs"`               // host PEM files trusted upstream + delivered to guest
+	OAuth                map[string]OAuthSpec    `yaml:"oauth"`                  // host-side OAuth refresh bindings (refresh token stays host-side)
+	Via                  *string                 `yaml:"via"`                    // headscale:<gateway VM name> — route via a gateway VM
+	EgressRoutes         []EgressRoute           `yaml:"egress_routes"`          // per-domain/CIDR routing via gateways
+	Ephemeral            *bool                   `yaml:"ephemeral"`              // true = run on a snapshot of the base image; disk changes are discarded on stop
+	GUI                  *bool                   `yaml:"gui"`                    // gui profile: virtio-gpu + sound + GUI kernel
+	WindowColor          *string                 `yaml:"window_color"`           // gui: per-VM headerbar tint (palette name or #hex)
+	GroupApps            *bool                   `yaml:"group_apps"`             // gui: group this VM's launchers in an app-grid folder (default true)
+	AudioCapture         *bool                   `yaml:"audio_capture"`          // gui: microphone capture (hda-duplex); default false = playback only (hda-output, no host mic indicator)
 	// resolved template preset (not from YAML): set by Merge expansion.
 	recipe     *Spec
 	presetName string
@@ -259,13 +263,15 @@ func (s *Spec) Empty() bool {
 // Relative host paths resolve against the config file directory.
 
 type Mount struct {
-	Host     string `yaml:"host,omitempty"`
-	To       string `yaml:"to,omitempty"`
-	Mode     string `yaml:"mode,omitempty"` // "rw" | "ro" | "copy" | "seed" (default: dir rw, file copy)
-	Optional bool   `yaml:"optional,omitempty"`
-	Inline   string `yaml:"inline,omitempty"`
-	Keyring  string `yaml:"keyring,omitempty"`
-	RO       *bool  `yaml:"ro,omitempty"` // legacy alias: true -> "ro", false -> "rw"
+	Host      string `yaml:"host,omitempty"`
+	To        string `yaml:"to,omitempty"`
+	Mode      string `yaml:"mode,omitempty"` // "rw" | "ro" | "copy" | "seed" (default: dir rw, file copy)
+	Optional  bool   `yaml:"optional,omitempty"`
+	Inline    string `yaml:"inline,omitempty"`
+	InlineSet bool   // `inline:` was present (even empty) in YAML
+	Keyring   string `yaml:"keyring,omitempty"`
+	Secret    string `yaml:"secret,omitempty"` // secret-store name staged as a 0600 file
+	RO        *bool  `yaml:"ro,omitempty"`     // legacy alias: true -> "ro", false -> "rw"
 	// Patch applies an RFC 7396 JSON Merge Patch (PatchValue) to the
 	// already-staged file at the guest path Patch (or to Host when set).
 	Patch      string `yaml:"patch,omitempty"`
@@ -311,6 +317,7 @@ func (m *Mount) UnmarshalYAML(n *yaml.Node) error {
 		Optional   bool   `yaml:"optional,omitempty"`
 		Inline     string `yaml:"inline,omitempty"`
 		Keyring    string `yaml:"keyring,omitempty"`
+		Secret     string `yaml:"secret,omitempty"`
 		RO         *bool  `yaml:"ro,omitempty"`
 		Patch      string `yaml:"patch,omitempty"`
 		PatchValue any    `yaml:"json,omitempty"`
@@ -318,7 +325,12 @@ func (m *Mount) UnmarshalYAML(n *yaml.Node) error {
 	if err := n.Decode(&aux); err != nil {
 		return err
 	}
-	*m = Mount{Host: aux.Host, To: aux.To, Mode: aux.Mode, Optional: aux.Optional, Inline: aux.Inline, Keyring: aux.Keyring, RO: aux.RO, Patch: aux.Patch, PatchValue: aux.PatchValue, raw: n.Value}
+	*m = Mount{Host: aux.Host, To: aux.To, Mode: aux.Mode, Optional: aux.Optional, Inline: aux.Inline, Keyring: aux.Keyring, Secret: aux.Secret, RO: aux.RO, Patch: aux.Patch, PatchValue: aux.PatchValue, raw: n.Value}
+	for i := 0; i+1 < len(n.Content); i += 2 {
+		if n.Content[i].Value == "inline" {
+			m.InlineSet = true
+		}
+	}
 	if m.Host == "~" || strings.HasPrefix(m.Host, "~/") {
 		m.origHome = true
 		// A home host path without an explicit `to:` targets the same
@@ -334,8 +346,8 @@ func (m *Mount) UnmarshalYAML(n *yaml.Node) error {
 			m.Mode = "rw"
 		}
 	}
-	if m.Mode != "" && m.Mode != "rw" && m.Mode != "ro" && m.Mode != "copy" && m.Mode != "seed" {
-		return fmt.Errorf("mount mode %q (want rw|ro|copy|seed)", m.Mode)
+	if m.Mode != "" && m.Mode != "rw" && m.Mode != "ro" && m.Mode != "copy" && m.Mode != "seed" && m.Mode != "mask" {
+		return fmt.Errorf("mount mode %q (want rw|ro|copy|seed|mask)", m.Mode)
 	}
 	if m.Patch != "" && m.PatchValue == nil {
 		return fmt.Errorf("patch mount %q needs a json: merge patch", m.Patch)
@@ -358,7 +370,7 @@ func ParseMountString(s string) (Mount, error) {
 	m.Host = parts[0]
 	for _, p := range parts[1:] {
 		switch {
-		case p == "rw" || p == "ro" || p == "copy" || p == "seed":
+		case p == "rw" || p == "ro" || p == "copy" || p == "seed" || p == "mask":
 			m.Mode = p
 		case p == "~" || strings.HasPrefix(p, "/") || strings.HasPrefix(p, "~/"):
 			m.To = p
@@ -662,8 +674,13 @@ type Loaded struct {
 	// spec.yaml in its state dir (lowest-priority source) while running,
 	// so reconnect / ssh / ls work across terminals — until stopped,
 	// when ad-hoc VMs are removed entirely.
-	Adhoc    *File
-	Warnings []string
+	Adhoc *File
+	// Drop-in template dirs: project (.microvm/templates) beats
+	// global (config-home/microvm/templates), both below inline
+	// templates: and above builtins.
+	ProjectDropins map[string]Spec
+	GlobalDropins  map[string]Spec
+	Warnings       []string
 	// ProjectDir is the directory Load was asked about (for profile
 	// glob matching).
 	ProjectDir string
@@ -674,63 +691,66 @@ type Loaded struct {
 type VM struct {
 	Name string
 	// Effective definition
-	Template       string // preset name used ("" = no template)
-	Base           string // rootfs template (debian | ubuntu | alpine | custom)
-	From           string // a template name ("" → boot on Base)
-	ImageURL       string
-	BuildSteps     []BuildStep       // cached recipes to stack on the base image, in order
-	SessionEnv     map[string]string // template env for sessions (lowest priority)
-	CPUs           int
-	Mem            int64
-	MaxMem         int64
-	Shared         string  // resolved absolute host path ("" = none)
-	SharedMode     string  // rw | ro | clone (default rw)
-	ShareDriver    string  // auto | virtiofs | 9p (default auto)
-	SharedAtHost   bool    // mount shared at the host's absolute path
-	Mounts         []Mount // host paths provisioned into the guest (see Mount)
-	Autostart      bool    // start at boot (systemd user service)
-	ImageSource    string  // auto | local | download (default auto)
-	Forwards       []Forward
-	SSH            SSHSpec
-	SSHAgentKeys   []string
-	VPN            []string // active VPN kinds in canonical order
-	Tailscale      *TailscaleSpec
-	VpnConf        string // wg: host path to the WireGuard config ("" = none)
-	TsAuthkey      string // tailscale: auth key for boot-time `tailscale up` ("" = none)
-	Command        string // default session command ("" = interactive shell)
-	Init           string // auto|busybox|systemd|/path
-	Kernel         KernelSpec
-	Machine        string
-	MemMode        string    // balloon | virtio-mem
-	Disk           int64     // per-VM virtual disk ceiling (qcow2 bytes); 0 = base image default
-	Ephemeral      bool      // run on a snapshot of the base image; disk changes discarded on stop
-	GUI            bool      // gui profile: virtio-gpu + sound + GUI kernel variant
-	WindowColor    string    // resolved CSS headerbar tint ("") when window_color set
-	Apps           []AppSpec // visible host launchers created for guest apps
-	GroupApps      bool      // gui: group this VM's launchers in an app-grid folder
-	AudioCapture   bool      // gui: microphone capture enabled (hda-duplex); false = playback only (hda-output)
-	EnvFiles       []string  // env files for sessions (defaults + VM)
-	Group          string    // VM group name ("" = none); group-scoped secrets apply
-	AllowSensitive bool      // workspace may overlap host state/config/credential dirs
-	Egress         string    // open | balanced | deny (default open)
-	EgressAllow    []string  // VM's own allow rules (preset folded in by EgressEffectiveAllow)
-	EgressDeny     []string
-	EgressUDP      bool
-	EgressUDPAllow []string
-	HostServices   []string
-	EgressSecrets  map[string]EgressSecret
-	GuestSudo      bool   // default true
-	IdleTimeout    string // e.g. "15m" ("" = never idle-poweroff)
-	Compose        string // guest compose file autostarted at boot ("" = none)
-	K3s            bool   // autostart `k3s server` at boot (busybox init)
-	K3sManifests   string // YAML file/dir staged into /var/lib/rancher/k3s/server/manifests/microvm at boot ("" = none)
-	Gateway        *GatewaySpec
-	SlirpSubnet    string // user-net /24 ("" = hash-derived default)
-	CaCerts        []string
-	OAuth          map[string]OAuthSpec
-	Via            string
-	EgressRoutes   []EgressRoute
-	Source         string // human provenance of the merged fields
+	Template             string // preset name used ("" = no template)
+	Base                 string // rootfs template (debian | ubuntu | alpine | custom)
+	From                 string // a template name ("" → boot on Base)
+	ImageURL             string
+	BuildSteps           []BuildStep       // cached recipes to stack on the base image, in order
+	SessionEnv           map[string]string // template env for sessions (lowest priority)
+	CPUs                 int
+	Mem                  int64
+	MaxMem               int64
+	Shared               string  // resolved absolute host path ("" = none)
+	SharedMode           string  // rw | ro | clone (default rw)
+	ShareDriver          string  // auto | virtiofs | 9p (default auto)
+	SharedAtHost         bool    // mount shared at the host's absolute path
+	Mounts               []Mount // host paths provisioned into the guest (see Mount)
+	Autostart            bool    // start at boot (systemd user service)
+	ImageSource          string  // auto | local | download (default auto)
+	Forwards             []Forward
+	SSH                  SSHSpec
+	SSHAgentKeys         []string
+	VPN                  []string // active VPN kinds in canonical order
+	Tailscale            *TailscaleSpec
+	VpnConf              string // wg: host path to the WireGuard config ("" = none)
+	TsAuthkey            string // tailscale: auth key for boot-time `tailscale up` ("" = none)
+	Command              string // default session command ("" = interactive shell)
+	Init                 string // auto|busybox|systemd|/path
+	Kernel               KernelSpec
+	Machine              string
+	MemMode              string    // balloon | virtio-mem
+	Disk                 int64     // per-VM virtual disk ceiling (qcow2 bytes); 0 = base image default
+	Ephemeral            bool      // run on a snapshot of the base image; disk changes discarded on stop
+	GUI                  bool      // gui profile: virtio-gpu + sound + GUI kernel variant
+	WindowColor          string    // resolved CSS headerbar tint ("") when window_color set
+	Apps                 []AppSpec // visible host launchers created for guest apps
+	GroupApps            bool      // gui: group this VM's launchers in an app-grid folder
+	AudioCapture         bool      // gui: microphone capture enabled (hda-duplex); false = playback only (hda-output)
+	EnvFiles             []string  // env files for sessions (defaults + VM)
+	Group                string    // VM group name ("" = none); group-scoped secrets apply
+	InheritGlobalSecrets *bool     // auto-inject global secrets (nil = true)
+	AllowSensitive       bool      // workspace may overlap host state/config/credential dirs
+	Egress               string    // open | balanced | deny (default open)
+	EgressAllow          []string  // VM's own allow rules (preset folded in by EgressEffectiveAllow)
+	EgressDeny           []string
+	EgressHTTPDeny       []EgressHTTPDenyRule
+	EgressDLPSecrets     []string
+	EgressUDP            bool
+	EgressUDPAllow       []string
+	HostServices         []string
+	EgressSecrets        map[string]EgressSecret
+	GuestSudo            bool   // default true
+	IdleTimeout          string // e.g. "15m" ("" = never idle-poweroff)
+	Compose              string // guest compose file autostarted at boot ("" = none)
+	K3s                  bool   // autostart `k3s server` at boot (busybox init)
+	K3sManifests         string // YAML file/dir staged into /var/lib/rancher/k3s/server/manifests/microvm at boot ("" = none)
+	Gateway              *GatewaySpec
+	SlirpSubnet          string // user-net /24 ("" = hash-derived default)
+	CaCerts              []string
+	OAuth                map[string]OAuthSpec
+	Via                  string
+	EgressRoutes         []EgressRoute
+	Source               string // human provenance of the merged fields
 }
 
 // projectCandidates returns candidate project config files for dir.

@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/spf13/cobra"
+	"golang.org/x/term"
 
 	"microvm/internal/secrets"
 )
@@ -81,9 +82,21 @@ func newSecretCmd() *cobra.Command {
 func runSecretSet(sc secrets.Scope, name string) error {
 	{
 		rest := []string{name}
-		b, err := io.ReadAll(os.Stdin)
-		if err != nil {
-			return err
+		var b []byte
+		if term.IsTerminal(int(os.Stdin.Fd())) {
+			fmt.Fprintf(os.Stderr, "Enter value for %s: ", name)
+			pw, err := term.ReadPassword(int(os.Stdin.Fd()))
+			fmt.Fprintln(os.Stderr)
+			if err != nil {
+				return err
+			}
+			b = pw
+		} else {
+			var err error
+			b, err = io.ReadAll(os.Stdin)
+			if err != nil {
+				return err
+			}
 		}
 		if len(strings.TrimSpace(string(b))) == 0 {
 			fmt.Fprintf(os.Stderr, "warning: storing an empty value for secret %q\n", rest[0])

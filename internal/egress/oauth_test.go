@@ -41,7 +41,7 @@ func TestOAuthStoreRefreshAndCache(t *testing.T) {
 	if _, err := store.AccessToken(context.Background(), "unknown"); err == nil {
 		t.Fatal("unknown binding accepted")
 	}
-	if got := store.BindingsForHost("api.example.com"); len(got) != 1 || got[0].Name != "agy" {
+	if got := store.BindingsForHost("api.example.com", 443); len(got) != 1 || got[0].Name != "agy" {
 		t.Fatalf("BindingsForHost = %+v", got)
 	}
 }

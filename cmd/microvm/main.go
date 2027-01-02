@@ -25,7 +25,7 @@ import (
 	"microvm/internal/vm"
 )
 
-var version = "0.1.0" // overridden by -ldflags -X main.version at build time
+var version = "dev" // overridden by -ldflags -X main.version at release builds
 
 // Global options extracted from argv before the subcommand (C2):
 // --config PATH, --project DIR, -q/--quiet, --verbose.
@@ -136,36 +136,43 @@ Exit codes: 0 success/help, 1 error, 2 usage/flag error, 125 exec infra failure.
 		fmt.Fprintf(os.Stderr, "%v\n", err)
 		return errFlagParse
 	})
+	root.AddGroup(
+		&cobra.Group{ID: "core", Title: "Core Workflow:"},
+		&cobra.Group{ID: "inspect", Title: "Inspection & Diagnostics:"},
+		&cobra.Group{ID: "config", Title: "Configuration & Templates:"},
+		&cobra.Group{ID: "network", Title: "Networking & Gateways:"},
+		&cobra.Group{ID: "maintenance", Title: "Storage & Maintenance:"},
+	)
+	assign := func(group string, c *cobra.Command) *cobra.Command { c.GroupID = group; return c }
+	root.AddCommand(assign("core", newRunCmd()))
+	root.AddCommand(assign("core", newListCmd()))
+	root.AddCommand(assign("core", newExecCmd()))
+	root.AddCommand(assign("core", newSSHCmd()))
+	root.AddCommand(assign("core", newCPCmd()))
+	root.AddCommand(assign("core", newStopCmd()))
+	root.AddCommand(assign("core", newRmCmd()))
+	root.AddCommand(assign("core", newGUICmd()))
+	root.AddCommand(assign("inspect", newStatusCmd()))
+	root.AddCommand(assign("inspect", newLogsCmd()))
+	root.AddCommand(assign("inspect", newDFCmd()))
+	root.AddCommand(assign("inspect", newDoctorCmd()))
+	root.AddCommand(assign("config", newConfigCmd()))
+	root.AddCommand(assign("config", newTemplateCmd()))
+	root.AddCommand(assign("config", newGroupCmd()))
+	root.AddCommand(assign("config", newSecretCmd()))
+	root.AddCommand(assign("network", newEgressCmd()))
+	root.AddCommand(assign("network", newGWCmd()))
+	root.AddCommand(assign("maintenance", newResetCmd()))
+	root.AddCommand(assign("maintenance", newSnapshotCmd()))
+	root.AddCommand(assign("maintenance", newPruneCmd()))
+	root.AddCommand(assign("maintenance", newMemCmd()))
+	root.AddCommand(assign("maintenance", newImageCmd()))
+	root.AddCommand(assign("maintenance", newKernelCmd()))
 	root.AddCommand(newVersionCmd())
-	root.AddCommand(newDoctorCmd())
-	root.AddCommand(newConfigCmd())
-	root.AddCommand(newTemplateCmd())
-	root.AddCommand(newEgressCmd())
-	root.AddCommand(newEgressBrokerCmd())
 	root.AddCommand(newPatchCmd())
+	root.AddCommand(newEgressBrokerCmd())
 	root.AddCommand(newSSHAgentProxyCmd())
 	root.AddCommand(newGatewayProxyCmd())
-	root.AddCommand(newGWCmd())
-	root.AddCommand(newKernelCmd())
-	root.AddCommand(newImageCmd())
-	root.AddCommand(newStopCmd())
-	root.AddCommand(newResetCmd())
-	root.AddCommand(newRmCmd())
-	root.AddCommand(newSnapshotCmd())
-	root.AddCommand(newListCmd())
-	root.AddCommand(newStatusCmd())
-	root.AddCommand(newLogsCmd())
-	// balloon folded into `mem` (see newMemCmd)
-	root.AddCommand(newMemCmd())
-	root.AddCommand(newSSHCmd())
-	root.AddCommand(newGUICmd())
-	root.AddCommand(newRunCmd())
-	root.AddCommand(newExecCmd())
-	root.AddCommand(newPruneCmd())
-	root.AddCommand(newCPCmd())
-	root.AddCommand(newSecretCmd())
-	root.AddCommand(newGroupCmd())
-	root.AddCommand(newDFCmd())
 	return root
 }
 
@@ -356,7 +363,9 @@ func newEngine() (*vm.Engine, error) {
 	if !globalQuiet {
 		reportConfigWarnings(os.Stderr, loaded)
 	}
-	return &vm.Engine{Loaded: loaded, Logf: logf2}, nil
+	// Engine.Logf feeds kernel/image download milestones: visible by
+	// default (statusf, suppressed by -q), not verbose-only.
+	return &vm.Engine{Loaded: loaded, Logf: statusf}, nil
 }
 
 func requireVM(args []string) (string, error) {
@@ -396,8 +405,7 @@ func printStructured(format string, data any) error {
 
 func addOutputFlags(cmd *cobra.Command, jsonFlag *bool, outFmt *string) {
 	cmd.Flags().BoolVar(jsonFlag, "json", false, "output as JSON (shorthand for -o json)")
-	cmd.Flags().StringVar(outFmt, "output", "text", "output format: text|json|yaml")
-	cmd.Flags().StringVarP(outFmt, "o", "o", "text", "shorthand for --output")
+	cmd.Flags().StringVarP(outFmt, "output", "o", "text", "output format: text|json|yaml")
 }
 
 func outputFormat(out string, jsonFlag bool) (string, error) {

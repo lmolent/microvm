@@ -118,13 +118,17 @@ project config; otherwise an adhoc VM by directory basename.
 
 The VM persists across terminals (spec.yaml in its state dir). By default
 the VM is stopped when the attached session ends (you started it); a VM
-that was already running is left running (you joined it). -d never stops it.`,
+that was already running is left running (you joined it). -d never stops it.
+Ad-hoc sandboxes (not defined in microvm.yaml) are also deleted, disk
+overlay included, when the foreground session ends — use --keep, -d, or a
+config-defined VM to persist.`,
 		Example: `  microvm run opencode .
   microvm run . console
   microvm run -d --name srv .
   microvm run --rm --name tmp .
   microvm run --name x -- make build
-  microvm run --dry-run dev`,
+  microvm run --dry-run opencode .
+  microvm run --dry-run --name devbox`,
 		Args: cobra.ArbitraryArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			flagSet := map[string]bool{}
@@ -136,9 +140,10 @@ that was already running is left running (you joined it). -d never stops it.`,
 	// every flag has a long and a short form; both write the same variable.
 	cmd.Flags().StringVarP(&rf.name, "name", "n", "", "sandbox name (default: workspace dir basename)")
 	cmd.Flags().StringVar(&rf.group, "group", "", "VM group (group-scoped secrets apply to all VMs in the group)")
-	cmd.Flags().StringVarP(&rf.tmpl, "template", "t", "", "config template preset (templates: in microvm.yaml), comma-separated list allowed")
-	cmd.Flags().StringVar(&rf.tmpl, "use", "", "alias for --template (compose presets via use:)")
-	cmd.Flags().StringVar(&rf.base, "base", config.DefaultBase, "rootfs template (debian|ubuntu|alpine)")
+	cmd.Flags().StringVarP(&rf.tmpl, "template", "t", "", "declarative YAML template (templates: in config), comma-separated list allowed")
+	cmd.Flags().StringVar(&rf.tmpl, "use", "", "alias for --template (deprecated, hidden)")
+	_ = cmd.Flags().MarkHidden("use")
+	cmd.Flags().StringVar(&rf.base, "base", config.DefaultBase, "OS base image (debian|ubuntu|alpine), not a template")
 	cmd.Flags().StringVarP(&rf.from, "from", "f", "", "template to build on")
 	cmd.Flags().StringVarP(&rf.vpn, "vpn", "v", "none", "none|wg|tailscale|openconnect|ocserv (built-in VPN recipe)")
 	cmd.Flags().StringVar(&rf.wgConf, "wg-conf", "", "wg: host path to a WireGuard .conf delivered read-only into the guest")
@@ -166,10 +171,10 @@ that was already running is left running (you joined it). -d never stops it.`,
 	cmd.Flags().VarP(&rf.envFlags, "env", "e", "environment variable KEY=VALUE (or bare KEY: value from host env) for the session (repeatable)")
 	cmd.Flags().Var(&rf.envFiles, "env-file", "env file with KEY=VALUE lines for the session (repeatable)")
 	cmd.Flags().Var(&rf.mountFlags, "mount", "extra workspace HOST[:TARGET][:ro] (repeatable)")
-	cmd.Flags().StringVar(&rf.egress, "egress", "", "host egress policy: open|balanced|deny (default open; broker lands in P1)")
+	cmd.Flags().StringVar(&rf.egress, "egress", "", "host egress policy: open|balanced|deny|learn (default open)")
 	cmd.Flags().StringArrayVar(&rf.allowFlags, "allow", nil, "egress allow rule host[:port] or CIDR[:port] (repeatable)")
 	cmd.Flags().StringArrayVar(&rf.denyFlags, "deny", nil, "egress deny rule host[:port] or CIDR[:port] (repeatable, wins over --allow)")
-	cmd.Flags().BoolVar(&rf.dryRun, "dry-run", false, "show how a new VM would be assembled (groups, templates, VPN, egress) without starting or writing anything")
+	cmd.Flags().BoolVar(&rf.dryRun, "dry-run", false, "show how a VM would be assembled (groups, templates, VPN, egress) without starting or writing anything")
 	return cmd
 }
 
@@ -381,6 +386,7 @@ func runRun(posArgs, cmdArgs []string, rf *runFlags, flagSet map[string]bool) er
 	if len(cmdArgs) > 0 {
 		command = quoteArgs(cmdArgs)
 	} else if len(cmdTokens) > 0 {
+		fmt.Fprintf(os.Stderr, "note: positional guest command %q (use `run ... -- %s` to be explicit)\n", strings.Join(cmdTokens, " "), strings.Join(cmdTokens, " "))
 		command = quoteArgs(cmdTokens)
 	}
 
@@ -418,7 +424,15 @@ func runRun(posArgs, cmdArgs []string, rf *runFlags, flagSet map[string]bool) er
 	wasRunning := st != nil && st.Running()
 	exists := vmDefined(e, vmName) || st != nil
 	if rf.dryRun && exists {
-		return usageErr("--dry-run is only for new VMs: %q already exists", vmName)
+		merged, merr := e.Loaded.Merge(vmName)
+		if merr != nil {
+			return merr
+		}
+		label := "existing config VM"
+		if wasRunning {
+			label = "existing running VM"
+		}
+		return printDryRunPlanLabel(e, vmName, config.Spec{}, merged, rf, flagSet, posTemplate, command, mode, false, label, false)
 	}
 
 	if !exists {
@@ -592,6 +606,7 @@ func runRun(posArgs, cmdArgs []string, rf *runFlags, flagSet map[string]bool) er
 
 	startedByUs := false
 	if !wasRunning {
+		statusf("starting VM %q...", vmName)
 		st, err = e.Start(vmName, vm.StartOptions{Time: rf.timeFlag})
 		if err != nil {
 			return err
@@ -600,6 +615,9 @@ func runRun(posArgs, cmdArgs []string, rf *runFlags, flagSet map[string]bool) er
 		refreshSSHConfig(e)
 		if !exists {
 			e.Logf("created sandbox %q (workspace %s)", vmName, ws)
+		}
+		if !exists && !detach && !rf.keep {
+			statusf("note: ad-hoc sandbox — guest disk will be removed when this session ends (use --keep, -d, or microvm.yaml to persist)")
 		}
 	}
 	// Any error after a successful Start (not ready, env, session) must
@@ -683,6 +701,9 @@ func runRun(posArgs, cmdArgs []string, rf *runFlags, flagSet map[string]bool) er
 	}
 	// env_file: from config (defaults + VM) first; CLI
 	// --env-file then -e override it. Template env entries sit below both.
+	if notice := injectedSecretNotice(v, rf.envFlags); notice != "" {
+		statusf("%s", notice)
+	}
 	sessionEnv, envErr := mergeSessionEnv(v.EnvFiles, rf.envFiles, resolveSessionSecrets(v, rf.envFlags))
 	sessionEnv = withTemplateEnv(v, sessionEnv)
 	if envErr != nil {

@@ -54,6 +54,9 @@ func Load(projectDir string) (*Loaded, error) {
 		}
 		l.Explicit = true
 		l.Global = g
+		if d, err := loadDropinTemplates(filepath.Join(filepath.Dir(gp), "templates")); err == nil {
+			l.GlobalDropins = d
+		}
 		l.Adhoc = loadAdhoc()
 		return l, nil
 	}
@@ -76,6 +79,20 @@ func Load(projectDir string) (*Loaded, error) {
 		// repository.
 		sanitizeProjectFile(p)
 		l.Project = p
+	}
+	if d, err := loadDropinTemplates(GlobalDropinDir()); err != nil {
+		l.Warnings = append(l.Warnings, "global template drop-ins: "+err.Error())
+	} else {
+		l.GlobalDropins = d
+	}
+	if d, err := loadDropinTemplates(ProjectDropinDir(projectDir)); err != nil {
+		l.Warnings = append(l.Warnings, "project template drop-ins: "+err.Error())
+	} else if len(d) > 0 {
+		// Project drop-ins are untrusted: sanitize like a
+		// project microvm.yaml.
+		sf := &File{Path: filepath.Join(projectDir, "microvm.yaml"), Templates: d}
+		sanitizeProjectFile(sf)
+		l.ProjectDropins = sf.Templates
 	}
 	l.Adhoc = loadAdhoc()
 	if l.Global == nil && l.Project == nil && l.Adhoc == nil {
@@ -396,7 +413,7 @@ func unknownKeys(data []byte) []string {
 		}
 		return nil
 	}
-	mountKnown := map[string]bool{"host": true, "to": true, "mode": true, "optional": true, "inline": true, "keyring": true, "ro": true, "patch": true, "json": true}
+	mountKnown := map[string]bool{"host": true, "to": true, "mode": true, "optional": true, "inline": true, "keyring": true, "secret": true, "ro": true, "patch": true, "json": true}
 	checkMounts := func(parent *yaml.Node, prefix string) {
 		if m := value(parent, "mounts"); m != nil && m.Kind == yaml.SequenceNode {
 			for _, item := range m.Content {
@@ -465,7 +482,7 @@ func specKeys() map[string]bool {
 		"kernel": true, "machine": true, "memory_mode": true, "disk": true, "ephemeral": true,
 		"env_file": true, "group": true, "allow_sensitive": true,
 		"gui": true, "window_color": true, "apps": true, "group_apps": true, "audio_capture": true,
-		"egress": true, "egress_allow": true, "egress_deny": true, "egress_udp": true, "egress_udp_allow": true, "egress_secrets": true, "guest_sudo": true, "host_services": true, "idle_timeout": true, "slirp_subnet": true, "ca_certs": true, "oauth": true, "via": true, "egress_routes": true,
+		"egress": true, "egress_allow": true, "egress_deny": true, "egress_http_deny": true, "egress_dlp_secrets": true, "egress_udp": true, "egress_udp_allow": true, "egress_secrets": true, "guest_sudo": true, "host_services": true, "idle_timeout": true, "slirp_subnet": true, "ca_certs": true, "oauth": true, "via": true, "egress_routes": true, "ssh_agent_keys": true, "description": true,
 		"compose": true, "k3s": true, "k3s_manifests": true,
 	}
 }
@@ -566,10 +583,16 @@ func (l *Loaded) findTemplate(name string) (Spec, bool) {
 			return t, true
 		}
 	}
+	if t, ok := l.ProjectDropins[name]; ok {
+		return t, true
+	}
 	if l.Global != nil {
 		if t, ok := l.Global.Templates[name]; ok {
 			return t, true
 		}
+	}
+	if t, ok := l.GlobalDropins[name]; ok {
+		return t, true
 	}
 	if t, ok := BuiltinTemplates()[name]; ok {
 		return t, true

@@ -1,0 +1,12 @@
+description: "Default dev sandbox: opencode + agy + tmux on Debian"
+# Composed from the opencode and agy presets (their mise installs,
+# config mounts, auth.json copy and keyring token are inherited),
+# plus tmux. The tmux config is mounted from the host when
+# present; without one, tmux runs with its defaults.
+base: debian
+use: [opencode, agy]
+mise: [tmux]
+packages: [git, ripgrep]
+command: tmux new-session -A -s main 'opencode'
+mounts:
+  - ~/.tmux.conf:copy?

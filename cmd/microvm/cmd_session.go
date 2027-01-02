@@ -223,6 +223,21 @@ func runSSHKeyRm(name, staged string) error {
 	}
 }
 
+// sshAgentForwardArgs enables SSH agent forwarding from the filtered
+// host proxy socket when the VM lists ssh_agent_keys. Unix sockets
+// cannot cross 9p/virtiofs, so forwarding over the SSH session is
+// the transport (OpenSSH forwards IdentityAgent over the session).
+func sshAgentForwardArgs(name string, v *config.VM) []string {
+	if v == nil || len(v.SSHAgentKeys) == 0 {
+		return nil
+	}
+	sock := filepath.Join(paths.VMStateDir(name), "ssh-agent", "agent.sock")
+	if _, err := os.Stat(sock); err != nil {
+		return nil // proxy dead: degrade to a normal session
+	}
+	return []string{"-o", "ForwardAgent=yes", "-o", "IdentityAgent=" + sock}
+}
+
 func runSSH(args []string) error {
 	{
 		// ssh into VM
@@ -258,6 +273,7 @@ func runSSH(args []string) error {
 			"-o", "ControlPersist=60s",
 			"-o", "LogLevel=ERROR",
 		}
+		sshArgs = append(sshArgs, sshAgentForwardArgs(name, conn.VM)...)
 		target := sshTarget(name)
 		restArgs := rest
 		if i := indexOf(rest, "--"); i >= 0 {
@@ -493,6 +509,7 @@ func runSession(e *vm.Engine, name string, o sessionOpts) (int, error) {
 		"-o", "ControlPersist=60s",
 		"-o", "LogLevel=ERROR",
 	}
+	sshArgs = append(sshArgs, sshAgentForwardArgs(name, conn.VM)...)
 	// allocate a tty for an interactive shell or an explicit -t
 	if o.tty || o.command == "" {
 		sshArgs = append(sshArgs, "-t")
@@ -538,7 +555,7 @@ func runSession(e *vm.Engine, name string, o sessionOpts) (int, error) {
 		if conn.VM != nil && conn.VM.Group != "" {
 			title = "[" + conn.VM.Group + "] " + name
 		}
-		fmt.Fprintf(os.Stdout, "\x1b]0:%s\x07", title)
+		fmt.Fprintf(os.Stdout, "\x1b]0;%s\x07", title)
 		defer fmt.Fprintf(os.Stdout, "\x1b]0;\x07")
 	}
 	cmd := exec.CommandContext(signalCtx, "ssh", sshArgs...) //nolint:gosec
@@ -733,6 +750,12 @@ func resolveSessionSecrets(v *config.VM, flags envList) envList {
 		}
 	}
 	// Auto-inject: resolve each stored name applicable to this VM.
+	// With inherit_global_secrets: false, global-scope secrets are
+	// not auto-injected (vm/group still are; bare -e still resolves).
+	injectScopes := scopes
+	if v.InheritGlobalSecrets != nil && !*v.InheritGlobalSecrets {
+		injectScopes = scopes[:len(scopes)-1]
+	}
 	for _, name := range autoInjectNames() {
 		if present[name] {
 			continue
@@ -740,11 +763,54 @@ func resolveSessionSecrets(v *config.VM, flags envList) envList {
 		if _, isEgress := v.EgressSecrets[name]; isEgress {
 			continue
 		}
-		if val, _, ok := secrets.Lookup(name, scopes); ok {
+		if val, _, ok := secrets.Lookup(name, injectScopes); ok {
 			out = append(out, name+"="+val)
 		}
 	}
 	return out
+}
+
+// injectedSecretNotice lists auto-injected secret names and scopes
+// (never values), or "" when none. Egress placeholders are noted
+// separately by the caller via placeholders.json.
+func injectedSecretNotice(v *config.VM, flags envList) string {
+	if v == nil {
+		return ""
+	}
+	present := map[string]bool{}
+	for _, f := range flags {
+		if k, _, ok := strings.Cut(f, "="); ok {
+			present[k] = true
+		} else if f != "" {
+			present[f] = true
+		}
+	}
+	var scopes []secrets.Scope
+	if v.Name != "" {
+		scopes = append(scopes, secrets.Scope{Kind: "vm", Name: v.Name})
+	}
+	if v.Group != "" {
+		scopes = append(scopes, secrets.Scope{Kind: "group", Name: v.Group})
+	}
+	if v.InheritGlobalSecrets == nil || *v.InheritGlobalSecrets {
+		scopes = append(scopes, secrets.Scope{})
+	}
+	var parts []string
+	for _, name := range autoInjectNames() {
+		if present[name] {
+			continue
+		}
+		if _, isEgress := v.EgressSecrets[name]; isEgress {
+			continue
+		}
+		if _, sc, ok := secrets.Lookup(name, scopes); ok {
+			parts = append(parts, name+" ["+sc.Label()+"]")
+		}
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("secrets: injected %d env var(s) (%s)", len(parts), strings.Join(parts, ", "))
 }
 
 // autoInjectNames returns stored secret names (any scope), deduped and
@@ -988,6 +1054,9 @@ func runExec(name string, cmdArgs []string, tty, keep bool, workdir string, envF
 		}
 		// env_file: from config (defaults + VM) first; CLI
 		// --env-file then -e override it. Template env entries sit below both.
+		if notice := injectedSecretNotice(v, envFlags); notice != "" {
+			statusf("%s", notice)
+		}
 		sessionEnv, envErr := mergeSessionEnv(v.EnvFiles, envFiles, resolveSessionSecrets(v, envFlags))
 		sessionEnv = withTemplateEnv(v, sessionEnv)
 		if envErr != nil {

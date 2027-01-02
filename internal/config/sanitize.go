@@ -50,6 +50,34 @@ func sanitizeProjectFile(f *File) {
 			spec.SSHAgentKeys = nil
 			warn(name, "ssh_agent_keys")
 		}
+		if len(spec.EgressSecrets) > 0 {
+			spec.EgressSecrets = nil
+			warn(name, "egress_secrets")
+		}
+		if len(spec.HostServices) > 0 {
+			spec.HostServices = nil
+			warn(name, "host_services")
+		}
+		if len(spec.EgressDLPSecrets) > 0 {
+			spec.EgressDLPSecrets = nil
+			warn(name, "egress_dlp_secrets")
+		}
+		if len(spec.EgressHTTPDeny) > 0 {
+			// Deny-only is safe in project configs? No: keep fail-closed
+			// and require global/template config for L7 policy too,
+			// matching host-facing egress policy handling.
+			spec.EgressHTTPDeny = nil
+			warn(name, "egress_http_deny")
+		}
+		if spec.Group != nil {
+			spec.Group = nil
+			warn(name, "group")
+		}
+		if spec.Shared != nil && *spec.Shared != "" && !projectPathWithin(projectDir, *spec.Shared) {
+			v := *spec.Shared
+			spec.Shared = nil
+			warn(name, "shared "+v)
+		}
 		if spec.Autostart != nil {
 			spec.Autostart = nil
 			warn(name, "autostart")
@@ -73,6 +101,8 @@ func sanitizeProjectFile(f *File) {
 			kept := spec.Mounts[:0]
 			for _, m := range spec.Mounts {
 				switch {
+				case m.Secret != "":
+					warn(name, "secret mount "+m.Secret)
 				case m.Patch != "":
 					// Project patches could rewrite staged guest
 					// config; only global config may patch.

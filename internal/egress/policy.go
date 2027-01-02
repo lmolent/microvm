@@ -99,6 +99,8 @@ type Policy struct {
 	VM           string
 	Mode         string // open | balanced | deny | learn
 	Allow        []Rule
+	UserAllow    []Rule // VM egress_allow only (opts back in over preset deny)
+	PresetDeny   []Rule // preset telemetry deny baseline
 	Deny         []Rule
 	UDP          bool
 	UDPAllow     []Rule
@@ -106,6 +108,76 @@ type Policy struct {
 	CaCerts      []string
 	Routes       []Route
 	Forwards     []Forward
+	HTTPDeny     []HTTPDenyRule
+}
+
+// HTTPDenyRule is an L7 path deny/sinkhole rule for host:port.
+type HTTPDenyRule struct {
+	Host    string
+	Port    int
+	HasPort bool
+	Path    string
+	Action  string // block | sinkhole
+}
+
+func (p *Policy) MatchHTTPDeny(host string, port int, path string) (string, bool) {
+	for _, r := range p.HTTPDeny {
+		if r.HasPort && r.Port != port {
+			continue
+		}
+		if !r.HasPort && port != 443 {
+			continue
+		}
+		if !ruleMatchesHost(Rule{Host: strings.ToLower(r.Host), AnyHost: r.Host == "*"}, host) {
+			continue
+		}
+		if globMatch(r.Path, path) {
+			action := r.Action
+			if action == "" {
+				action = "block"
+			}
+			return action, true
+		}
+	}
+	return "", false
+}
+
+func (p *Policy) HasHTTPDenyFor(host string, port int) bool {
+	for _, r := range p.HTTPDeny {
+		if (r.HasPort && r.Port == port) || (!r.HasPort && port == 443) {
+			rule := Rule{Host: strings.ToLower(r.Host), AnyHost: r.Host == "*"}
+			if ruleMatchesHost(rule, host) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// globMatch matches pattern against s where * matches any run of
+// characters (including '/') and ? matches one character.
+func globMatch(pattern, s string) bool {
+	px, sx := 0, 0
+	star, starS := -1, 0
+	for sx < len(s) {
+		if px < len(pattern) && (pattern[px] == '?' || pattern[px] == s[sx]) {
+			px++
+			sx++
+		} else if px < len(pattern) && pattern[px] == '*' {
+			star, starS = px, sx
+			px++
+		} else if star >= 0 {
+			px = star + 1
+			starS++
+			sx = starS
+		} else {
+			return false
+		}
+	}
+	for px < len(pattern) && pattern[px] == '*' {
+		px++
+	}
+	return px == len(pattern)
 }
 
 func (p *Policy) Learn() bool { return p.Mode == "learn" }
@@ -151,6 +223,27 @@ func FromVM(vm *config.VM) (Policy, error) {
 	if err != nil {
 		return Policy{}, err
 	}
+	userAllow, err := parseRules(vm.EgressAllow)
+	if err != nil {
+		return Policy{}, err
+	}
+	presetDeny, err := parseRules(vm.EgressEffectiveDeny())
+	if err != nil {
+		return Policy{}, err
+	}
+	// EffectiveDeny includes VM deny; strip those (already in Deny).
+	var pd []Rule
+	for _, r := range presetDeny {
+		skip := false
+		for _, d := range deny {
+			if d.Raw == r.Raw {
+				skip = true
+			}
+		}
+		if !skip {
+			pd = append(pd, r)
+		}
+	}
 	udpAllow, err := parseRules(vm.EgressUDPAllow)
 	if err != nil {
 		return Policy{}, err
@@ -180,9 +273,20 @@ func FromVM(vm *config.VM) (Policy, error) {
 	for _, f := range vm.Forwards {
 		forwards = append(forwards, Forward{Host: f.Host, Guest: f.Guest, Proto: f.Proto})
 	}
+	var httpDeny []HTTPDenyRule
+	for _, r := range vm.EgressHTTPDeny {
+		hr := HTTPDenyRule{Host: r.Host, Path: r.Path, Action: r.Action}
+		if h, pstr, err := net.SplitHostPort(r.Host); err == nil {
+			hr.Host = h
+			if n, err := strconv.Atoi(pstr); err == nil {
+				hr.Port, hr.HasPort = n, true
+			}
+		}
+		httpDeny = append(httpDeny, hr)
+	}
 	return Policy{
-		VM: vm.Name, Mode: vm.Egress, Allow: allow, Deny: deny,
-		UDP: vm.EgressUDP, UDPAllow: udpAllow, HostServices: hostServices, CaCerts: vm.CaCerts, Routes: routes.Routes, Forwards: forwards,
+		VM: vm.Name, Mode: vm.Egress, Allow: allow, UserAllow: userAllow, PresetDeny: pd, Deny: deny,
+		UDP: vm.EgressUDP, UDPAllow: udpAllow, HostServices: hostServices, CaCerts: vm.CaCerts, Routes: routes.Routes, Forwards: forwards, HTTPDeny: httpDeny,
 	}, nil
 }
 
@@ -191,6 +295,12 @@ func FromVM(vm *config.VM) (Policy, error) {
 // routes select the transport (gateway), not the right to connect.
 func (p *Policy) Allowed(host string, port int) bool {
 	if rulesMatch(p.Deny, host, port) {
+		return false
+	}
+	if rulesMatch(p.UserAllow, host, port) {
+		return true // explicit user allow opts back in over preset deny
+	}
+	if rulesMatch(p.PresetDeny, host, port) {
 		return false
 	}
 	if rulesMatch(p.Allow, host, port) {
@@ -208,6 +318,16 @@ func (p *Policy) Allowed(host string, port int) bool {
 // Port-level denial is enforced at the TCP SYN gate, not here.
 func (p *Policy) DNSAllowed(host string) bool {
 	for _, r := range p.Deny {
+		if ruleMatchesHost(r, host) {
+			return false
+		}
+	}
+	for _, r := range p.UserAllow {
+		if ruleMatchesHost(r, host) {
+			return true
+		}
+	}
+	for _, r := range p.PresetDeny {
 		if ruleMatchesHost(r, host) {
 			return false
 		}
