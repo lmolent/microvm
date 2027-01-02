@@ -21,6 +21,14 @@ type EgressSecret struct {
 	OnMismatch string   `yaml:"on_mismatch,omitempty"` // block (default) | passthrough
 }
 
+// EgressHTTPDenyRule is one egress_http_deny entry: L7 path deny
+// (403) or sinkhole (200 {}) for a host:port path glob.
+type EgressHTTPDenyRule struct {
+	Host   string `yaml:"host"`             // hostname or *.wildcard, optional :port (default 443)
+	Path   string `yaml:"path"`             // glob matched against URL path (* matches any chars)
+	Action string `yaml:"action,omitempty"` // block (default) | sinkhole
+}
+
 // UnmarshalYAML accepts both the shorthand list form
 // (`OPENAI_API_KEY: [api.openai.com]`) and the mapping form.
 func (e *EgressSecret) UnmarshalYAML(n *yaml.Node) error {
@@ -272,6 +280,20 @@ func validateEgress(name string, s *Spec) error {
 				}
 			}
 		}
+	}
+	for _, r := range s.EgressHTTPDeny {
+		if mode == "open" {
+			return fmt.Errorf("VM %q: egress_http_deny requires egress: balanced, deny or learn", name)
+		}
+		if strings.TrimSpace(r.Host) == "" || strings.TrimSpace(r.Path) == "" {
+			return fmt.Errorf("VM %q: egress_http_deny entries need host and path", name)
+		}
+		if r.Action != "" && r.Action != "block" && r.Action != "sinkhole" {
+			return fmt.Errorf("VM %q: egress_http_deny action %q must be block|sinkhole", name, r.Action)
+		}
+	}
+	if len(s.EgressDLPSecrets) > 0 && mode == "open" {
+		return fmt.Errorf("VM %q: egress_dlp_secrets requires egress: balanced, deny or learn", name)
 	}
 	if s.VPN != nil && len(s.VPN.Kinds()) > 0 && mode != "open" {
 		return fmt.Errorf("VM %q: egress: %s conflicts with vpn: %s (VPN and egress are mutually exclusive trust domains)", name, mode, s.VPN.String())

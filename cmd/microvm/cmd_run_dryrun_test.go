@@ -162,16 +162,17 @@ func TestRunDryRunNewVM(t *testing.T) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "microvm.yaml"), []byte("group: personal\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "microvm.yaml"), []byte("egress: open\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	t.Chdir(dir)
-	out, err := runRootCapture(t, "run", "--dry-run", "dev")
+	// group is global-only (#44): select it via the CLI flag.
+	out, err := runRootCapture(t, "run", "--dry-run", "--group", "personal", "dev")
 	if err != nil {
 		t.Fatalf("run --dry-run: %v\n%s", err, out)
 	}
 	for _, want := range []string{
-		`VM "okd"`, "group: personal", "from project defaults",
+		`VM "personal-okd"`, "group: personal", "from --group flag",
 		"template:dev", "group:personal",
 		"login_server=https://hs.example", "TS_AUTHKEY",
 		"not found — interactive login",
@@ -230,7 +231,8 @@ func TestRunDryRunMissingWorkspace(t *testing.T) {
 
 func TestRunDryRunTemplateOnlyGroupNoProfileClaim(t *testing.T) {
 	cfg := setupDryRunHome(t)
-	if err := os.WriteFile(cfg, []byte("groups:\n  personal:\n    vpn:\n      tailscale:\n        login_server: https://hs.example\n"), 0o644); err != nil {
+	// group is global-only (#44), so the template lives in global config.
+	if err := os.WriteFile(cfg, []byte("groups:\n  personal:\n    vpn:\n      tailscale:\n        login_server: https://hs.example\ntemplates:\n  dev:\n    group: personal\n    packages: [htop]\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	dir := filepath.Join(t.TempDir(), "okd")
@@ -239,7 +241,7 @@ func TestRunDryRunTemplateOnlyGroupNoProfileClaim(t *testing.T) {
 	}
 	// The group comes only from template expansion, which Merge's
 	// effectiveGroup ignores — the profile must NOT be claimed.
-	if err := os.WriteFile(filepath.Join(dir, "microvm.yaml"), []byte("templates:\n  dev:\n    group: personal\n    packages: [htop]\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "microvm.yaml"), []byte("egress: open\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	t.Chdir(dir)
@@ -355,13 +357,13 @@ func TestRunDryRunOAuthMissing(t *testing.T) {
 
 func TestRunDryRunEgressSecretMissing(t *testing.T) {
 	cfg := setupDryRunHome(t)
-	if err := os.WriteFile(cfg, []byte("groups:\n  unused:\n    egress: open\n"), 0o644); err != nil {
+	// egress_secrets is host-facing: sanitize drops it from project
+	// configs, so the fixture puts it in the global defaults.
+	if err := os.WriteFile(cfg, []byte("defaults:\n  egress: balanced\n  egress_secrets:\n    API_KEY: [api.example]\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
-	// egress_secrets requires a non-open egress mode at Merge time,
-	// so the fixture sets balanced; only the secret check should fail.
-	if err := os.WriteFile(filepath.Join(dir, "microvm.yaml"), []byte("egress: balanced\negress_secrets:\n  API_KEY: [api.example]\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "microvm.yaml"), []byte("egress: balanced\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	t.Chdir(dir)

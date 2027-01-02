@@ -223,6 +223,18 @@ func runSSHKeyRm(name, staged string) error {
 	}
 }
 
+// sshAgentForwardArgs enables SSH agent forwarding from the filtered
+// host proxy socket when the VM lists ssh_agent_keys. Unix sockets
+// cannot cross 9p/virtiofs, so forwarding over the SSH session is
+// the transport (OpenSSH forwards IdentityAgent over the session).
+func sshAgentForwardArgs(name string, v *config.VM) []string {
+	if v == nil || len(v.SSHAgentKeys) == 0 {
+		return nil
+	}
+	sock := filepath.Join(paths.VMStateDir(name), "ssh-agent", "agent.sock")
+	return []string{"-o", "ForwardAgent=yes", "-o", "IdentityAgent=" + sock}
+}
+
 func runSSH(args []string) error {
 	{
 		// ssh into VM
@@ -258,6 +270,7 @@ func runSSH(args []string) error {
 			"-o", "ControlPersist=60s",
 			"-o", "LogLevel=ERROR",
 		}
+		sshArgs = append(sshArgs, sshAgentForwardArgs(name, conn.VM)...)
 		target := sshTarget(name)
 		restArgs := rest
 		if i := indexOf(rest, "--"); i >= 0 {
@@ -493,6 +506,7 @@ func runSession(e *vm.Engine, name string, o sessionOpts) (int, error) {
 		"-o", "ControlPersist=60s",
 		"-o", "LogLevel=ERROR",
 	}
+	sshArgs = append(sshArgs, sshAgentForwardArgs(name, conn.VM)...)
 	// allocate a tty for an interactive shell or an explicit -t
 	if o.tty || o.command == "" {
 		sshArgs = append(sshArgs, "-t")
@@ -538,7 +552,7 @@ func runSession(e *vm.Engine, name string, o sessionOpts) (int, error) {
 		if conn.VM != nil && conn.VM.Group != "" {
 			title = "[" + conn.VM.Group + "] " + name
 		}
-		fmt.Fprintf(os.Stdout, "\x1b]0:%s\x07", title)
+		fmt.Fprintf(os.Stdout, "\x1b]0;%s\x07", title)
 		defer fmt.Fprintf(os.Stdout, "\x1b]0;\x07")
 	}
 	cmd := exec.CommandContext(signalCtx, "ssh", sshArgs...) //nolint:gosec

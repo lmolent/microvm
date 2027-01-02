@@ -47,7 +47,13 @@ func newEgressBrokerCmd() *cobra.Command {
 				if err != nil {
 					return fmt.Errorf("egress-broker: secrets: %w", err)
 				}
-				opts.Secrets = bindings
+				for _, b := range bindings {
+					if b.DLP {
+						opts.DLP = append(opts.DLP, egress.DLPValue{Name: b.Name, Value: b.Value})
+					} else {
+						opts.Secrets = append(opts.Secrets, b)
+					}
+				}
 			}
 			if f5 := os.NewFile(5, "egress-ca"); f5 != nil {
 				defer f5.Close()

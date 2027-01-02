@@ -106,6 +106,75 @@ type Policy struct {
 	CaCerts      []string
 	Routes       []Route
 	Forwards     []Forward
+	HTTPDeny     []HTTPDenyRule
+}
+
+// HTTPDenyRule is an L7 path deny/sinkhole rule for host:port.
+type HTTPDenyRule struct {
+	Host    string
+	Port    int
+	HasPort bool
+	Path    string
+	Action  string // block | sinkhole
+}
+
+func (p *Policy) MatchHTTPDeny(host string, port int, path string) (string, bool) {
+	for _, r := range p.HTTPDeny {
+		if r.HasPort && r.Port != port {
+			continue
+		}
+		if !r.HasPort && port != 443 {
+			continue
+		}
+		if !ruleMatchesHost(Rule{Host: strings.ToLower(r.Host), AnyHost: r.Host == "*"}, host) {
+			continue
+		}
+		if globMatch(r.Path, path) {
+			action := r.Action
+			if action == "" {
+				action = "block"
+			}
+			return action, true
+		}
+	}
+	return "", false
+}
+
+func (p *Policy) HasHTTPDenyFor(host string, port int) bool {
+	for _, r := range p.HTTPDeny {
+		if (r.HasPort && r.Port == port) || (!r.HasPort && port == 443) {
+			if ruleMatchesHost(Rule{Host: strings.ToLower(r.Host)}, host) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// globMatch matches pattern against s where * matches any run of
+// characters (including '/') and ? matches one character.
+func globMatch(pattern, s string) bool {
+	px, sx := 0, 0
+	star, starS := -1, 0
+	for sx < len(s) {
+		if px < len(pattern) && (pattern[px] == '?' || pattern[px] == s[sx]) {
+			px++
+			sx++
+		} else if px < len(pattern) && pattern[px] == '*' {
+			star, starS = px, sx
+			px++
+		} else if star >= 0 {
+			px = star + 1
+			starS++
+			sx = starS
+		} else {
+			return false
+		}
+	}
+	for px < len(pattern) && pattern[px] == '*' {
+		px++
+	}
+	return px == len(pattern)
 }
 
 func (p *Policy) Learn() bool { return p.Mode == "learn" }
@@ -180,9 +249,20 @@ func FromVM(vm *config.VM) (Policy, error) {
 	for _, f := range vm.Forwards {
 		forwards = append(forwards, Forward{Host: f.Host, Guest: f.Guest, Proto: f.Proto})
 	}
+	var httpDeny []HTTPDenyRule
+	for _, r := range vm.EgressHTTPDeny {
+		hr := HTTPDenyRule{Host: r.Host, Path: r.Path, Action: r.Action}
+		if h, pstr, err := net.SplitHostPort(r.Host); err == nil {
+			hr.Host = h
+			if n, err := strconv.Atoi(pstr); err == nil {
+				hr.Port, hr.HasPort = n, true
+			}
+		}
+		httpDeny = append(httpDeny, hr)
+	}
 	return Policy{
 		VM: vm.Name, Mode: vm.Egress, Allow: allow, Deny: deny,
-		UDP: vm.EgressUDP, UDPAllow: udpAllow, HostServices: hostServices, CaCerts: vm.CaCerts, Routes: routes.Routes, Forwards: forwards,
+		UDP: vm.EgressUDP, UDPAllow: udpAllow, HostServices: hostServices, CaCerts: vm.CaCerts, Routes: routes.Routes, Forwards: forwards, HTTPDeny: httpDeny,
 	}, nil
 }
 

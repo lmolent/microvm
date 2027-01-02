@@ -45,7 +45,7 @@ func TestSubstituteHeadersAndLeak(t *testing.T) {
 	}
 	req := httptest.NewRequest("GET", "https://api.openai.com/v1/models", nil)
 	req.Header.Set("Authorization", "Bearer sk-microvm_ph_abc")
-	if !SubstituteHeaders(req, "api.openai.com", bindings) {
+	if !SubstituteHeaders(req, "api.openai.com", 443, bindings) {
 		t.Fatal("bound substitution reported leak")
 	}
 	if req.Header.Get("Authorization") != "Bearer sk-real" {
@@ -54,7 +54,7 @@ func TestSubstituteHeadersAndLeak(t *testing.T) {
 	// Placeholder for a different host in the request = leak.
 	req2 := httptest.NewRequest("GET", "https://api.openai.com/v1/models", nil)
 	req2.Header.Set("Authorization", "Bearer ghp_microvm_ph_def")
-	if SubstituteHeaders(req2, "api.openai.com", bindings) {
+	if SubstituteHeaders(req2, "api.openai.com", 443, bindings) {
 		t.Fatal("leak to unbound host not detected")
 	}
 }

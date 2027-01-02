@@ -254,9 +254,8 @@ fi
 mkdir -p /run/microvm-vpn
 busybox mount -t 9p -o trans=virtio,version=9p2000.L,ro hostvpn /run/microvm-vpn 2>/dev/null
 
-# --- filtered SSH agent proxy socket (hostsshagent, when ssh_agent_keys set) ---
-mkdir -p /run/ssh-agent
-busybox mount -t 9p -o trans=virtio,version=9p2000.L,ro hostsshagent /run/ssh-agent 2>/dev/null || true
+# SSH agent is forwarded over the SSH session (ForwardAgent), not
+# mounted: Unix sockets cannot cross the 9p/virtiofs boundary.
 
 # --- template files (hostfiles, RO 9p; engine stages auth/keyring/inline
 # files into stateDir/files with a manifest: staged|guest|mode).

@@ -92,6 +92,9 @@ type Spec struct {
 	Egress         *string                 `yaml:"egress"`           // open | balanced | deny (default open)
 	EgressAllow    []string                `yaml:"egress_allow"`     // append-merge; bare host = port 443 only
 	EgressDeny     []string                `yaml:"egress_deny"`      // append-merge; always wins over allow
+	EgressHTTPDeny []EgressHTTPDenyRule    `yaml:"egress_http_deny"` // append-merge; L7 path deny/sinkhole
+	EgressDLPSecrets []string              `yaml:"egress_dlp_secrets"` // secret names whose values must never leave in MITM'd requests
+	Description    string                  `yaml:"description,omitempty"` // human one-liner for templates
 	EgressUDP      *bool                   `yaml:"egress_udp"`       // permit UDP only to egress_udp_allow entries
 	EgressUDPAllow []string                `yaml:"egress_udp_allow"` // host:port entries; requires egress_udp: true
 	HostServices   []string                `yaml:"host_services"`    // host:port services reachable as 10.0.2.100:<port> (explicit opt-in)
@@ -265,6 +268,7 @@ type Mount struct {
 	Optional bool   `yaml:"optional,omitempty"`
 	Inline   string `yaml:"inline,omitempty"`
 	Keyring  string `yaml:"keyring,omitempty"`
+	Secret   string `yaml:"secret,omitempty"` // secret-store name staged as a 0600 file
 	RO       *bool  `yaml:"ro,omitempty"` // legacy alias: true -> "ro", false -> "rw"
 	// Patch applies an RFC 7396 JSON Merge Patch (PatchValue) to the
 	// already-staged file at the guest path Patch (or to Host when set).
@@ -311,6 +315,7 @@ func (m *Mount) UnmarshalYAML(n *yaml.Node) error {
 		Optional   bool   `yaml:"optional,omitempty"`
 		Inline     string `yaml:"inline,omitempty"`
 		Keyring    string `yaml:"keyring,omitempty"`
+		Secret     string `yaml:"secret,omitempty"`
 		RO         *bool  `yaml:"ro,omitempty"`
 		Patch      string `yaml:"patch,omitempty"`
 		PatchValue any    `yaml:"json,omitempty"`
@@ -318,7 +323,7 @@ func (m *Mount) UnmarshalYAML(n *yaml.Node) error {
 	if err := n.Decode(&aux); err != nil {
 		return err
 	}
-	*m = Mount{Host: aux.Host, To: aux.To, Mode: aux.Mode, Optional: aux.Optional, Inline: aux.Inline, Keyring: aux.Keyring, RO: aux.RO, Patch: aux.Patch, PatchValue: aux.PatchValue, raw: n.Value}
+	*m = Mount{Host: aux.Host, To: aux.To, Mode: aux.Mode, Optional: aux.Optional, Inline: aux.Inline, Keyring: aux.Keyring, Secret: aux.Secret, RO: aux.RO, Patch: aux.Patch, PatchValue: aux.PatchValue, raw: n.Value}
 	if m.Host == "~" || strings.HasPrefix(m.Host, "~/") {
 		m.origHome = true
 		// A home host path without an explicit `to:` targets the same
@@ -334,8 +339,8 @@ func (m *Mount) UnmarshalYAML(n *yaml.Node) error {
 			m.Mode = "rw"
 		}
 	}
-	if m.Mode != "" && m.Mode != "rw" && m.Mode != "ro" && m.Mode != "copy" && m.Mode != "seed" {
-		return fmt.Errorf("mount mode %q (want rw|ro|copy|seed)", m.Mode)
+	if m.Mode != "" && m.Mode != "rw" && m.Mode != "ro" && m.Mode != "copy" && m.Mode != "seed" && m.Mode != "mask" {
+		return fmt.Errorf("mount mode %q (want rw|ro|copy|seed|mask)", m.Mode)
 	}
 	if m.Patch != "" && m.PatchValue == nil {
 		return fmt.Errorf("patch mount %q needs a json: merge patch", m.Patch)
@@ -358,7 +363,7 @@ func ParseMountString(s string) (Mount, error) {
 	m.Host = parts[0]
 	for _, p := range parts[1:] {
 		switch {
-		case p == "rw" || p == "ro" || p == "copy" || p == "seed":
+		case p == "rw" || p == "ro" || p == "copy" || p == "seed" || p == "mask":
 			m.Mode = p
 		case p == "~" || strings.HasPrefix(p, "/") || strings.HasPrefix(p, "~/"):
 			m.To = p
@@ -715,6 +720,8 @@ type VM struct {
 	Egress         string    // open | balanced | deny (default open)
 	EgressAllow    []string  // VM's own allow rules (preset folded in by EgressEffectiveAllow)
 	EgressDeny     []string
+	EgressHTTPDeny []EgressHTTPDenyRule
+	EgressDLPSecrets []string
 	EgressUDP      bool
 	EgressUDPAllow []string
 	HostServices   []string

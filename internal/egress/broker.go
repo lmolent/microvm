@@ -65,6 +65,12 @@ type guestConn struct {
 	pending     []byte // first data, buffered until L7 verification
 	guestDone   atomic.Bool
 	upDone      atomic.Bool
+	semHeld     atomic.Bool
+	dialing     bool
+	stateMu     sync.Mutex
+	estCh       chan struct{}
+	closedCh    chan struct{}
+	closeOnce   sync.Once
 
 	// Outbound (host -> guest) send buffer: upstream bytes that the
 	// guest has not yet ACKed. Sending beyond the guest's advertised
@@ -93,6 +99,9 @@ type Broker struct {
 	upstreamPort int         // test hook; 0 = 443
 	viaOpts      BrokerOpts
 	oauth        *OAuthStore
+	dlp          []DLPValue
+	transportMu  sync.Mutex
+	transports   map[bool]*http.Transport
 	viaDialers   map[string]*TsnetClient
 	viaMu        sync.Mutex
 	healthDir    string // broker state dir for gw-health.json ("" = no health recording)
@@ -104,6 +113,7 @@ type Broker struct {
 	conns       map[connKey]*guestConn
 	guestMACVal atomic.Value // [6]byte, set on first guest frame
 	idSeq       atomic.Uint32
+	ingressSeq  atomic.Uint32
 	tcpSem      chan struct{}
 	udpSem      chan struct{}
 	writeMu     sync.Mutex
@@ -117,6 +127,7 @@ type BrokerOpts struct {
 	ViaControlURL string
 	ViaStateDir   string
 	OAuth         []OAuthBinding
+	DLP           []DLPValue
 }
 
 // RunBroker serves one QEMU stream connection until it closes.
@@ -126,9 +137,13 @@ func RunBroker(conn net.Conn, p Policy, dir string, opts BrokerOpts) error {
 		return err
 	}
 	defer audit.Close()
+	var oauthStore *OAuthStore
+	if len(opts.OAuth) > 0 {
+		oauthStore = NewOAuthStore(opts.OAuth)
+	}
 	b := &Broker{
 		policy: &p, fakeIP: NewFakeIPAllocator(), audit: audit, conn: conn,
-		checkIP: (&p).CheckIP, ca: opts.CA, secrets: opts.Secrets, viaOpts: opts,
+		checkIP: (&p).CheckIP, ca: opts.CA, secrets: opts.Secrets, viaOpts: opts, oauth: oauthStore, dlp: opts.DLP,
 		viaDialers:  map[string]*TsnetClient{},
 		upstreamTLS: upstreamTLSConfig(p.CaCerts),
 		conns:       map[connKey]*guestConn{},
@@ -345,10 +360,15 @@ func (b *Broker) handleDHCP(p ipv4Packet, u udpPacket) {
 func (b *Broker) handleUDPEgress(p ipv4Packet, u udpPacket) {
 	select {
 	case b.udpSem <- struct{}{}:
-		defer func() { <-b.udpSem }()
 	default:
 		return
 	}
+	// DNS lookup / dial must not block frameLoop for all other traffic.
+	go b.handleUDPEgressWork(p, u)
+}
+
+func (b *Broker) handleUDPEgressWork(p ipv4Packet, u udpPacket) {
+	release := func() { if b.udpSem != nil { <-b.udpSem } }
 	host, isFake := b.fakeIP.Lookup(p.Dst)
 	if !isFake {
 		host = p.Dst.String()
@@ -362,6 +382,7 @@ func (b *Broker) handleUDPEgress(p ipv4Packet, u udpPacket) {
 	}
 	if !allowed {
 		b.audit.Log("deny", "udp", host, int(u.DstPort), "", "destination not in egress_udp_allow")
+		release()
 		return
 	}
 	// host_services: 10.0.2.100:<port> dials the host loopback
@@ -370,14 +391,17 @@ func (b *Broker) handleUDPEgress(p ipv4Packet, u udpPacket) {
 	if p.Dst.Equal(hostServiceIP) {
 		up, err := net.DialUDP("udp", nil, &net.UDPAddr{IP: net.ParseIP("127.0.0.1").To4(), Port: int(u.DstPort)})
 		if err != nil {
+			release()
 			return
 		}
 		if _, err := up.Write(u.Data); err != nil {
 			up.Close()
+			release()
 			return
 		}
 		b.audit.Log("allow", "udp", host, int(u.DstPort), "", "")
 		go func() {
+			defer release()
 			defer up.Close()
 			buf := make([]byte, 65536)
 			_ = up.SetReadDeadline(time.Now().Add(10 * time.Second))
@@ -393,22 +417,27 @@ func (b *Broker) handleUDPEgress(p ipv4Packet, u udpPacket) {
 	}
 	addrs, err := net.DefaultResolver.LookupIPAddr(context.Background(), host)
 	if err != nil || len(addrs) == 0 {
+		release()
 		return
 	}
 	if err := b.checkIP(addrs[0].IP); err != nil {
 		b.audit.Log("deny", "udp", host, int(u.DstPort), "", err.Error())
+		release()
 		return
 	}
 	up, err := net.DialUDP("udp", nil, &net.UDPAddr{IP: addrs[0].IP, Port: int(u.DstPort)})
 	if err != nil {
+		release()
 		return
 	}
 	if _, err := up.Write(u.Data); err != nil {
 		up.Close()
+		release()
 		return
 	}
 	b.audit.Log("allow", "udp", host, int(u.DstPort), "", "")
 	go func() {
+		defer release()
 		defer up.Close()
 		buf := make([]byte, 65536)
 		_ = up.SetReadDeadline(time.Now().Add(10 * time.Second))
@@ -455,6 +484,9 @@ func (b *Broker) handleTCP(p ipv4Packet) {
 		if ok && ic.ingress && !ic.established.Load() {
 			ic.guestNext.Store(seg.Seq + 1)
 			ic.established.Store(true)
+			if ic.estCh != nil {
+				close(ic.estCh)
+			}
 			ic.serverSeq.Add(1) // SYN consumed one sequence number
 			// Record the guest's advertised window now: the host
 			// relay may already be buffering data, and the guest
@@ -499,12 +531,13 @@ func (b *Broker) onSYN(key connKey, p ipv4Packet, seg tcpSegment) {
 
 	select {
 	case b.tcpSem <- struct{}{}:
-		defer func() { <-b.tcpSem }()
+		// Slot held for connection lifetime; released in closeConn.
 	default:
 		b.sendTCP(p.Dst, p.Src, seg.DstPort, seg.SrcPort, 0, seg.Seq+1, tcpFlagRST|tcpFlagACK, nil)
 		b.audit.Log("deny", "tcp", p.Dst.String(), int(seg.DstPort), "", "connection limit reached")
 		return
 	}
+	releaseSem := func() { if b.tcpSem != nil { <-b.tcpSem } }
 	host, isFake := b.fakeIP.Lookup(p.Dst)
 	if !isFake {
 		host = p.Dst.String()
@@ -518,6 +551,7 @@ func (b *Broker) onSYN(key connKey, p ipv4Packet, seg tcpSegment) {
 		_, isHostService = b.policy.HostServicePort(p.Dst.String(), int(seg.DstPort))
 	}
 	if !isHostService && !b.policy.Learn() && !b.policy.Allowed(host, int(seg.DstPort)) {
+		releaseSem()
 		b.sendTCP(p.Dst, p.Src, seg.DstPort, seg.SrcPort, 0, seg.Seq+1, tcpFlagRST|tcpFlagACK, nil)
 		b.audit.Log("deny", "tcp", host, int(seg.DstPort), "", "destination not in egress policy")
 		return
@@ -525,7 +559,9 @@ func (b *Broker) onSYN(key connKey, p ipv4Packet, seg tcpSegment) {
 	c := &guestConn{
 		key: key, host: host, destIP: p.Dst, hostService: isHostService,
 		isn: uint32(time.Now().UnixNano()&0xffffffff) | 1,
+		estCh: make(chan struct{}), closedCh: make(chan struct{}),
 	}
+	c.semHeld.Store(true)
 	c.guestNext.Store(seg.Seq + 1)
 	c.serverSeq.Store(c.isn)
 	b.mu.Lock()
@@ -551,6 +587,16 @@ func (b *Broker) onData(key connKey, c *guestConn, p ipv4Packet, seg tcpSegment)
 		return // out of order; guest will retransmit
 	}
 	c.guestNext.Add(uint32(len(seg.Data)))
+	c.stateMu.Lock()
+	dialingNow := c.dialing
+	if dialingNow {
+		c.pending = append(c.pending, seg.Data...)
+	}
+	c.stateMu.Unlock()
+	if dialingNow {
+		b.ackGuest(c, p, seg)
+		return
+	}
 	if !c.verified {
 		c.pending = append(c.pending, seg.Data...)
 		if err := b.verifyFirstData(c); err != nil {
@@ -563,11 +609,10 @@ func (b *Broker) onData(key connKey, c *guestConn, p ipv4Packet, seg tcpSegment)
 			b.closeConn(key, c)
 			return
 		}
-		// verified: secret-bound hosts go through selective TLS MITM
-		// (any port); host_services connections are gated here and
-		// bound by SNI inside handleMITM. Everything else is a raw
-		// TCP passthrough.
-		if (c.hostService && len(b.secrets) > 0) || len(b.BindingsForHost(c.host)) > 0 {
+		// verified: secret/oauth/HTTP-deny bound host:ports go
+		// through selective TLS MITM. Everything else (including
+		// non-TLS host_services ports) is raw TCP passthrough.
+		if b.hasMITMBindings(c.host, int(c.key.destPort)) {
 			c.verified = true
 			gc := &guestFrameConn{b: b, c: c, in: make(chan []byte, 64)}
 			c.mitmIn = gc.in
@@ -578,32 +623,18 @@ func (b *Broker) onData(key connKey, c *guestConn, p ipv4Packet, seg tcpSegment)
 			}
 			return
 		}
-		// verified: dial upstream and flush pending bytes. Routed
-		// destinations go via the gateway (tsnet -> SOCKS5); everything
-		// else dials directly from the host. host_services always dial
-		// the host loopback directly, never via a gateway.
-		var up net.Conn
-		var err error
-		if c.hostService {
-			up, err = b.dialUpstreamChecked("127.0.0.1", int(c.key.destPort), false)
-		} else {
-			up, err = b.dialRouted(c.host, int(c.key.destPort))
-		}
-		if err != nil {
-			b.audit.Log("deny", "tcp", c.host, int(c.key.destPort), "", err.Error())
-			b.sendTCP(p.Dst, p.Src, seg.DstPort, seg.SrcPort, c.serverSeq.Load(), c.guestNext.Load(), tcpFlagRST|tcpFlagACK, nil)
-			b.closeConn(key, c)
+		// Dial upstream asynchronously so a slow/blackholed upstream
+		// never blocks frameLoop for other connections. Additional
+		// guest segments buffer in c.pending until the dial lands.
+		c.stateMu.Lock()
+		if c.dialing {
+			c.stateMu.Unlock()
+			b.ackGuest(c, p, seg)
 			return
 		}
-		c.upstream = up
-		c.verified = true
-		b.audit.Log("allow", "tcp", c.host, int(c.key.destPort), "", "")
-		if _, err := up.Write(c.pending); err != nil {
-			b.closeConn(key, c)
-			return
-		}
-		c.pending = nil
-		go b.relayUpstream(c)
+		c.dialing = true
+		c.stateMu.Unlock()
+		go b.dialUpstreamAsync(key, c, p, seg)
 		b.ackGuest(c, p, seg)
 		return
 	}
@@ -623,6 +654,51 @@ func (b *Broker) onData(key connKey, c *guestConn, p ipv4Packet, seg tcpSegment)
 		_, _ = c.upstream.Write(seg.Data)
 	}
 	b.ackGuest(c, p, seg)
+}
+
+func (b *Broker) dialUpstreamAsync(key connKey, c *guestConn, p ipv4Packet, seg tcpSegment) {
+	var up net.Conn
+	var err error
+	if c.hostService {
+		up, err = b.dialUpstreamChecked("127.0.0.1", int(c.key.destPort), false)
+	} else {
+		up, err = b.dialRouted(c.host, int(c.key.destPort))
+	}
+	if err != nil {
+		b.audit.Log("deny", "tcp", c.host, int(c.key.destPort), "", err.Error())
+		b.sendTCP(p.Dst, p.Src, seg.DstPort, seg.SrcPort, c.serverSeq.Load(), c.guestNext.Load(), tcpFlagRST|tcpFlagACK, nil)
+		b.closeConn(key, c)
+		return
+	}
+	c.stateMu.Lock()
+	pending := c.pending
+	c.pending = nil
+	c.upstream = up
+	c.verified = true
+	c.dialing = false
+	c.stateMu.Unlock()
+	b.audit.Log("allow", "tcp", c.host, int(c.key.destPort), "", "")
+	if len(pending) > 0 {
+		if _, err := up.Write(pending); err != nil {
+			b.closeConn(key, c)
+			return
+		}
+	}
+	go b.relayUpstream(c)
+	b.ackGuest(c, p, seg)
+}
+
+func (b *Broker) hasMITMBindings(host string, port int) bool {
+	if len(b.BindingsForHost(host, port)) > 0 {
+		return true
+	}
+	if b.oauth != nil && len(b.oauth.BindingsForHost(host, port)) > 0 {
+		return true
+	}
+	if b.policy != nil && b.policy.HasHTTPDenyFor(host, port) {
+		return true
+	}
+	return false
 }
 
 // ackGuest ACKs the guest data just consumed: the guest retransmits
@@ -934,6 +1010,12 @@ func (b *Broker) closeConn(key connKey, c *guestConn) {
 	b.mu.Lock()
 	delete(b.conns, key)
 	b.mu.Unlock()
+	if c.semHeld.Swap(false) && b.tcpSem != nil {
+		<-b.tcpSem
+	}
+	if c.closedCh != nil {
+		c.closeOnce.Do(func() { close(c.closedCh) })
+	}
 	if c.upstream != nil {
 		c.upstream.Close()
 	}
@@ -1119,24 +1201,45 @@ func (b *Broker) serveIngress(f Forward) {
 }
 
 func (b *Broker) startIngress(hostConn net.Conn, f Forward) {
-	srcPort := uint16(32768 + (time.Now().UnixNano() % 30000))
+	// Pick an unused ephemeral port under b.mu to avoid collisions.
+	var srcPort uint16
+	b.mu.Lock()
+	for i := 0; i < 30000; i++ {
+		candidate := uint16(32768 + (b.ingressSeq.Add(1) % 30000))
+		if _, taken := b.conns[connKey{guestPort: candidate, destIP: guestIP.String(), destPort: uint16(f.Guest)}]; !taken {
+			srcPort = candidate
+			break
+		}
+	}
+	if srcPort == 0 {
+		hostConn.Close()
+		b.mu.Unlock()
+		return
+	}
 	key := connKey{guestPort: srcPort, destIP: guestIP.String(), destPort: uint16(f.Guest)}
 	c := &guestConn{
 		key: key, host: guestIP.String(), destIP: guestIP, ingress: true,
 		hostConn: hostConn,
 		isn:      uint32(time.Now().UnixNano()&0xffffffff) | 1,
+		estCh:    make(chan struct{}), closedCh: make(chan struct{}),
 	}
 	c.serverSeq.Store(c.isn)
-	b.mu.Lock()
 	b.conns[key] = c
 	b.mu.Unlock()
 	b.sendTCP(gatewayIP, guestIP, srcPort, c.key.destPort, c.isn, 0, tcpFlagSYN, nil)
-	// host -> guest relay: the client may send its banner/KEXINIT
-	// before the SYN-ACK lands, so wait for establishment first
-	// (data read in the meantime is buffered by the kernel).
+	// host -> guest relay: wait for establishment via channels,
+	// exiting on guest RST (closeConn), broker shutdown, or timeout.
 	go func() {
-		for !c.established.Load() {
-			time.Sleep(20 * time.Millisecond)
+		timer := time.NewTimer(10 * time.Second)
+		defer timer.Stop()
+		select {
+		case <-c.estCh:
+		case <-c.closedCh:
+			return
+		case <-b.done:
+			return
+		case <-timer.C:
+			return
 		}
 		buf := make([]byte, 65536)
 		for {

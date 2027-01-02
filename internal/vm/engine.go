@@ -46,6 +46,12 @@ func sensitiveOverlap(workspace string) string {
 		{filepath.Dir(paths.GlobalConfig()), "microvm config dir"},
 		{paths.CacheDir(), "microvm cache dir"},
 		{filepath.Join(home, ".ssh"), "ssh credential dir (~/.ssh)"},
+		{filepath.Join(home, ".aws"), "aws credential dir (~/.aws)"},
+		{filepath.Join(home, ".kube"), "kube credential dir (~/.kube)"},
+		{filepath.Join(home, ".gnupg"), "gnupg credential dir (~/.gnupg)"},
+		{filepath.Join(home, ".docker"), "docker credential dir (~/.docker)"},
+		{filepath.Join(home, ".config", "gh"), "gh credential dir (~/.config/gh)"},
+		{filepath.Join(home, ".config", "gcloud"), "gcloud credential dir (~/.config/gcloud)"},
 	}
 	var candidates []struct{ path, label string }
 	for _, c := range rawCandidates {
@@ -278,8 +284,14 @@ func stopSSHAgentProxy(name string) {
 		os.Remove(pidFile)
 		return
 	}
-	if p, err := os.FindProcess(pid); err == nil {
-		_ = p.Signal(syscall.SIGTERM)
+	// Verify the PID still belongs to our proxy before signaling:
+	// PIDs are recycled and a stale pid file must never SIGTERM an
+	// unrelated process.
+	if data, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/cmdline"); err == nil &&
+		strings.Contains(string(data), "ssh-agent-proxy") {
+		if p, err := os.FindProcess(pid); err == nil {
+			_ = p.Signal(syscall.SIGTERM)
+		}
 	}
 	os.Remove(pidFile)
 }

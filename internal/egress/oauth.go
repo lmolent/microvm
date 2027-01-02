@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -99,14 +100,26 @@ func (s *OAuthStore) AccessToken(ctx context.Context, name string) (string, erro
 	return tok.AccessToken, nil
 }
 
-// BindingsForHost returns OAuth bindings whose api_hosts include host.
-func (s *OAuthStore) BindingsForHost(host string) []OAuthBinding {
+// BindingsForHost returns OAuth bindings for host:port (entries
+// without a port bind 443 only, matching secret bindings).
+func (s *OAuthStore) BindingsForHost(host string, port int) []OAuthBinding {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var out []OAuthBinding
 	for _, b := range s.bindings {
 		for _, h := range b.APIHosts {
-			if strings.EqualFold(h, host) {
+			name, p, err := net.SplitHostPort(h)
+			if err == nil {
+				if port != atoiOr(p, 0) {
+					continue
+				}
+			} else {
+				name = h
+				if port != 443 {
+					continue
+				}
+			}
+			if strings.EqualFold(name, host) {
 				out = append(out, *b)
 				break
 			}
@@ -114,3 +127,4 @@ func (s *OAuthStore) BindingsForHost(host string) []OAuthBinding {
 	}
 	return out
 }
+

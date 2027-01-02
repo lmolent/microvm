@@ -2,7 +2,6 @@ package sshagent
 
 import (
 	"bufio"
-	"bytes"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -103,31 +102,26 @@ func handleAgentRequest(w io.Writer, client agent.ExtendedAgent, f *Filter, payl
 		}
 		return writeAgentFrame(w, out)
 	case agentSignRequest:
-		keyBlob, data, _, err := parseSignRequest(payload[1:])
+		keyBlob, data, flags, err := parseSignRequest(payload[1:])
 		if err != nil {
 			return err
 		}
 		if !f.Allowed(keyBlob) {
 			return errors.New("key not allowed for this VM")
 		}
-		signers, err := client.Signers()
+		pub, err := ssh.ParsePublicKey(keyBlob)
 		if err != nil {
 			return err
 		}
-		for _, signer := range signers {
-			if signer.PublicKey().Marshal() != nil && bytes.Equal(signer.PublicKey().Marshal(), keyBlob) {
-				sig, err := signer.Sign(nil, data)
-				if err != nil {
-					return err
-				}
-				blob := ssh.Marshal(sig)
-				out := []byte{agentSignResponse}
-				out = appendUint32(out, uint32(len(blob)))
-				out = append(out, blob...)
-				return writeAgentFrame(w, out)
-			}
+		sig, err := client.SignWithFlags(pub, data, agent.SignatureFlags(flags))
+		if err != nil {
+			return err
 		}
-		return errors.New("key not present in host agent")
+		blob := ssh.Marshal(sig)
+		out := []byte{agentSignResponse}
+		out = appendUint32(out, uint32(len(blob)))
+		out = append(out, blob...)
+		return writeAgentFrame(w, out)
 	default:
 		// Add/Remove/Lock/Unlock/extensions and anything else: refuse.
 		return errors.New("agent operation not allowed")
