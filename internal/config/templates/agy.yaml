@@ -1,0 +1,22 @@
+description: "Antigravity (agy) AI coding agent, isolated from host state"
+egress: balanced
+mise: [agy]
+command: agy
+# Isolated by default: no host ~/.gemini mounts and no host keyring
+# token. Run `agy login --no-browser` inside a config-defined VM once
+# (token persists in the VM overlay), or stage a scoped secret with
+# a global `secret:` mount for ephemeral VMs.
+mounts:
+  - inline: |
+      {
+        "enableTelemetry": false
+      }
+    to: ~/.gemini/antigravity-cli/settings.json
+    mode: copy
+  - inline: ""
+    to: ~/.gemini/antigravity-unified-session
+    mode: copy
+env:
+  AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1"
+  AGY_CLI_DISABLE_AUTO_UPDATE: "1"
+  DO_NOT_TRACK: "1"

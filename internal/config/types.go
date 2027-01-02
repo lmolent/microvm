@@ -668,7 +668,12 @@ type Loaded struct {
 	// so reconnect / ssh / ls work across terminals — until stopped,
 	// when ad-hoc VMs are removed entirely.
 	Adhoc    *File
-	Warnings []string
+	// Drop-in template dirs: project (.microvm/templates) beats
+	// global (config-home/microvm/templates), both below inline
+	// templates: and above builtins.
+	ProjectDropins map[string]Spec
+	GlobalDropins  map[string]Spec
+	Warnings       []string
 	// ProjectDir is the directory Load was asked about (for profile
 	// glob matching).
 	ProjectDir string

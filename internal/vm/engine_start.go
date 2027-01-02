@@ -486,6 +486,16 @@ func (e *Engine) stageMounts(w *startWork) (err error) {
 		manifest = append(manifest, fmt.Sprintf("%s|%s|%04o", staged, expandGuestPath(guestPath, vm.SSH.User), mode.Perm()))
 		return nil
 	}
+	// stageMask stages a file init bind-mounts over an existing guest
+	// path (e.g. /workspace/.env) without touching the host file.
+	stageMask := func(guestPath string, data []byte, mode os.FileMode) error {
+		staged := fmt.Sprintf("file%d", len(manifest))
+		if err := stageFile(filesDir, staged, data, mode); err != nil {
+			return err
+		}
+		manifest = append(manifest, fmt.Sprintf("%s|%s|%04o|mask", staged, expandGuestPath(guestPath, vm.SSH.User), mode.Perm()))
+		return nil
+	}
 	// stageSeed stages a file init installs only when the guest
 	// target does not exist yet (first-boot seed; guest edits survive).
 	stageSeed := func(guestPath string, data []byte, mode os.FileMode) error {
@@ -575,6 +585,32 @@ func (e *Engine) stageMounts(w *startWork) (err error) {
 			if err := stage(m.Patch, merged, perm); err != nil {
 				return err
 			}
+		case m.Secret != "":
+			if m.To == "" {
+				return fmt.Errorf("VM %q: secret mount %s without to:", name, m.Secret)
+			}
+			var scopes []secrets.Scope
+			if name != "" {
+				scopes = append(scopes, secrets.Scope{Kind: "vm", Name: name})
+			}
+			if vm.Group != "" {
+				scopes = append(scopes, secrets.Scope{Kind: "group", Name: vm.Group})
+			}
+			scopes = append(scopes, secrets.Scope{})
+			value, _, found := secrets.Lookup(m.Secret, scopes)
+			if !found {
+				if m.Optional {
+					continue
+				}
+				return fmt.Errorf("VM %q: secret mount %s: no secret stored (set it with `microvm secret set %s`)", name, m.Secret, m.Secret)
+			}
+			if m.Mode == "seed" {
+				if err := stageSeed(m.To, []byte(value), 0o600); err != nil {
+					return err
+				}
+			} else if err := stage(m.To, []byte(value), 0o600); err != nil {
+				return err
+			}
 		case m.Inline != "":
 			if m.To == "" {
 				return fmt.Errorf("VM %q: inline mount without to:", name)
@@ -582,6 +618,12 @@ func (e *Engine) stageMounts(w *startWork) (err error) {
 			perm := os.FileMode(0o644)
 			if m.Mode == "ro" {
 				perm = 0o444
+			}
+			if m.Mode == "mask" {
+				if err := stageMask(m.To, []byte(m.Inline), perm); err != nil {
+					return err
+				}
+				continue
 			}
 			if err := stage(m.To, []byte(m.Inline), perm); err != nil {
 				return err
@@ -609,11 +651,6 @@ func (e *Engine) stageMounts(w *startWork) (err error) {
 				}
 				if err := stage(alt, doc, 0o600); err != nil {
 					return err
-				}
-				if strings.Contains(m.To, "antigravity-cli/") {
-					if err := stage("~/.gemini/antigravity-unified-session", nil, 0o600); err != nil {
-						return err
-					}
 				}
 			}
 		case m.Host != "":

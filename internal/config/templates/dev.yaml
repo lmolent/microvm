@@ -1,0 +1,12 @@
+description: "Dev tooling recipe (git, ripgrep, fd, build tools)"
+run: |
+  if command -v apt-get >/dev/null 2>&1; then
+    microvm-pkg git ripgrep fd-find jq yq curl wget vim tmux htop unzip xz-utils zstd build-essential pkg-config cmake gdb strace lsof podman fuse-overlayfs uidmap
+  elif command -v apk >/dev/null 2>&1; then
+    microvm-pkg git ripgrep fd jq yq curl wget vim tmux htop unzip xz zstd build-base pkgconf cmake gdb strace lsof podman fuse-overlayfs shadow
+  else
+    microvm-pkg git ripgrep fd jq yq curl wget vim tmux htop unzip xz zstd gcc make pkg-config cmake gdb strace lsof podman fuse-overlayfs shadow-utils
+  fi
+  GUEST=$(cat /etc/microvm/user 2>/dev/null || echo guest)
+  grep -q "^$GUEST:" /etc/subuid 2>/dev/null || echo "$GUEST:100000:65536" >> /etc/subuid
+  grep -q "^$GUEST:" /etc/subgid 2>/dev/null || echo "$GUEST:100000:65536" >> /etc/subgid

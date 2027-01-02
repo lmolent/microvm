@@ -269,6 +269,9 @@ func templateView(t config.Spec) map[string]any {
 // templateSummary is a one-line description of a template spec for `template list`.
 
 func templateSummary(t config.Spec) string {
+	if strings.TrimSpace(t.Description) != "" {
+		return t.Description
+	}
 	var parts []string
 	if len(t.Use.Items) > 0 {
 		parts = append(parts, "use: ["+strings.Join(t.Use.Items, ", ")+"]")
@@ -416,7 +419,19 @@ func runTemplateList(jsonFlag bool, outFmt string) error {
 			return err
 		}
 		add(e.Loaded.Project, "project")
+		for n, t := range e.Loaded.ProjectDropins {
+			if !seen[n] {
+				seen[n] = true
+				rows = append(rows, row{n, "project-dropin", t})
+			}
+		}
 		add(e.Loaded.Global, "global")
+		for n, t := range e.Loaded.GlobalDropins {
+			if !seen[n] {
+				seen[n] = true
+				rows = append(rows, row{n, "global-dropin", t})
+			}
+		}
 		for n, t := range config.BuiltinTemplates() {
 			if !seen[n] {
 				rows = append(rows, row{n, "builtin", t})

@@ -155,6 +155,9 @@ case "$SHARE_MODE" in
         # leaving $1 empty; with an explicit $0, $1 is the destination.
         if su "$GUEST" -s /bin/sh -c 'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin exec git clone /mnt/host "$1"' sh "$WS_DEST" 2>/dev/null; then
           echo "[init] $WS_DEST = private clone of host repo (shared_mode=clone)"
+          # Detach the host tree: the clone is self-contained, and
+          # /mnt/host/.env must not leak host secrets to the guest.
+          busybox umount /mnt/host 2>/dev/null || true
         else
           busybox mount --bind /mnt/host "$WS_DEST" 2>/dev/null
           echo "[init] clone failed; $WS_DEST bound RO from /mnt/host"
@@ -263,10 +266,23 @@ busybox mount -t 9p -o trans=virtio,version=9p2000.L,ro hostvpn /run/microvm-vpn
 # effect on restart and guests can freely write to their copy.
 mkdir -p /run/microvm-files
 if busybox mount -t 9p -o trans=virtio,version=9p2000.L,ro hostfiles /run/microvm-files 2>/dev/null && [ -f /run/microvm-files/manifest ]; then
-  while IFS='|' read -r _src _dst _mode _seed; do
+  while IFS='|' read -r _src _dst _mode _flag; do
     [ -n "$_dst" ] || continue
+    # mode: mask — bind-mount the staged file over an existing guest
+    # path (e.g. /workspace/.env) without ever modifying the host file
+    # underneath the RW share.
+    if [ "${_flag:-}" = "mask" ]; then
+      if [ -e "$_dst" ]; then
+        mkdir -p /run/microvm-masks 2>/dev/null
+        cp "/run/microvm-files/$_src" "/run/microvm-masks/$_src" 2>/dev/null || continue
+        chmod "$_mode" "/run/microvm-masks/$_src" 2>/dev/null || true
+        busybox mount --bind "/run/microvm-masks/$_src" "$_dst" 2>/dev/null || true
+        echo "[init] masked $_dst"
+      fi
+      continue
+    fi
     # mode: seed — install only on first boot; keep guest edits.
-    if [ "${_seed:-}" = "seed" ] && [ -e "$_dst" ]; then
+    if [ "${_flag:-}" = "seed" ] && [ -e "$_dst" ]; then
       echo "[init] seed $_dst exists; keeping"
       continue
     fi

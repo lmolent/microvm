@@ -929,7 +929,8 @@ func TestBuiltinDefaultComposesPresets(t *testing.T) {
 			hasTmux = true
 		}
 	}
-	if !hasAuth || !hasKeyring || !hasTmux {
+	// agy is isolated (#61): no host keyring token is inherited.
+	if !hasAuth || hasKeyring || !hasTmux {
 		t.Fatalf("default mounts: auth=%v keyring=%v tmux=%v (mounts=%+v)", hasAuth, hasKeyring, hasTmux, vm.Mounts)
 	}
 	tools := map[string]bool{}
@@ -946,26 +947,27 @@ func TestBuiltinDefaultComposesPresets(t *testing.T) {
 	}
 }
 
-func TestAgyPresetSeedsOnboardingState(t *testing.T) {
+func TestAgyPresetIsolated(t *testing.T) {
 	a, ok := BuiltinTemplates()["agy"]
 	if !ok {
 		t.Fatal("builtin agy template missing")
 	}
-	for _, suffix := range []string{
-		".gemini/antigravity-cli/settings.json",
-		".gemini/antigravity-cli/jetski_state.pbtxt",
-	} {
-		found := false
-		for _, m := range a.Mounts {
-			if strings.HasSuffix(m.Host, suffix) {
-				found = true
-				if m.Mode != "copy" || !m.Optional {
-					t.Errorf("state mount %s: mode %q optional %v, want copy + optional", m.Host, m.Mode, m.Optional)
-				}
-			}
+	for _, m := range a.Mounts {
+		if m.Host != "" || m.Keyring != "" {
+			t.Fatalf("agy template must mount no host dirs/keyring, got %+v", m)
 		}
-		if !found {
-			t.Errorf("agy preset missing onboarding state mount %s", suffix)
+	}
+	// settings.json is staged inline (telemetry off), not copied from host.
+	found := false
+	for _, m := range a.Mounts {
+		if m.To == "~/.gemini/antigravity-cli/settings.json" && strings.Contains(m.Inline, "enableTelemetry") {
+			found = true
 		}
+	}
+	if !found {
+		t.Fatal("agy preset missing inline telemetry-off settings.json")
+	}
+	if a.Description == "" {
+		t.Fatal("agy template missing description")
 	}
 }

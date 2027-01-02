@@ -1,0 +1,9 @@
+description: "Codex AI coding agent"
+egress: balanced
+mise: [codex]
+command: codex
+mounts:
+  - ~/.codex/config.toml:copy?
+  - ~/.codex/auth.json:seed?
+env:
+  DO_NOT_TRACK: "1"
