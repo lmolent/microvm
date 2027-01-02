@@ -122,15 +122,15 @@ func (f *frameGuestConn) Read(p []byte) (int, error) {
 		if err != nil {
 			continue
 		}
+		f.mu.Lock()
 		f.ack = seg.Ack
 		if len(seg.Data) > 0 {
 			if f.nextSeq != 0 && seg.Seq < f.nextSeq {
+				f.mu.Unlock()
 				continue // retransmit of already-delivered data
 			}
 			f.nextSeq = seg.Seq + uint32(len(seg.Data))
 			f.ack = f.nextSeq
-			// ACK synchronously (buffered pipe: no deadlock).
-			f.mu.Lock()
 			writeFrameRaw(f.c, buildEthernet(brokerMAC, testGuestMAC, etherTypeIPv4,
 				buildIPv4(testGuestIP, f.destIP, protoTCP, 99,
 					buildTCP(testGuestIP, f.destIP, f.guestPort, 443, f.guestSeq, f.ack, tcpFlagACK, 65535, nil))))
@@ -140,8 +140,10 @@ func (f *frameGuestConn) Read(p []byte) (int, error) {
 			return n, nil
 		}
 		if seg.Flags&tcpFlagFIN != 0 {
+			f.mu.Unlock()
 			return 0, io.EOF
 		}
+		f.mu.Unlock()
 	}
 }
 

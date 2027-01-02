@@ -16,6 +16,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -423,6 +424,7 @@ type guestFrameConn struct {
 	in            chan []byte
 	buf           []byte
 	closed        atomic.Bool
+	deadlineMu    sync.Mutex
 	readDeadline  time.Time
 	deadlineTimer *time.Timer
 }
@@ -433,10 +435,13 @@ func (g *guestFrameConn) Read(p []byte) (int, error) {
 		g.buf = g.buf[n:]
 		return n, nil
 	}
-	if !g.readDeadline.IsZero() && time.Now().After(g.readDeadline) {
+	g.deadlineMu.Lock()
+	deadline, timer := g.readDeadline, g.deadlineTimer
+	g.deadlineMu.Unlock()
+	if !deadline.IsZero() && time.Now().After(deadline) {
 		return 0, os.ErrDeadlineExceeded
 	}
-	if g.deadlineTimer == nil {
+	if timer == nil {
 		data, ok := <-g.in
 		if !ok {
 			return 0, io.EOF
@@ -453,7 +458,7 @@ func (g *guestFrameConn) Read(p []byte) (int, error) {
 		n := copy(p, data)
 		g.buf = append(g.buf, data[n:]...)
 		return n, nil
-	case <-g.deadlineTimer.C:
+	case <-timer.C:
 		return 0, os.ErrDeadlineExceeded
 	}
 }
@@ -496,6 +501,8 @@ func (g *guestFrameConn) RemoteAddr() net.Addr {
 }
 func (g *guestFrameConn) SetDeadline(t time.Time) error { return g.SetReadDeadline(t) }
 func (g *guestFrameConn) SetReadDeadline(t time.Time) error {
+	g.deadlineMu.Lock()
+	defer g.deadlineMu.Unlock()
 	if g.deadlineTimer != nil {
 		g.deadlineTimer.Stop()
 		g.deadlineTimer = nil
