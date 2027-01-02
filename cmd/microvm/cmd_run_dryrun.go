@@ -114,7 +114,10 @@ func printDryRunPlan(e *vm.Engine, vmName string, spec config.Spec, merged *conf
 		if src := groupSource(e, flagSet); src != "" {
 			line += " (" + src + ")"
 		}
-		if e.Loaded.Global != nil {
+		// Only claim a profile was applied when Merge actually
+		// applied one: EffectiveGroup mirrors Merge's resolution
+		// and ignores groups set only by template expansion.
+		if e.Loaded.EffectiveGroup(vmName) == merged.Group && e.Loaded.Global != nil {
 			if _, ok := e.Loaded.Global.Groups[merged.Group]; ok {
 				line += "; profile: global groups." + merged.Group
 			}
@@ -122,7 +125,7 @@ func printDryRunPlan(e *vm.Engine, vmName string, spec config.Spec, merged *conf
 		fmt.Println(line)
 	}
 
-	fmt.Println("build: " + dryRunBuildSteps(merged))
+	fmt.Println("build: " + dryRunBuildSteps(merged, e.Loaded.EffectiveGroup(vmName) == merged.Group && merged.Group != ""))
 	if merged.Template != "" {
 		fmt.Println("template: " + merged.Template)
 	}
@@ -211,12 +214,28 @@ func printDryRunPlan(e *vm.Engine, vmName string, spec config.Spec, merged *conf
 	if len(merged.HostServices) > 0 {
 		fmt.Println("  host_services: " + strings.Join(merged.HostServices, ", "))
 	}
-	if merged.Via != "" {
-		label, _ := secretPresence("TS_AUTHKEY", merged)
-		fmt.Printf("  via: %s (authkey: %s)\n", merged.Via, label)
-	}
-
 	var missing []string
+	if merged.Via != "" {
+		label, ok := secretPresence("TS_AUTHKEY", merged)
+		fmt.Printf("  via: %s (authkey: %s)\n", merged.Via, label)
+		if !ok {
+			missing = append(missing, "TS_AUTHKEY (via)")
+		}
+	}
+	needsVia := merged.Via != ""
+	for _, r := range merged.EgressRoutes {
+		fmt.Printf("  route: %s via %s\n", r.Match, r.Via)
+		if strings.HasPrefix(r.Via, "headscale:") {
+			needsVia = true
+		}
+	}
+	if needsVia && merged.Via == "" {
+		// A headscale egress route needs the same auth key even
+		// without a VM-level via: (mirrors needsVia in Start).
+		if _, ok := secretPresence("TS_AUTHKEY", merged); !ok {
+			missing = append(missing, "TS_AUTHKEY (via)")
+		}
+	}
 	secretNames := make([]string, 0, len(merged.EgressSecrets))
 	for name := range merged.EgressSecrets {
 		secretNames = append(secretNames, name)
@@ -282,11 +301,12 @@ func printDryRunPlan(e *vm.Engine, vmName string, spec config.Spec, merged *conf
 
 // dryRunBuildSteps renders merged.BuildSteps in order. Merge only
 // adds a Kind:"group" bucket when the group profile carries build
-// fields; when the VM has a group but no such bucket, a display
-// entry is inserted where Merge applied the profile (after the
-// global bucket, before the project bucket) so the group is never
-// invisible in the plan.
-func dryRunBuildSteps(merged *config.VM) string {
+// fields; when profileApplied and no such bucket exists, a display
+// entry is inserted where Merge applied the profile (before the
+// project bucket) so an applied runtime-only profile is never
+// invisible in the plan. profileApplied must come from
+// EffectiveGroup, never from merged.Group alone.
+func dryRunBuildSteps(merged *config.VM, profileApplied bool) string {
 	steps := make([]config.BuildStep, len(merged.BuildSteps))
 	copy(steps, merged.BuildSteps)
 	hasGroup := false
@@ -295,7 +315,7 @@ func dryRunBuildSteps(merged *config.VM) string {
 			hasGroup = true
 		}
 	}
-	if merged.Group != "" && !hasGroup {
+	if profileApplied && !hasGroup {
 		at := len(steps)
 		for i, s := range steps {
 			if s.Kind == "project" {
