@@ -54,3 +54,21 @@ func TestGlobalDropinTemplate(t *testing.T) {
 		t.Fatal("builtin still missing")
 	}
 }
+
+func TestClaudeTemplateTelemetryEnv(t *testing.T) {
+	c, ok := BuiltinTemplates()["claude"]
+	if !ok {
+		t.Fatal("claude template missing")
+	}
+	for _, k := range []string{"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "DISABLE_TELEMETRY", "DISABLE_ERROR_REPORTING"} {
+		if c.Env[k] != "1" {
+			t.Fatalf("claude env %s = %q, want 1", k, c.Env[k])
+		}
+	}
+	a, _ := BuiltinTemplates()["agy"]
+	for _, m := range a.Mounts {
+		if m.Host != "" || m.Keyring != "" || m.Secret != "" {
+			t.Fatalf("agy template must mount no host dirs/keyring/secrets, got %+v", m)
+		}
+	}
+}
