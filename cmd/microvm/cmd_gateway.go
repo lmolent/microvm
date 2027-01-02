@@ -32,37 +32,64 @@ func newGWCmd() *cobra.Command {
 		Use:   "gw",
 		Short: "Customer gateway microVMs",
 	}
-	cmd.AddCommand(
-		&cobra.Command{
-			Use:   "status [name]",
-			Short: "Show gateway VM status (all, or one by name)",
-			Args:  cobra.MaximumNArgs(1),
-			RunE: func(cmd *cobra.Command, args []string) error {
-				e, err := newEngine()
+	var gwJSON bool
+	var gwOutFmt string
+	gwStatusCmd := &cobra.Command{
+		Use:   "status [name]",
+		Short: "Show gateway VM status (all, or one by name)",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			format, ferr := outputFormat(gwOutFmt, gwJSON)
+			if ferr != nil {
+				return ferr
+			}
+			e, err := newEngine()
+			if err != nil {
+				return err
+			}
+			names := args
+			if len(names) == 0 {
+				names = e.Loaded.VMNames()
+			}
+			type gwRow struct {
+				Name    string `json:"name" yaml:"name"`
+				Proto   string `json:"proto,omitempty" yaml:"proto,omitempty"`
+				Iface   string `json:"iface,omitempty" yaml:"iface,omitempty"`
+				Server  string `json:"server,omitempty" yaml:"server,omitempty"`
+				Running bool   `json:"running" yaml:"running"`
+			}
+			var rows []gwRow
+			for _, n := range names {
+				v, err := e.Loaded.Merge(n)
 				if err != nil {
-					return err
+					fmt.Fprintf(os.Stderr, "  %-16s ERROR: %v\n", n, err)
+					continue
 				}
-				names := args
-				if len(names) == 0 {
-					names = e.Loaded.VMNames()
-				}
-				for _, n := range names {
-					v, err := e.Loaded.Merge(n)
-					if err != nil {
-						fmt.Fprintf(os.Stderr, "  %-16s ERROR: %v\n", n, err)
-						continue
-					}
-					if v.Gateway == nil {
+				st := vm.LoadState(n)
+				if v.Gateway == nil {
+					if format != "text" {
+						rows = append(rows, gwRow{Name: n, Running: st != nil && st.Running()})
+					} else {
 						fmt.Printf("  %-16s (no vpn.openconnect: block)\n", n)
-						continue
 					}
-					st := vm.LoadState(n)
-					fmt.Printf("  %-16s proto=%s iface=%s server=%s running=%v\n",
-						n, v.Gateway.Protocol, v.Gateway.Iface, v.Gateway.Server, st != nil && st.Running())
+					continue
 				}
-				return nil
-			},
+				rows = append(rows, gwRow{Name: n, Proto: v.Gateway.Protocol, Iface: v.Gateway.Iface, Server: v.Gateway.Server, Running: st != nil && st.Running()})
+				if format == "text" {
+					fmt.Printf("  %-16s proto=%s iface=%s server=%s running=%v\n", n, v.Gateway.Protocol, v.Gateway.Iface, v.Gateway.Server, st != nil && st.Running())
+				}
+			}
+			if format != "text" {
+				if rows == nil {
+					rows = []gwRow{}
+				}
+				return printStructured(format, rows)
+			}
+			return nil
 		},
+	}
+	addOutputFlags(gwStatusCmd, &gwJSON, &gwOutFmt)
+	cmd.AddCommand(gwStatusCmd,
 		&cobra.Command{
 			Use:   "login <name>",
 			Short: "Start a gateway VM and attach for interactive VPN login (PIN/OTP/SAML)",

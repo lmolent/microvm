@@ -1695,16 +1695,16 @@ func resolveViaControlURL(vm *config.VM) string {
 }
 
 // resolveTsAuthkey resolves the guest-login Tailscale auth key for
-// w in scope order: group, VM, global (secret store), then host
+// w in scope order: VM, group, global (secret store), then host
 // env, then the deprecated config ts_authkey field. Empty when no
 // source has one (the guest then logs in interactively).
 func resolveTsAuthkey(w *startWork) string {
 	var scopes []secrets.Scope
-	if w.vm != nil && w.vm.Group != "" {
-		scopes = append(scopes, secrets.Scope{Kind: "group", Name: w.vm.Group})
-	}
 	if w.name != "" {
 		scopes = append(scopes, secrets.Scope{Kind: "vm", Name: w.name})
+	}
+	if w.vm != nil && w.vm.Group != "" {
+		scopes = append(scopes, secrets.Scope{Kind: "group", Name: w.vm.Group})
 	}
 	scopes = append(scopes, secrets.Scope{})
 	if v, _, ok := secrets.Lookup("TS_AUTHKEY", scopes); ok && v != "" {

@@ -14,14 +14,24 @@ import (
 )
 
 func newDoctorCmd() *cobra.Command {
-	return &cobra.Command{
+	var jsonFlag bool
+	var outFmt string
+	cmd := &cobra.Command{
 		Use:     "doctor",
 		Short:   "Check host prerequisites (KVM, qemu, ssh, cache)",
 		Long:    "Check host prerequisites (KVM, qemu, ssh, cache) and print install hints for what is missing.",
 		Example: `  microvm doctor`,
 		Args:    cobra.NoArgs,
-		RunE:    func(cmd *cobra.Command, args []string) error { return runDoctor() },
+		RunE: func(cmd *cobra.Command, args []string) error {
+			format, ferr := outputFormat(outFmt, jsonFlag)
+			if ferr != nil {
+				return ferr
+			}
+			return runDoctor(format)
+		},
 	}
+	addOutputFlags(cmd, &jsonFlag, &outFmt)
+	return cmd
 }
 
 // parseQEMUVersion extracts "X.Y" from `qemu-system-x86_64 --version`.
@@ -35,65 +45,91 @@ func parseQEMUVersion(out string) (major, minor int, ok bool) {
 	return 0, 0, false
 }
 
-func runDoctor() error {
-	okAll := true
-	check := func(name, hint string, ok bool) {
-		if !ok {
-			fmt.Printf("  %-16s MISSING %s\n", name, hint)
-			okAll = false
-			return
-		}
-		fmt.Printf("  %-16s ok\n", name)
+type doctorCheck struct {
+	Name   string `json:"name" yaml:"name"`
+	Status string `json:"status" yaml:"status"` // ok | missing | optional
+	Detail string `json:"detail,omitempty" yaml:"detail,omitempty"`
+}
+
+func runDoctor(format string) error {
+	var checks []doctorCheck
+	add := func(name, status, detail string) {
+		checks = append(checks, doctorCheck{Name: name, Status: status, Detail: detail})
 	}
+	okAll := true
 	if f, err := os.OpenFile("/dev/kvm", os.O_RDWR, 0); err == nil {
 		_ = f.Close()
-		check("KVM (/dev/kvm)", "", true)
+		add("KVM (/dev/kvm)", "ok", "")
 	} else if os.IsNotExist(err) {
-		check("KVM (/dev/kvm)", "enable KVM in BIOS / load kvm module", false)
+		add("KVM (/dev/kvm)", "missing", "enable KVM in BIOS / load kvm module")
+		okAll = false
 	} else {
-		fmt.Printf("  %-16s MISSING %s (permission denied: sudo usermod -aG kvm $USER)\n", "KVM (/dev/kvm)", err)
+		add("KVM (/dev/kvm)", "missing", "permission denied: sudo usermod -aG kvm $USER")
 		okAll = false
 	}
 	for _, b := range []string{"qemu-system-x86_64", "qemu-img", "ssh", "scp"} {
-		_, err := exec.LookPath(b)
-		check(b, "install QEMU/OpenSSH", err == nil)
+		if _, err := exec.LookPath(b); err == nil {
+			add(b, "ok", "")
+		} else {
+			add(b, "missing", "install QEMU/OpenSSH")
+			okAll = false
+		}
 	}
 	if out, err := exec.Command("qemu-system-x86_64", "--version").Output(); err == nil {
-		// -netdev stream (egress broker) requires QEMU >= 7.2.
 		if major, minor, ok := parseQEMUVersion(string(out)); ok && (major > 7 || major == 7 && minor >= 2) {
-			fmt.Printf("  %-16s ok %s\n", "qemu version", fmt.Sprintf("%d.%d", major, minor))
+			add("qemu version", "ok", fmt.Sprintf("%d.%d", major, minor))
 		} else {
 			got := "unknown"
 			if fields := strings.Fields(string(out)); len(fields) >= 3 {
 				got = fields[2]
 			}
-			fmt.Printf("  %-16s needs >= 7.2 for egress broker (got %s)\n", "qemu version", got)
+			add("qemu version", "missing", "needs >= 7.2 for egress broker (got "+got+")")
 			okAll = false
 		}
 	}
 	if p := virtiofs.Find(); p != "" {
-		fmt.Printf("  %-16s ok %s\n", "virtiofsd", p)
+		add("virtiofsd", "ok", p)
 	} else {
-		fmt.Printf("  %-16s optional (9p fallback) %s\n", "virtiofsd", "install virtiofsd")
+		add("virtiofsd", "optional", "install virtiofsd (9p fallback)")
 	}
 	if _, err := exec.LookPath("waypipe"); err == nil {
-		fmt.Println("  waypipe          ok")
+		add("waypipe", "ok", "")
 	} else {
-		fmt.Println("  waypipe          optional (GUI only) install waypipe")
+		add("waypipe", "optional", "install waypipe (GUI only)")
 	}
 	key := paths.MicrovmKeyPath()
 	if _, err := os.Stat(key + ".pub"); err == nil {
-		fmt.Printf("  %-16s ok %s\n", "ssh key", key)
+		add("ssh key", "ok", key)
 	} else {
-		fmt.Printf("  %-16s %s (generated on first start)\n", "ssh key", key)
+		add("ssh key", "optional", key+" (generated on first start)")
 	}
 	home, _ := os.UserHomeDir()
 	pub, _ := filepath.Glob(filepath.Join(home, ".ssh", "*.pub"))
-	fmt.Printf("  %-16s %d user key(s) in ~/.ssh/*.pub (injected alongside the microvm key)\n", "ssh pubkeys", len(pub))
+	add("ssh pubkeys", "ok", fmt.Sprintf("%d user key(s) in ~/.ssh/*.pub", len(pub)))
 	if _, err := os.Stat(paths.CacheDir()); err != nil {
-		fmt.Printf("  %-16s %s (will be created)\n", "cache", paths.CacheDir())
+		add("cache", "optional", paths.CacheDir()+" (will be created)")
 	} else {
-		fmt.Printf("  %-16s %s\n", "cache", paths.CacheDir())
+		add("cache", "ok", paths.CacheDir())
+	}
+	if format != "text" {
+		if err := printStructured(format, checks); err != nil {
+			return err
+		}
+	} else {
+		for _, c := range checks {
+			switch c.Status {
+			case "ok":
+				if c.Detail != "" {
+					fmt.Printf("  %-16s ok %s\n", c.Name, c.Detail)
+				} else {
+					fmt.Printf("  %-16s ok\n", c.Name)
+				}
+			case "missing":
+				fmt.Printf("  %-16s MISSING %s\n", c.Name, c.Detail)
+			default:
+				fmt.Printf("  %-16s %s %s\n", c.Name, "optional", c.Detail)
+			}
+		}
 	}
 	if !okAll {
 		return fmt.Errorf("doctor: some prerequisites are missing")

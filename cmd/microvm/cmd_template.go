@@ -685,7 +685,9 @@ func newEgressCmd() *cobra.Command {
 }
 
 func newEgressCheckCmd() *cobra.Command {
-	return &cobra.Command{
+	var jsonFlag bool
+	var outFmt string
+	cmd := &cobra.Command{
 		Use:   "check <vm>",
 		Short: "Statically validate a VM's egress policy, VPN conflict and secret bindings",
 		Long: "Merge the VM and validate its egress configuration (mode, rules,\n" +
@@ -696,6 +698,10 @@ func newEgressCheckCmd() *cobra.Command {
 		Example: `  microvm egress check devbox`,
 		Args:    cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			format, ferr := outputFormat(outFmt, jsonFlag)
+			if ferr != nil {
+				return ferr
+			}
 			e, err := newEngine()
 			if err != nil {
 				return err
@@ -703,6 +709,17 @@ func newEgressCheckCmd() *cobra.Command {
 			v, err := e.Loaded.Merge(args[0])
 			if err != nil {
 				return err
+			}
+			if format != "text" {
+				secretNames := make([]string, 0, len(v.EgressSecrets))
+				for name := range v.EgressSecrets {
+					secretNames = append(secretNames, name)
+				}
+				sort.Strings(secretNames)
+				return printStructured(format, map[string]any{
+					"vm": v.Name, "egress": v.Egress, "guest_sudo": v.GuestSudo, "egress_udp": v.EgressUDP,
+					"allow": v.EgressEffectiveAllow(), "deny": v.EgressEffectiveDeny(), "udp_allow": v.EgressUDPAllow, "secrets": secretNames,
+				})
 			}
 			fmt.Printf("VM %s: egress=%s guest_sudo=%v egress_udp=%v\n", v.Name, v.Egress, v.GuestSudo, v.EgressUDP)
 			fmt.Println("  effective allow (preset + egress_allow):")
@@ -726,6 +743,8 @@ func newEgressCheckCmd() *cobra.Command {
 			return nil
 		},
 	}
+	addOutputFlags(cmd, &jsonFlag, &outFmt)
+	return cmd
 }
 
 // printCheckDiff reports drift between config-defined VMs and the

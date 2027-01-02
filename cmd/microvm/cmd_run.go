@@ -140,9 +140,10 @@ config-defined VM to persist.`,
 	// every flag has a long and a short form; both write the same variable.
 	cmd.Flags().StringVarP(&rf.name, "name", "n", "", "sandbox name (default: workspace dir basename)")
 	cmd.Flags().StringVar(&rf.group, "group", "", "VM group (group-scoped secrets apply to all VMs in the group)")
-	cmd.Flags().StringVarP(&rf.tmpl, "template", "t", "", "config template preset (templates: in microvm.yaml), comma-separated list allowed")
-	cmd.Flags().StringVar(&rf.tmpl, "use", "", "alias for --template (compose presets via use:)")
-	cmd.Flags().StringVar(&rf.base, "base", config.DefaultBase, "rootfs template (debian|ubuntu|alpine)")
+	cmd.Flags().StringVarP(&rf.tmpl, "template", "t", "", "declarative YAML template (templates: in config), comma-separated list allowed")
+	cmd.Flags().StringVar(&rf.tmpl, "use", "", "alias for --template (deprecated, hidden)")
+	_ = cmd.Flags().MarkHidden("use")
+	cmd.Flags().StringVar(&rf.base, "base", config.DefaultBase, "OS base image (debian|ubuntu|alpine), not a template")
 	cmd.Flags().StringVarP(&rf.from, "from", "f", "", "template to build on")
 	cmd.Flags().StringVarP(&rf.vpn, "vpn", "v", "none", "none|wg|tailscale|openconnect|ocserv (built-in VPN recipe)")
 	cmd.Flags().StringVar(&rf.wgConf, "wg-conf", "", "wg: host path to a WireGuard .conf delivered read-only into the guest")
@@ -173,7 +174,7 @@ config-defined VM to persist.`,
 	cmd.Flags().StringVar(&rf.egress, "egress", "", "host egress policy: open|balanced|deny|learn (default open)")
 	cmd.Flags().StringArrayVar(&rf.allowFlags, "allow", nil, "egress allow rule host[:port] or CIDR[:port] (repeatable)")
 	cmd.Flags().StringArrayVar(&rf.denyFlags, "deny", nil, "egress deny rule host[:port] or CIDR[:port] (repeatable, wins over --allow)")
-	cmd.Flags().BoolVar(&rf.dryRun, "dry-run", false, "show how a new VM would be assembled (groups, templates, VPN, egress) without starting or writing anything")
+	cmd.Flags().BoolVar(&rf.dryRun, "dry-run", false, "show how a VM would be assembled (groups, templates, VPN, egress) without starting or writing anything")
 	return cmd
 }
 
@@ -385,6 +386,7 @@ func runRun(posArgs, cmdArgs []string, rf *runFlags, flagSet map[string]bool) er
 	if len(cmdArgs) > 0 {
 		command = quoteArgs(cmdArgs)
 	} else if len(cmdTokens) > 0 {
+		fmt.Fprintf(os.Stderr, "note: positional guest command %q (use `run ... -- %s` to be explicit)\n", strings.Join(cmdTokens, " "), strings.Join(cmdTokens, " "))
 		command = quoteArgs(cmdTokens)
 	}
 
@@ -699,6 +701,9 @@ func runRun(posArgs, cmdArgs []string, rf *runFlags, flagSet map[string]bool) er
 	}
 	// env_file: from config (defaults + VM) first; CLI
 	// --env-file then -e override it. Template env entries sit below both.
+	if notice := injectedSecretNotice(v, rf.envFlags); notice != "" {
+		statusf("%s", notice)
+	}
 	sessionEnv, envErr := mergeSessionEnv(v.EnvFiles, rf.envFiles, resolveSessionSecrets(v, rf.envFlags))
 	sessionEnv = withTemplateEnv(v, sessionEnv)
 	if envErr != nil {

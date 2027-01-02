@@ -89,6 +89,7 @@ type Spec struct {
 	EnvFiles       []string                `yaml:"env_file"`         // env files for sessions (defaults + VM; CLI --env-file/-e override)
 	Group          *string                 `yaml:"group"`            // VM group: group-scoped secrets apply to all VMs in it (defaults + VM)
 	AllowSensitive *bool                   `yaml:"allow_sensitive"`  // permit a workspace overlapping host state/config/credential dirs
+	InheritGlobalSecrets *bool             `yaml:"inherit_global_secrets"` // auto-inject global-scope secrets into sessions (default true)
 	Egress         *string                 `yaml:"egress"`           // open | balanced | deny (default open)
 	EgressAllow    []string                `yaml:"egress_allow"`     // append-merge; bare host = port 443 only
 	EgressDeny     []string                `yaml:"egress_deny"`      // append-merge; always wins over allow
@@ -721,6 +722,7 @@ type VM struct {
 	AudioCapture   bool      // gui: microphone capture enabled (hda-duplex); false = playback only (hda-output)
 	EnvFiles       []string  // env files for sessions (defaults + VM)
 	Group          string    // VM group name ("" = none); group-scoped secrets apply
+	InheritGlobalSecrets *bool // auto-inject global secrets (nil = true)
 	AllowSensitive bool      // workspace may overlap host state/config/credential dirs
 	Egress         string    // open | balanced | deny (default open)
 	EgressAllow    []string  // VM's own allow rules (preset folded in by EgressEffectiveAllow)

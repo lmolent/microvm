@@ -188,7 +188,7 @@ func TestRunStatusRunningGatingAndBaseline(t *testing.T) {
 	started := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
 	st := &vm.State{Name: "runvm", QGAPath: "/ignored/qga.sock", StartedAt: started, VPN: []string{"tailscale"}}
 	out, err := captureStdout(t, func() error {
-		return runStatusRunning("runvm", st, "json")
+		return runStatusRunning("runvm", &vm.Engine{}, st, "json")
 	})
 	if err != nil {
 		t.Fatalf("runStatusRunning: %v", err)
@@ -235,7 +235,7 @@ func TestRunStatusRunningOptionalFailuresBestEffort(t *testing.T) {
 	started := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
 	st := &vm.State{Name: "runvm", QGAPath: "/ignored/qga.sock", StartedAt: started, VPN: []string{"tailscale"}}
 	out, err := captureStdout(t, func() error {
-		return runStatusRunning("runvm", st, "json")
+		return runStatusRunning("runvm", &vm.Engine{}, st, "json")
 	})
 	if err != nil {
 		t.Fatalf("runStatusRunning with failing optional commands: %v", err)

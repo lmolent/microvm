@@ -15,7 +15,7 @@ import (
 
 // tsAuthkeySource reports where a real start would resolve the
 // guest-login Tailscale auth key, mirroring resolveTsAuthkey
-// (secret store group → VM → global, then host env, then the
+// (secret store VM → group → global, then host env, then the
 // deprecated config field) plus the guest-side workspace-file
 // fallback. It returns a label only — never the value.
 func tsAuthkeySource(v *config.VM) string {
@@ -23,11 +23,11 @@ func tsAuthkeySource(v *config.VM) string {
 		return "not found — interactive login"
 	}
 	var scopes []secrets.Scope
-	if v.Group != "" {
-		scopes = append(scopes, secrets.Scope{Kind: "group", Name: v.Group})
-	}
 	if v.Name != "" {
 		scopes = append(scopes, secrets.Scope{Kind: "vm", Name: v.Name})
+	}
+	if v.Group != "" {
+		scopes = append(scopes, secrets.Scope{Kind: "group", Name: v.Group})
 	}
 	scopes = append(scopes, secrets.Scope{})
 	if val, sc, ok := secrets.Lookup("TS_AUTHKEY", scopes); ok && val != "" {
@@ -271,6 +271,9 @@ func printDryRunPlanLabel(e *vm.Engine, vmName string, spec config.Spec, merged 
 	}
 
 	fmt.Printf("session: command=%s mode=%s detach=%v\n", dryRunCommand(e, posTemplate, command, merged), mode, rf.detach)
+	if notice := injectedSecretNotice(merged, rf.envFlags); notice != "" {
+		fmt.Println("  " + notice)
+	}
 	if rf.keep {
 		fmt.Println("  --keep: leave running after the session")
 	}

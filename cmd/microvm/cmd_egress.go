@@ -32,22 +32,26 @@ type egressLogEntry struct {
 
 func newEgressLogCmd() *cobra.Command {
 	var n int
-	var deniedOnly, follow bool
+	var deniedOnly, follow, jsonFlag bool
 	var outFmt string
 	cmd := &cobra.Command{
-		Use:   "log <vm> [-f] [-n N] [--denied-only] [-o json]",
+		Use:   "log <vm> [-f] [-n N] [--denied-only] [-o text|json|yaml]",
 		Short: "Show the broker audit log (stateDir/egress/log.jsonl)",
 		Example: `  microvm egress log devbox
   microvm egress log devbox -n 5 --denied-only -f`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runEgressLog(args[0], n, deniedOnly, outFmt, follow)
+			format, ferr := outputFormat(outFmt, jsonFlag)
+			if ferr != nil {
+				return ferr
+			}
+			return runEgressLog(args[0], n, deniedOnly, format, follow)
 		},
 	}
 	cmd.Flags().IntVarP(&n, "n", "n", 20, "number of most recent entries to show")
 	cmd.Flags().BoolVar(&deniedOnly, "denied-only", false, "show only deny / secret_leak_blocked entries")
 	cmd.Flags().BoolVarP(&follow, "follow", "f", false, "keep following new entries")
-	cmd.Flags().StringVarP(&outFmt, "output", "o", "text", "output format: text|json")
+	addOutputFlags(cmd, &jsonFlag, &outFmt)
 	return cmd
 }
 
@@ -101,14 +105,22 @@ func suggestAllow(entries []egressLogEntry) []string {
 }
 
 func newEgressStatusCmd() *cobra.Command {
-	return &cobra.Command{
+	var jsonFlag bool
+	var outFmt string
+	cmd := &cobra.Command{
 		Use:   "status <vm>",
 		Short: "Show egress broker status for a VM (pid, policy, audit counts)",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runEgressStatus(args[0])
+			format, ferr := outputFormat(outFmt, jsonFlag)
+			if ferr != nil {
+				return ferr
+			}
+			return runEgressStatus(args[0], format)
 		},
 	}
+	addOutputFlags(cmd, &jsonFlag, &outFmt)
+	return cmd
 }
 
 func egressLogPath(name string) string {
@@ -165,7 +177,7 @@ func printEgressLogEntry(e egressLogEntry, jsonFmt bool) {
 		e.TS.Format("15:04:05"), e.Action, e.Proto, e.Host, e.Port, e.IP, e.Reason)
 }
 
-func runEgressLog(name string, n int, deniedOnly bool, outFmt string, follow bool) error {
+func runEgressLog(name string, n int, deniedOnly bool, format string, follow bool) error {
 	path := egressLogPath(name)
 	seen := 0
 	for {
@@ -174,8 +186,15 @@ func runEgressLog(name string, n int, deniedOnly bool, outFmt string, follow boo
 			return err
 		}
 		if !follow {
-			for _, e := range filterEgressLog(entries, deniedOnly, n) {
-				printEgressLogEntry(e, outFmt == "json")
+			filtered := filterEgressLog(entries, deniedOnly, n)
+			if format != "text" {
+				if filtered == nil {
+					filtered = []egressLogEntry{}
+				}
+				return printStructured(format, filtered)
+			}
+			for _, e := range filtered {
+				printEgressLogEntry(e, false)
 			}
 			return nil
 		}
@@ -185,13 +204,13 @@ func runEgressLog(name string, n int, deniedOnly bool, outFmt string, follow boo
 			if deniedOnly && e.Action != "deny" && e.Action != "secret_leak_blocked" {
 				continue
 			}
-			printEgressLogEntry(e, outFmt == "json")
+			printEgressLogEntry(e, format == "json")
 		}
 		time.Sleep(500 * time.Millisecond)
 	}
 }
 
-func runEgressStatus(name string) error {
+func runEgressStatus(name string, format string) error {
 	st := vm.LoadState(name)
 	dir := filepath.Join(paths.VMStateDir(name), "egress")
 	policy, perr := egress.LoadPolicyFile(dir)
@@ -201,19 +220,43 @@ func runEgressStatus(name string) error {
 			brokerAlive = p.Signal(syscall.Signal(0)) == nil
 		}
 	}
-	fmt.Printf("VM %s: egress=%s running=%v broker=%v\n", name, policy.Mode, st != nil && st.Running(), brokerAlive)
-	if perr != nil {
-		fmt.Printf("  policy: (none: %v)\n", perr)
-	} else {
-		fmt.Printf("  allow=%d deny=%d udp=%v forwards=%d\n", len(policy.Allow), len(policy.Deny), policy.UDP, len(policy.Forwards))
-	}
 	entries, _ := readEgressLog(egressLogPath(name))
 	counts := map[string]int{}
 	for _, e := range entries {
 		counts[e.Action]++
 	}
+	type egressStatus struct {
+		VM               string `json:"vm" yaml:"vm"`
+		Egress           string `json:"egress" yaml:"egress"`
+		Running          bool   `json:"running" yaml:"running"`
+		BrokerAlive      bool   `json:"broker_alive" yaml:"broker_alive"`
+		AllowCount       int    `json:"allow_count" yaml:"allow_count"`
+		DenyCount        int    `json:"deny_count" yaml:"deny_count"`
+		UDP              bool   `json:"udp" yaml:"udp"`
+		Forwards         int    `json:"forwards" yaml:"forwards"`
+		AuditEntries     int    `json:"audit_entries" yaml:"audit_entries"`
+		AuditAllow       int    `json:"audit_allow" yaml:"audit_allow"`
+		AuditDeny        int    `json:"audit_deny" yaml:"audit_deny"`
+		SecretInjected   int    `json:"secret_injected" yaml:"secret_injected"`
+		SecretLeakBlocked int   `json:"secret_leak_blocked" yaml:"secret_leak_blocked"`
+	}
+	rep := egressStatus{VM: name, Running: st != nil && st.Running(), BrokerAlive: brokerAlive}
+	if perr == nil {
+		rep.Egress, rep.AllowCount, rep.DenyCount, rep.UDP, rep.Forwards = policy.Mode, len(policy.Allow), len(policy.Deny), policy.UDP, len(policy.Forwards)
+	}
+	rep.AuditEntries, rep.AuditAllow, rep.AuditDeny = len(entries), counts["allow"], counts["deny"]
+	rep.SecretInjected, rep.SecretLeakBlocked = counts["secret_injected"], counts["secret_leak_blocked"]
+	if format != "text" {
+		return printStructured(format, rep)
+	}
+	fmt.Printf("VM %s: egress=%s running=%v broker=%v\n", name, rep.Egress, rep.Running, rep.BrokerAlive)
+	if perr != nil {
+		fmt.Printf("  policy: (none: %v)\n", perr)
+	} else {
+		fmt.Printf("  allow=%d deny=%d udp=%v forwards=%d\n", rep.AllowCount, rep.DenyCount, rep.UDP, rep.Forwards)
+	}
 	fmt.Printf("  audit entries=%d allow=%d deny=%d secret_injected=%d secret_leak_blocked=%d\n",
-		len(entries), counts["allow"], counts["deny"], counts["secret_injected"], counts["secret_leak_blocked"])
+		rep.AuditEntries, rep.AuditAllow, rep.AuditDeny, rep.SecretInjected, rep.SecretLeakBlocked)
 	return nil
 }
 

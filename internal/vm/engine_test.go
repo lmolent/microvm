@@ -72,10 +72,10 @@ func TestResolveTsAuthkeyScopeOrder(t *testing.T) {
 	if err := secrets.Set(secrets.Scope{}, "TS_AUTHKEY", "global-key"); err != nil {
 		t.Fatal(err)
 	}
-	// Group scope wins over VM and global.
+	// VM scope wins over group and global (consistent vm > group > global).
 	w := &startWork{name: "work", vm: &config.VM{Group: "zakaznik1"}}
-	if got := resolveTsAuthkey(w); got != "group-key" {
-		t.Fatalf("group+vm+global: resolveTsAuthkey = %q, want group-key", got)
+	if got := resolveTsAuthkey(w); got != "vm-key" {
+		t.Fatalf("group+vm+global: resolveTsAuthkey = %q, want vm-key", got)
 	}
 	// Without a group, VM scope wins over global.
 	w = &startWork{name: "work", vm: &config.VM{}}

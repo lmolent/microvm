@@ -550,6 +550,7 @@ func (l *Loaded) Merge(name string) (*VM, error) {
 	if spec.AllowSensitive != nil {
 		vm.AllowSensitive = *spec.AllowSensitive
 	}
+	vm.InheritGlobalSecrets = spec.InheritGlobalSecrets
 	if spec.GUI != nil {
 		vm.GUI = *spec.GUI
 	}
@@ -917,6 +918,9 @@ func mergeSpec(dst *Spec, src Spec) {
 	}
 	if src.AllowSensitive != nil {
 		dst.AllowSensitive = src.AllowSensitive
+	}
+	if src.InheritGlobalSecrets != nil {
+		dst.InheritGlobalSecrets = src.InheritGlobalSecrets
 	}
 	if src.Ephemeral != nil {
 		dst.Ephemeral = src.Ephemeral
