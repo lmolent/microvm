@@ -226,19 +226,19 @@ func runEgressStatus(name string, format string) error {
 		counts[e.Action]++
 	}
 	type egressStatus struct {
-		VM               string `json:"vm" yaml:"vm"`
-		Egress           string `json:"egress" yaml:"egress"`
-		Running          bool   `json:"running" yaml:"running"`
-		BrokerAlive      bool   `json:"broker_alive" yaml:"broker_alive"`
-		AllowCount       int    `json:"allow_count" yaml:"allow_count"`
-		DenyCount        int    `json:"deny_count" yaml:"deny_count"`
-		UDP              bool   `json:"udp" yaml:"udp"`
-		Forwards         int    `json:"forwards" yaml:"forwards"`
-		AuditEntries     int    `json:"audit_entries" yaml:"audit_entries"`
-		AuditAllow       int    `json:"audit_allow" yaml:"audit_allow"`
-		AuditDeny        int    `json:"audit_deny" yaml:"audit_deny"`
-		SecretInjected   int    `json:"secret_injected" yaml:"secret_injected"`
-		SecretLeakBlocked int   `json:"secret_leak_blocked" yaml:"secret_leak_blocked"`
+		VM                string `json:"vm" yaml:"vm"`
+		Egress            string `json:"egress" yaml:"egress"`
+		Running           bool   `json:"running" yaml:"running"`
+		BrokerAlive       bool   `json:"broker_alive" yaml:"broker_alive"`
+		AllowCount        int    `json:"allow_count" yaml:"allow_count"`
+		DenyCount         int    `json:"deny_count" yaml:"deny_count"`
+		UDP               bool   `json:"udp" yaml:"udp"`
+		Forwards          int    `json:"forwards" yaml:"forwards"`
+		AuditEntries      int    `json:"audit_entries" yaml:"audit_entries"`
+		AuditAllow        int    `json:"audit_allow" yaml:"audit_allow"`
+		AuditDeny         int    `json:"audit_deny" yaml:"audit_deny"`
+		SecretInjected    int    `json:"secret_injected" yaml:"secret_injected"`
+		SecretLeakBlocked int    `json:"secret_leak_blocked" yaml:"secret_leak_blocked"`
 	}
 	rep := egressStatus{VM: name, Running: st != nil && st.Running(), BrokerAlive: brokerAlive}
 	if perr == nil {

@@ -368,7 +368,11 @@ func (b *Broker) handleUDPEgress(p ipv4Packet, u udpPacket) {
 }
 
 func (b *Broker) handleUDPEgressWork(p ipv4Packet, u udpPacket) {
-	release := func() { if b.udpSem != nil { <-b.udpSem } }
+	release := func() {
+		if b.udpSem != nil {
+			<-b.udpSem
+		}
+	}
 	host, isFake := b.fakeIP.Lookup(p.Dst)
 	if !isFake {
 		host = p.Dst.String()
@@ -537,7 +541,11 @@ func (b *Broker) onSYN(key connKey, p ipv4Packet, seg tcpSegment) {
 		b.audit.Log("deny", "tcp", p.Dst.String(), int(seg.DstPort), "", "connection limit reached")
 		return
 	}
-	releaseSem := func() { if b.tcpSem != nil { <-b.tcpSem } }
+	releaseSem := func() {
+		if b.tcpSem != nil {
+			<-b.tcpSem
+		}
+	}
 	host, isFake := b.fakeIP.Lookup(p.Dst)
 	if !isFake {
 		host = p.Dst.String()
@@ -558,7 +566,7 @@ func (b *Broker) onSYN(key connKey, p ipv4Packet, seg tcpSegment) {
 	}
 	c := &guestConn{
 		key: key, host: host, destIP: p.Dst, hostService: isHostService,
-		isn: uint32(time.Now().UnixNano()&0xffffffff) | 1,
+		isn:   uint32(time.Now().UnixNano()&0xffffffff) | 1,
 		estCh: make(chan struct{}), closedCh: make(chan struct{}),
 	}
 	c.semHeld.Store(true)

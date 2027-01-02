@@ -127,4 +127,3 @@ func (s *OAuthStore) BindingsForHost(host string, port int) []OAuthBinding {
 	}
 	return out
 }
-

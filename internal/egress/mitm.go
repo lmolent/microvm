@@ -83,8 +83,8 @@ func (b *Broker) handleMITM(guest net.Conn, host string, port int, hostService b
 }
 
 type singleConnListener struct {
-	conn  net.Conn
-	once  sync.Once
+	conn   net.Conn
+	once   sync.Once
 	closed atomic.Bool
 }
 

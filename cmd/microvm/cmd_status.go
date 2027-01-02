@@ -58,11 +58,11 @@ func newStatusCmd() *cobra.Command {
 // statusReport is the structured `status` output. Interfaces and VPN are
 // always emitted (possibly empty) so the shape is stable for stopped VMs.
 type statusEgress struct {
-	Mode             string `json:"mode,omitempty" yaml:"mode,omitempty"`
-	BrokerAlive      bool   `json:"broker_alive" yaml:"broker_alive"`
-	AllowCount       int    `json:"allow_count" yaml:"allow_count"`
-	DenyCount        int    `json:"deny_count" yaml:"deny_count"`
-	SecretLeakBlocked int   `json:"secret_leak_blocked" yaml:"secret_leak_blocked"`
+	Mode              string `json:"mode,omitempty" yaml:"mode,omitempty"`
+	BrokerAlive       bool   `json:"broker_alive" yaml:"broker_alive"`
+	AllowCount        int    `json:"allow_count" yaml:"allow_count"`
+	DenyCount         int    `json:"deny_count" yaml:"deny_count"`
+	SecretLeakBlocked int    `json:"secret_leak_blocked" yaml:"secret_leak_blocked"`
 }
 
 type statusGateway struct {

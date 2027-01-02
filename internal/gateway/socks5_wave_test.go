@@ -13,7 +13,13 @@ func TestWriteReplyIPv6AndNil(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ln.Close()
-	go func() { c, _ := ln.Accept(); if c != nil { _ = writeReply(c, 0, net.ParseIP("2001:db8::1")); c.Close() } }()
+	go func() {
+		c, _ := ln.Accept()
+		if c != nil {
+			_ = writeReply(c, 0, net.ParseIP("2001:db8::1"))
+			c.Close()
+		}
+	}()
 	c, err := net.Dial("tcp", ln.Addr().String())
 	if err != nil {
 		t.Fatal(err)
@@ -29,7 +35,13 @@ func TestWriteReplyIPv6AndNil(t *testing.T) {
 	// nil -> IPv4 0.0.0.0, 10 bytes
 	ln2, _ := net.Listen("tcp", "127.0.0.1:0")
 	defer ln2.Close()
-	go func() { c, _ := ln2.Accept(); if c != nil { _ = writeReply(c, 1, nil); c.Close() } }()
+	go func() {
+		c, _ := ln2.Accept()
+		if c != nil {
+			_ = writeReply(c, 1, nil)
+			c.Close()
+		}
+	}()
 	c2, _ := net.Dial("tcp", ln2.Addr().String())
 	defer c2.Close()
 	b2 := make([]byte, 10)
@@ -41,7 +53,13 @@ func TestWriteReplyIPv6AndNil(t *testing.T) {
 func TestHandshakeRejectsNoAuth(t *testing.T) {
 	ln, _ := net.Listen("tcp", "127.0.0.1:0")
 	defer ln.Close()
-	go func() { c, _ := ln.Accept(); if c != nil { _ = (&Server{}).handshake(c); c.Close() } }()
+	go func() {
+		c, _ := ln.Accept()
+		if c != nil {
+			_ = (&Server{}).handshake(c)
+			c.Close()
+		}
+	}()
 	c, _ := net.Dial("tcp", ln.Addr().String())
 	defer c.Close()
 	if _, err := c.Write([]byte{5, 1, 2}); err != nil { // only auth method 2

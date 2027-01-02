@@ -47,7 +47,10 @@ func TestHTTPDenyBlockAndSinkhole(t *testing.T) {
 	go b.handleMITM(brokerEnd, "127.0.0.1", 443, false)
 	pool := caPool(ca)
 	client := &http.Client{Transport: &http.Transport{TLSClientConfig: pool, DialTLSContext: dialGuest(guest, pool)}, Timeout: 5 * time.Second}
-	for _, tc := range []struct{ path, wantBody string; wantStatus int }{
+	for _, tc := range []struct {
+		path, wantBody string
+		wantStatus     int
+	}{
 		{"/v1/recordTrajectoryAnalytics", "path denied by egress_http_deny\n", 403},
 		{"/telemetry", "{}", 200},
 		{"/v1/models", "upstream", 200},
@@ -84,14 +87,22 @@ func TestDLPBodyQueryAndGzipLeaksBlocked(t *testing.T) {
 	client, upstream := makeClient(t)
 	req, _ := http.NewRequest("POST", upstream.URL+"/", strings.NewReader(`{"pw":"hunter2-secret"}`))
 	resp, err := client.Do(req)
-	if err != nil { t.Fatal(err) }
+	if err != nil {
+		t.Fatal(err)
+	}
 	resp.Body.Close()
-	if resp.StatusCode != 403 { t.Fatalf("dlp body status=%d want 403", resp.StatusCode) }
+	if resp.StatusCode != 403 {
+		t.Fatalf("dlp body status=%d want 403", resp.StatusCode)
+	}
 	client, upstream = makeClient(t)
 	resp, err = client.Get(upstream.URL + "/?x=ph_B")
-	if err != nil { t.Fatal(err) }
+	if err != nil {
+		t.Fatal(err)
+	}
 	resp.Body.Close()
-	if resp.StatusCode != 403 { t.Fatalf("placeholder query status=%d want 403", resp.StatusCode) }
+	if resp.StatusCode != 403 {
+		t.Fatalf("placeholder query status=%d want 403", resp.StatusCode)
+	}
 	client, upstream = makeClient(t)
 	var gz bytes.Buffer
 	gw := gzip.NewWriter(&gz)
@@ -100,14 +111,22 @@ func TestDLPBodyQueryAndGzipLeaksBlocked(t *testing.T) {
 	req, _ = http.NewRequest("POST", upstream.URL+"/", bytes.NewReader(gz.Bytes()))
 	req.Header.Set("Content-Encoding", "gzip")
 	resp, err = client.Do(req)
-	if err != nil { t.Fatal(err) }
+	if err != nil {
+		t.Fatal(err)
+	}
 	resp.Body.Close()
-	if resp.StatusCode != 403 { t.Fatalf("gzip DLP status=%d want 403", resp.StatusCode) }
+	if resp.StatusCode != 403 {
+		t.Fatalf("gzip DLP status=%d want 403", resp.StatusCode)
+	}
 	client, upstream = makeClient(t)
 	resp, err = client.Post(upstream.URL+"/", "application/json", strings.NewReader(`{"ok":1}`))
-	if err != nil { t.Fatal(err) }
+	if err != nil {
+		t.Fatal(err)
+	}
 	resp.Body.Close()
-	if resp.StatusCode != 200 { t.Fatalf("clean status=%d", resp.StatusCode) }
+	if resp.StatusCode != 200 {
+		t.Fatalf("clean status=%d", resp.StatusCode)
+	}
 }
 
 func TestGlobMatch(t *testing.T) {
