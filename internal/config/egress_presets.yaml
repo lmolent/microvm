@@ -16,7 +16,10 @@ balanced:
     - generativelanguage.googleapis.com
     - aiplatform.googleapis.com
     - oauth2.googleapis.com
-    - "*.googleapis.com"
+    - cloudcode-pa.googleapis.com
+    - daily-cloudcode-pa.sandbox.googleapis.com
+    - sts.googleapis.com
+    - storage.googleapis.com
     # Git hosts (443 HTTPS + 22 git-over-SSH)
     - github.com
     - github.com:22
@@ -69,3 +72,17 @@ balanced:
     - quay.io
     - "*.quay.io"
     - registry.k8s.io
+  deny:
+    # Telemetry / analytics baseline (denied unless user egress_allow
+    # opts back in; explicit egress_deny always wins).
+    - play.googleapis.com
+    - firebaselogging-pa.googleapis.com
+    - clientmetrics-pa.googleapis.com
+    - statsigapi.net
+    - "*.statsigapi.net"
+    - api.segment.io
+    - cdn.segment.com
+    - "*.ingest.sentry.io"
+    - "*.ingest.us.sentry.io"
+    - "*.ingest.de.sentry.io"
+    - http-intake.logs.datadoghq.com

@@ -694,7 +694,7 @@ func newEgressCheckCmd() *cobra.Command {
 			for _, r := range v.EgressEffectiveAllow() {
 				fmt.Printf("    allow %s\n", r)
 			}
-			for _, r := range v.EgressDeny {
+			for _, r := range v.EgressEffectiveDeny() {
 				fmt.Printf("    deny  %s\n", r)
 			}
 			for _, r := range v.EgressUDPAllow {

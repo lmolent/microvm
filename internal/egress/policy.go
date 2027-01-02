@@ -99,6 +99,8 @@ type Policy struct {
 	VM           string
 	Mode         string // open | balanced | deny | learn
 	Allow        []Rule
+	UserAllow    []Rule // VM egress_allow only (opts back in over preset deny)
+	PresetDeny   []Rule // preset telemetry deny baseline
 	Deny         []Rule
 	UDP          bool
 	UDPAllow     []Rule
@@ -220,6 +222,27 @@ func FromVM(vm *config.VM) (Policy, error) {
 	if err != nil {
 		return Policy{}, err
 	}
+	userAllow, err := parseRules(vm.EgressAllow)
+	if err != nil {
+		return Policy{}, err
+	}
+	presetDeny, err := parseRules(vm.EgressEffectiveDeny())
+	if err != nil {
+		return Policy{}, err
+	}
+	// EffectiveDeny includes VM deny; strip those (already in Deny).
+	var pd []Rule
+	for _, r := range presetDeny {
+		skip := false
+		for _, d := range deny {
+			if d.Raw == r.Raw {
+				skip = true
+			}
+		}
+		if !skip {
+			pd = append(pd, r)
+		}
+	}
 	udpAllow, err := parseRules(vm.EgressUDPAllow)
 	if err != nil {
 		return Policy{}, err
@@ -261,7 +284,7 @@ func FromVM(vm *config.VM) (Policy, error) {
 		httpDeny = append(httpDeny, hr)
 	}
 	return Policy{
-		VM: vm.Name, Mode: vm.Egress, Allow: allow, Deny: deny,
+		VM: vm.Name, Mode: vm.Egress, Allow: allow, UserAllow: userAllow, PresetDeny: pd, Deny: deny,
 		UDP: vm.EgressUDP, UDPAllow: udpAllow, HostServices: hostServices, CaCerts: vm.CaCerts, Routes: routes.Routes, Forwards: forwards, HTTPDeny: httpDeny,
 	}, nil
 }
@@ -271,6 +294,12 @@ func FromVM(vm *config.VM) (Policy, error) {
 // routes select the transport (gateway), not the right to connect.
 func (p *Policy) Allowed(host string, port int) bool {
 	if rulesMatch(p.Deny, host, port) {
+		return false
+	}
+	if rulesMatch(p.UserAllow, host, port) {
+		return true // explicit user allow opts back in over preset deny
+	}
+	if rulesMatch(p.PresetDeny, host, port) {
 		return false
 	}
 	if rulesMatch(p.Allow, host, port) {
@@ -288,6 +317,16 @@ func (p *Policy) Allowed(host string, port int) bool {
 // Port-level denial is enforced at the TCP SYN gate, not here.
 func (p *Policy) DNSAllowed(host string) bool {
 	for _, r := range p.Deny {
+		if ruleMatchesHost(r, host) {
+			return false
+		}
+	}
+	for _, r := range p.UserAllow {
+		if ruleMatchesHost(r, host) {
+			return true
+		}
+	}
+	for _, r := range p.PresetDeny {
 		if ruleMatchesHost(r, host) {
 			return false
 		}
